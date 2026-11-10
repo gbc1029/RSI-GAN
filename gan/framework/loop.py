@@ -2712,6 +2712,15 @@ class GanLoop:
             # ``fitness_p`` would then PREFER over the honest main-line mean.
             fixed_ids = list(getattr(self.eval_runner, "fixed_question_ids", None) or [])
             if self.eval_runner is self.task_runner or not fixed_ids:
+                # An EMPTY eval.subset means the fixed-root evaluation is OFF
+                # by configuration (--eval-subset none/off, or a domain that
+                # declares no val_subset), not Defect-1 with a missing question
+                # set. The driver already logged eval_subset_resolved; do not
+                # emit the refusal event for a healthy eval-off run (the smoke
+                # verifier treats this event as a failure, docs/19 §12.70-era
+                # cleanup). A configured subset with no anchors still logs.
+                if not self.eval_subset:
+                    return
                 self.log_event({
                     "type": "eval_question_set_missing", "outer": outer,
                     "eval_runner_is_main": self.eval_runner is self.task_runner,

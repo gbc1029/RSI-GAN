@@ -111,6 +111,14 @@ token 每代 296k–846k（每题 ~30–85k，远低于 300k 软停）——**ca
 - 默认值自洽修复：`EVAL_ANCHOR_K` 默认改随 `NUM_SAMPLES`（旧默认 2 vs N 默认 1 本就
   会被 driver 拒）。
 
+> **【2026-11-09 注：本节描述已部分过期】** 原文保留作当轮记录。现状：
+> `run_polyglot_smoke.sh` 已把 eval 参数从 `--set eval.subset/eval.anchor_k` 改为专用
+> flag `--eval-subset/--eval-anchor-k`；新增 `BASE_SEED/ANCHOR_K/EVAL_SAMPLES/
+> PLAN_CALLS/EVAL_CALLS/SELF_CALLS/TASK_CALLS/KEEP_WORKDIRS` 以及
+> `RESUME/FORCE/PREFLIGHT/STRICT_RC`；`EVAL_SUBSET=none/off/false` 不再要求
+> `EVAL_ANCHOR_K`；退出码默认按 driver/verifier 失败传播（`STRICT_RC=0` 恢复旧行为）。
+> `--subset` 仍不传（该条原文正确）。
+
 ## 4. domains.yaml 死键清理
 
 | 键 | 出处 | 消费者 | 原始意图 | 处置 |

@@ -1,9 +1,19 @@
 """CLI entry for the GAN dual-loop.(see the new version in README.md)
 
-Example (paper_review, minimal):
-    python scripts/run_gan.py --repo_root . --output_dir ../runs/gan_paper_review \
+Example (paper_review, minimal; launch through sudo with the three
+*_SANDBOX_USER vars -- see README "Environment deployment"):
+    sudo GAN_TASK_SANDBOX_USER=rsi_gan_task \
+      GAN_PLANNER_SANDBOX_USER=rsi_gan_planner \
+      GAN_EVALUATOR_SANDBOX_USER=rsi_gan_evaluator \
+      venv_nat/bin/python scripts/run_gan.py --repo_root . \
+        --output_dir /opt/rsi-gan/runs/gan_paper_review \
         --domains paper_review --subset _filtered_100_train --num_samples 2 \
-        --outer 1 --inner 2
+        --outer 1 --inner 2 --eval-anchor-k 2
+
+``--eval-anchor-k`` must stay <= ``--num_samples`` (the root-side broker pins
+``num_samples`` for every harness launch). Absent = inherit the domain's
+domains.yaml val_subset with the loop.yaml eval.anchor_k default;
+``--eval-subset none`` disables the fixed-root evaluation.
 """
 from __future__ import annotations
 
@@ -128,6 +138,61 @@ def main():
     p.add_argument("--num_samples", type=int, default=2)
     p.add_argument("--outer", type=int, default=None)
     p.add_argument("--inner", type=int, default=None)
+    # -- first-class knobs for the experiment parameters that used to require
+    # --set. They are applied BEFORE --ablation/--set, so the generic escape
+    # hatch still wins when both forms are given.
+    p.add_argument("--base-seed", type=int, default=None, metavar="N",
+                   help="Fixed question-sampling base seed (loop.yaml "
+                        "sampling.base_seed). Absent or 0 = random per run; use a "
+                        "fixed value to pair ablation arms / compare runs on the "
+                        "SAME questions.")
+    p.add_argument("--anchor-k", type=int, default=None, metavar="K",
+                   help="Main-line anchor core size (loop.yaml sampling.anchor_k). "
+                        "The runtime clamps it to num_samples // 2; the anchors are "
+                        "the fixed questions reused by every inner generation (and "
+                        "are the R4 stagnation criterion's data source).")
+    p.add_argument("--eval-subset", default=None, metavar="NAME",
+                   help="Fixed-root evaluation subset (loop.yaml eval.subset). "
+                        "Absent = inherit the domain's domains.yaml val_subset; "
+                        "'none' (or off/false) = disable the fixed-root evaluation.")
+    p.add_argument("--eval-anchor-k", type=int, default=None, metavar="K",
+                   help="Questions in the fixed-root evaluation core (loop.yaml "
+                        "eval.anchor_k). MUST stay <= --num_samples: the root-side "
+                        "task broker pins num_samples for every harness launch and "
+                        "would otherwise truncate the evaluation set (the driver "
+                        "refuses the run instead).")
+    p.add_argument("--eval-samples", type=int, default=None, metavar="N",
+                   help="Fixed-root evaluation rounds per outer (loop.yaml "
+                        "eval.eval_samples).")
+    p.add_argument("--plan-max-tool-calls", type=int, default=None, metavar="N",
+                   help="Planner plan-seat tool-call budget (loop.yaml "
+                        "loop.plan_max_tool_calls).")
+    p.add_argument("--evaluate-max-tool-calls", type=int, default=None, metavar="N",
+                   help="Evaluator blind-phase tool-call budget (loop.yaml "
+                        "loop.evaluate_max_tool_calls).")
+    p.add_argument("--self-improve-max-tool-calls", type=int, default=None,
+                   metavar="N",
+                   help="Both roles' self-improve tool-call budget (loop.yaml "
+                        "loop.self_improve_max_tool_calls).")
+    p.add_argument("--task-max-calls-per-question", type=int, default=None,
+                   metavar="N",
+                   help="Task-child per-question LLM call budget (loop.yaml "
+                        "loop.task_llm_max_calls_per_question; pooled by the "
+                        "driver as N x max(num_samples, eval_anchor_k)).")
+    p.add_argument("--keep-workdirs", action="store_true",
+                   help="Keep work/<genid>/ scratch trees after each generation "
+                        "(loop.yaml loop.keep_workdirs=true) for post-mortem.")
+    p.add_argument("--stagnation-patience", type=int, default=None, metavar="N",
+                   help="Consecutive non-improving inner iterations before the "
+                        "inner loop breaks (loop.yaml loop.stagnation_patience).")
+    p.add_argument("--stagnation-epsilon", type=float, default=None, metavar="X",
+                   help="Stagnation delta threshold (loop.yaml "
+                        "loop.stagnation_epsilon); only used when no fixed anchor "
+                        "core exists.")
+    p.add_argument("--branch-limit", type=int, default=None, metavar="B",
+                   help="Max children per task-tree node (loop.yaml tree.branch_limit).")
+    p.add_argument("--depth-limit", type=int, default=None, metavar="D",
+                   help="Max task-tree depth (loop.yaml tree.depth_limit).")
     p.add_argument("--resume", action="store_true",
                    help="Continue an interrupted run: skip completed outers and resume at "
                         "the next one (restores the last OUTER-boundary checkpoint; never "
@@ -207,6 +272,34 @@ def main():
         overrides.setdefault("loop", {})["outer_generations"] = args.outer
     if args.inner is not None:
         overrides.setdefault("loop", {})["inner_max"] = args.inner
+
+    # First-class experiment knobs (see --help): each maps to its loop.yaml key.
+    # Applied BEFORE --ablation/--set so the generic escape hatch still wins.
+    # Precedence note: --inner is ALSO passed explicitly to the driver and the
+    # worker strips loop.inner_max from cfg_overrides, so --inner wins over
+    # --set loop.inner_max; --set wins over --outer for
+    # loop.outer_generations (the driver reads the cfg value).
+    _knobs = (
+        ("sampling.base_seed", args.base_seed),
+        ("sampling.anchor_k", args.anchor_k),
+        ("eval.subset", args.eval_subset),
+        ("eval.anchor_k", args.eval_anchor_k),
+        ("eval.eval_samples", args.eval_samples),
+        ("loop.plan_max_tool_calls", args.plan_max_tool_calls),
+        ("loop.evaluate_max_tool_calls", args.evaluate_max_tool_calls),
+        ("loop.self_improve_max_tool_calls", args.self_improve_max_tool_calls),
+        ("loop.task_llm_max_calls_per_question",
+         args.task_max_calls_per_question),
+        ("loop.stagnation_patience", args.stagnation_patience),
+        ("loop.stagnation_epsilon", args.stagnation_epsilon),
+        ("tree.branch_limit", args.branch_limit),
+        ("tree.depth_limit", args.depth_limit),
+    )
+    for _key, _value in _knobs:
+        if _value is not None:
+            _apply_dotted(overrides, _key, _value)
+    if args.keep_workdirs:
+        _apply_dotted(overrides, "loop.keep_workdirs", True)
 
     # --ablation KEY=VALUE (repeatable) -> loop.yaml 'ablation.*' section.
     # 'deny_deep' is a B1 alias resolved to source_access.deny_deep (its only

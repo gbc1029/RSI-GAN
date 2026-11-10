@@ -182,8 +182,19 @@ sudo \
   --subset _filtered_100_train \
   --num_samples 2 \
   --outer 1 --inner 2 \
+  --eval-anchor-k 2 \
   --output_dir /opt/rsi-gan/runs/gan_paper_review
 ```
+
+`--eval-anchor-k` (the fixed-root evaluation core) must stay ≤ `--num_samples`:
+the root-side task broker pins `num_samples` for every harness launch, so the
+driver refuses an over-sized evaluation set instead of letting it be truncated.
+Omit it to inherit the domain's `domains.yaml` `val_subset` and the
+`loop.yaml` `eval.anchor_k` default; pass `--eval-subset none` to disable the
+fixed-root evaluation. The other experiment knobs that used to require
+`--set` also have first-class flags now (e.g. `--base-seed`, `--anchor-k`,
+`--plan-max-tool-calls`, `--task-max-calls-per-question`, `--keep-workdirs`;
+see `--help`).
 
 `output_dir` rules (validated fail-fast): NOT inside `repo_root`, not a parent
 of it, not `/`, not your home (or a parent of it), not under `/tmp`, no symlink

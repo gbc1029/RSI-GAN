@@ -221,7 +221,8 @@ sudo GAN_TASK_SANDBOX_USER=rsi_gan_task \
   GAN_EVALUATOR_SANDBOX_USER=rsi_gan_evaluator \
   venv_nat/bin/python scripts/run_gan.py --repo_root "$PWD" \
   --domains paper_review --subset _filtered_100_train \
-  --num_samples 2 --outer 1 --inner 2 --output_dir /opt/rsi-gan/runs/gan_paper_review
+  --num_samples 2 --outer 1 --inner 2 --eval-anchor-k 2 \
+  --output_dir /opt/rsi-gan/runs/gan_paper_review
 
 # original HyperAgents domain eval (model is explicit; resolved from models.yaml)
 python -m domains.harness --domain paper_review --model openai/gpt-4o \

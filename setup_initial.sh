@@ -55,10 +55,11 @@ python -m domains.report --domain paper_review --dname ./outputs/initial_paper_r
 # python -m domains.report --domain imo_proof --dname ./outputs/initial_imo_proof_0
 
 
-# # polyglot data + GAN evaluation images (run as the normal WSL user, never sudo/root)
+# # polyglot data + GAN evaluation images (run as the repo owner, with docker access;
+# # in this deployment the checkout/venv are root-owned, so that is the sudo caller/root)
 # # This reuses the repository's image builder. Do not install SWE-bench editable,
 # # change docker.sock permissions, or expose the socket to a task container.
-# /opt/rsi-gan/hyperagents/bin/python -m domains.polyglot.prepare_polyglot_dataset \
+# venv_nat/bin/python -m domains.polyglot.prepare_polyglot_dataset \
 #   --build-images go__bottle-song go__react
 # # GAN evaluation must be launched through scripts/run_gan.py so only the
 # # root-only broker reaches Docker; never mount docker.sock into a task container.
