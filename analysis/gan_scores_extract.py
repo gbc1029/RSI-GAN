@@ -195,7 +195,9 @@ def extract_run(run_dir):
         cost = load_json(os.path.join(run_dir, "runs", g, "cost.json")) or {}
         sha = s.get("report_sha")
         rec = dict(
-            genid=g, score=s.get("score"), coverage=s.get("coverage"),
+            genid=g, score=s.get("score"),
+            evaluated_coverage=s.get("evaluated_coverage"),
+            sample_completion=s.get("sample_completion"),
             score_status=s.get("score_status"), valid_parent=s.get("valid_parent"),
             parent_genid=(inner_done.get(g) or {}).get("parent_genid"),
             report_sha=sha, same_report_as_prev=bool(sha and sha_prev.get("prev") == sha),
@@ -282,7 +284,7 @@ def attach_polyglot_truth(run):
 def report_crosscheck(run):
     """Compare recomputed score with the harness report.json.
 
-    report.json's `total` excludes invalid predictions (coverage<1), so only the
+    report.json's `total` excludes invalid predictions (evaluated_coverage<1), so only the
     correctness COUNT is compared; a denominator difference is expected there.
     Because the offline score reuses the online rule (score_mode dispatch),
     this is a true offline==online probe: a mismatch means implementation
@@ -298,8 +300,9 @@ def report_crosscheck(run):
         if theirs is not None and mine != theirs:
             mism.append((g, mine, theirs))
         nrows = len([r for r in run["rows"] if r["genid"] == g])
-        if rep.get("total") is not None and nrows != rep["total"]:
-            denom.append((g, nrows, rep["total"]))
+        questions_total = rep.get("questions_total", rep.get("total"))
+        if questions_total is not None and nrows != questions_total:
+            denom.append((g, nrows, questions_total))
     return mism, denom
 
 
@@ -355,14 +358,15 @@ def write_report(run, truth_path, outdir, cross=None):
 
     # per-gen table
     L.append("## 每 generation 一览\n")
-    L.append("| gen | score | cov | evaluator预测 | 正确 | issues | patch ops | 无效子代 | harness_s | inner_s | 时长(s) | cost_tokens | plan_tok | eval_tok |")
-    L.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+    L.append("| gen | score | eval_cov | sample_done | evaluator预测 | 正确 | issues | patch ops | 无效子代 | harness_s | inner_s | 时长(s) | cost_tokens | plan_tok | eval_tok |")
+    L.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for g in gens:
         r = run["per_gen"][g]
         sk = sum((x["score"] or 0) for x in run["rows"] if x["genid"] == g)
         st = sum(1 for x in run["rows"] if x["genid"] == g)
         nokey = "同report_sha" if r["same_report_as_prev"] else ""
-        L.append(f"| {g} | {r['score']} | {r['coverage']} | {r['predicted_score']} "
+        L.append(f"| {g} | {r['score']} | {r['evaluated_coverage']} "
+                 f"| {r['sample_completion']} | {r['predicted_score']} "
                  f"| {sk}/{st} | {r['n_issues']} {r['sev'] or ''} | {r['n_ops']} "
                  f"| {nokey} | {r['harness_s']} | {r['inner_s']} "
                  f"| {r['cost_wallclock_s'] if r['cost_wallclock_s'] is not None else '—'} "
@@ -495,14 +499,15 @@ def write_proof_report(run, truth_path, outdir):
     """Write a proof-domain report without verdict re-parsing."""
     lines = [f"# 成绩分析：`{run['name']}`\n",
              f"- domain=`{run['domain']}`；评分字段=`points_percentage`",
-             "- proof 文本不具备 winner/outcome 标签；曲线直接使用框架分数和 coverage。",
+             "- proof 文本不具备 winner/outcome 标签；曲线直接使用框架分数和 evaluated_coverage。",
              "",
-             "| gen | score | coverage | score_status | harness_s | inner_s |",
-             "|---|---|---|---|---|---|"]
+             "| gen | score | evaluated_coverage | sample_completion | score_status | harness_s | inner_s |",
+             "|---|---|---|---|---|---|---|"]
     for g in run["gens"]:
         rec = run["per_gen"][g]
         lines.append(
-            f"| {g} | {rec['score']} | {rec['coverage']} | {rec['score_status']} "
+            f"| {g} | {rec['score']} | {rec['evaluated_coverage']} "
+            f"| {rec['sample_completion']} | {rec['score_status']} "
             f"| {rec['harness_s']} | {rec['inner_s']} |"
         )
     if truth_path:
@@ -557,7 +562,7 @@ def write_plot(run, outdir):
 
 
 def write_proof_plot(run, outdir):
-    """Plot proof score and coverage using the recorded generation DAG.
+    """Plot proof score and evaluated coverage using the recorded generation DAG.
 
     A sequential line would imply that generation ``n`` is always the parent
     of ``n+1``. Outer selection can branch, so only recorded parent edges are
@@ -575,8 +580,10 @@ def write_proof_plot(run, outdir):
     recs = run["per_gen"]
     scores = {g: (float(recs[g]["score"]) if recs[g].get("score") is not None
                   else np.nan) for g in gens}
-    coverage = {g: (float(recs[g]["coverage"]) if recs[g].get("coverage") is not None
-                    else np.nan) for g in gens}
+    evaluated_coverage = {
+        g: (float(recs[g]["evaluated_coverage"])
+            if recs[g].get("evaluated_coverage") is not None else np.nan)
+        for g in gens}
     status_colors = {
         "ok": "#2E8B57",
         "partial": "#D98C00",
@@ -600,9 +607,9 @@ def write_proof_plot(run, outdir):
             continue
         ax1.plot([xpos[parent], xpos[child]], [scores[parent], scores[child]],
                  color="#B0B0B0", lw=0.9, alpha=0.8, zorder=1)
-        if (np.isfinite(coverage[child]) and np.isfinite(coverage.get(parent, np.nan))):
+        if (np.isfinite(evaluated_coverage[child]) and np.isfinite(evaluated_coverage.get(parent, np.nan))):
             ax2.plot([xpos[parent], xpos[child]],
-                     [coverage[parent], coverage[child]],
+                     [evaluated_coverage[parent], evaluated_coverage[child]],
                      color="#D0D0D0", lw=0.8, alpha=0.8, zorder=1)
 
     for status in sorted(set(statuses.values())):
@@ -617,11 +624,11 @@ def write_proof_plot(run, outdir):
             ax1.scatter([xpos[g] for g in non_parents], [scores[g] for g in non_parents],
                         color="#6A3D9A", marker="x", label=f"{status} (not parent)",
                         zorder=4)
-        ax2.scatter([xpos[g] for g in members], [coverage[g] for g in members],
+        ax2.scatter([xpos[g] for g in members], [evaluated_coverage[g] for g in members],
                     color=color, marker="x" if status in {"failed", "invalid"} else "s",
-                    label=f"{status} coverage", zorder=3)
+                    label=f"{status} evaluated coverage", zorder=3)
         if non_parents and status not in {"failed", "invalid"}:
-            ax2.scatter([xpos[g] for g in non_parents], [coverage[g] for g in non_parents],
+            ax2.scatter([xpos[g] for g in non_parents], [evaluated_coverage[g] for g in non_parents],
                         color="#6A3D9A", marker="x", label=f"{status} (not parent)",
                         zorder=4)
     ax1.set_ylim(-0.05, 1.05)
@@ -631,7 +638,7 @@ def write_proof_plot(run, outdir):
     ax1.legend(fontsize=8)
     ax2.set_ylim(-0.05, 1.05)
     ax2.set_xlabel("generation id")
-    ax2.set_title("graded proof coverage")
+    ax2.set_title("graded proof evaluated coverage")
     ax2.grid(alpha=0.3)
     ax2.legend(fontsize=8)
     fig.tight_layout()

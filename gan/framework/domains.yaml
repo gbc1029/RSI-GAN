@@ -45,7 +45,7 @@ default:
 
   # Objective output contract of the task agent's answer. Used by the framework
   # (NOT by an evaluator eval point) to compute report_summary.contract_ok /
-  # invalid_rate. kind: label | freeform | numeric.
+  # evaluated_coverage / sample_completion. kind: label | freeform | numeric.
   output_contract:
     kind: freeform
     allowed_labels: null

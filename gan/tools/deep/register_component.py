@@ -92,7 +92,7 @@ def load_designed_registry(role_designed: str, code_root: str):
     )
 
 
-def _granted_coverage(broker, role, node, module_rel: str) -> bool:
+def _granted_access(broker, role, node, module_rel: str) -> bool:
     """True if this session's patch can carry ``module_rel``.
 
     Thin alias for ``AccessBroker.covers`` -- the **single definition** of the
@@ -202,7 +202,7 @@ def tool_function(name, module, description=None, **kwargs):
     if not (in_ws or in_repo):
         return (f"Error: module not found: {module_rel}. Create the file first "
                 f"(edit_source), then register it.")
-    if in_ws and not in_repo and not _granted_coverage(broker, role, node, module_rel):
+    if in_ws and not in_repo and not _granted_access(broker, role, node, module_rel):
         parent = mod.rsplit("/", 1)[0] if "/" in mod else ""
         hint = f"gan/components/{parent}/**" if parent else "gan/components/**"
         return (f"Error: module {module_rel} is new and not covered by any granted path, "

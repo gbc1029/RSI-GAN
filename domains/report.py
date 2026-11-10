@@ -63,6 +63,7 @@ def _lenient_verdicts(values, labels=_LENIENT_LABELS):
 def compute_report(df, domain, ground_truth_key, question_id_col):
     """Compute the legacy label report from an in-memory dataframe."""
     df = df.copy()
+    requested_total = len(df)
     # Drop rows with no usable prediction. `read_csv(dtype=str)` keeps missing
     # cells as NaN (dtype does not disable NA recognition), and `NaN != ""` is
     # True, so the old `!= ""` filter silently kept every missing prediction and
@@ -75,7 +76,8 @@ def compute_report(df, domain, ground_truth_key, question_id_col):
 
     # paper_review: replace the strict match with the parsed verdict. An
     # undecided parse becomes "" -- a WRONG answer, never a dropped row -- so
-    # the denominator (`total`) and `coverage` do not move with the rule.
+    # the denominator (`total`) and ``evaluated_coverage`` do not move with
+    # the rule.
     score_mode = "strict"
     strict_accuracy = None
     verdict_facts = None
@@ -164,6 +166,14 @@ def compute_report(df, domain, ground_truth_key, question_id_col):
         **imo_extra,
         "total_correct": total_correct,
         "total": total,
+        # Explicit completion counts (the summary layer never guesses which
+        # "total" means what): every graded row is both completed and evaluated.
+        "questions_total": requested_total,
+        "sample_n_completed": total,
+        "sample_n_evaluated": total,
+        "evaluated_coverage": (total / requested_total) if requested_total else None,
+        "sample_completion": (total / requested_total) if requested_total else None,
+        "unevaluated_rate": (1.0 - total / requested_total) if requested_total else None,
         "accuracy_by_ground_truth": label_report,
         "label_distribution": {
             "ground_truth": winner_distribution,

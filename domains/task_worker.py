@@ -372,6 +372,38 @@ def _drop_binary_stanzas(patch: str) -> str:
     return "\n".join(out)
 
 
+def _run_polyglot_turn(agent, inputs):
+    """Run one polyglot question: normal turn, then ONE empty-patch repair.
+
+    Kept as a small helper (not inlined in the child loop) so the repair trigger
+    is testable without an LLM or a sandbox. Returns the final workspace diff.
+    """
+    _polyglot_prepare(inputs)
+    prediction, msg_history = agent.forward(inputs)
+    if not (prediction or "").strip():
+        # A valid JSON answer with no workspace change is an EMPTY solution
+        # patch: the eval short-circuits and the question scores 0 without
+        # exercising the tests. Give the SAME session exactly one bounded
+        # tool-enabled repair turn, then recompute the diff. If it is still
+        # empty, that is the honest outcome (and the trajectory rows say so).
+        from utils import trajectory_log
+        repair = getattr(agent, "repair_empty_patch", None)
+        if not callable(repair):
+            trajectory_log.append(
+                getattr(agent, "trajectory_file", None),
+                {"kind": "empty_patch_repair", "phase": "skipped",
+                 "reason": "the task agent has no repair_empty_patch method"})
+            return prediction
+        msg_history = repair(inputs, msg_history)
+        prediction = _polyglot_workspace_patch(inputs)
+        trajectory_log.append(
+            getattr(agent, "trajectory_file", None),
+            {"kind": "empty_patch_repair_result",
+             "patch_chars": len(prediction or ""),
+             "still_empty": not bool((prediction or "").strip())})
+    return prediction
+
+
 def _polyglot_workspace_patch_difflib(files: dict, solution_paths: list) -> str:
     """Fallback diff (no patch-base repo): difflib over the solution files
     only, with a NUL sentinel and PER-LINE no-newline markers."""
@@ -834,9 +866,8 @@ def _run_agent_child(result_fd: int) -> None:
         # Arch 2: rebuild the exercise workspace, let the agent write solution
         # files through the whitelisted tool, and turn the workspace diff into
         # the prediction (the eval container applies it with `patch -p1`).
-        _polyglot_prepare(inputs)
-        agent.forward(inputs)
-        prediction = _polyglot_workspace_patch(inputs)
+        # A blank diff triggers exactly ONE framework-owned repair session.
+        prediction = _run_polyglot_turn(agent, inputs)
     else:
         prediction, _ = agent.forward(inputs)
     _write_json_fd(result_fd, {"prediction": prediction})

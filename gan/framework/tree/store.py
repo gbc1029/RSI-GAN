@@ -46,7 +46,13 @@ class NodeValue:
     cost_tokens: Optional[float] = None
     cost_wallclock_s: Optional[float] = None
     score_status: str = "ok"            # ok | partial | imputed | failed | invalid
-    coverage: Optional[float] = None    # valid_samples / requested_samples
+    # TWO completion calibers, never one ambiguous ``coverage``:
+    #   evaluated_coverage = samples actually graded / questions_total
+    #   sample_completion  = samples that produced a report row / requested
+    # A blank prediction lowers sample_completion; a submitted-but-unevaluated
+    # patch (polyglot empty solution / dead eval) lowers evaluated_coverage.
+    evaluated_coverage: Optional[float] = None
+    sample_completion: Optional[float] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

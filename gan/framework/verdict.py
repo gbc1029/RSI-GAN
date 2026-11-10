@@ -6,7 +6,8 @@ The task agent is asked for a one-word verdict, but nothing in the contract
 forces it: a planner rewrite of the task prompt can turn the answer into a full
 review ("The setup is sound, but the experiments are thin -- I recommend
 rejection.").  Exact whole-string matching then scores that answer 0 while
-``coverage`` stays 1.0, so a FORMAT accident is recorded as a judgement error.
+``evaluated_coverage`` stays 1.0, so a FORMAT accident is recorded as a
+judgement error.
 
 This module is the parse layer for that class of failure: it maps free text onto
 the binary verdict a label domain expects and records **how** it decided, so a
@@ -72,7 +73,7 @@ __all__ = ["ACCEPT", "REJECT", "DEFAULT_LABELS", "Verdict", "parse_verdict",
 # ---------------------------------------------------------------------------
 # Strings that carry no answer at all.  "none" is the literal sentinel DGM-H's
 # task agent used to fall back to; it used to survive scoring as a wrong answer
-# with full coverage, so it is recognised explicitly here.
+# with full evaluated coverage, so it is recognised explicitly here.
 _EMPTY_SENTINELS = frozenset({
     "", "-", "--", "---", "?", "??", "n/a", "na", "nan", "none", "null", "nil",
     "unknown", "no answer", "no prediction", "tbd", "无", "空", "未作答",

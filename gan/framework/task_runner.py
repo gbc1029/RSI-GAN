@@ -184,7 +184,7 @@ def pool_check(domain: str, domain_cfg: Dict[str, Any], num_samples: int,
 
     smoke_1022_222630 lesson: a pool smaller than the requested sample count
     silently collapses the score denominator (resolved/2 surfaced as 0.5/1.0
-    with coverage 0.4 under --num_samples 5, every row score_status="partial")
+    with sample_completion 0.4 under --num_samples 5, every row score_status="partial")
     -- refuse at startup instead. The same silent-shrink class exists for EVERY
     pool-based domain, so this check is domain-generic: polyglot resolves its
     pinned eval_task_list / full metadata pool; every other domain resolves its
@@ -316,7 +316,7 @@ class DomainTaskRunner:
         # evaluation runner; the main-line runner leaves it empty.
         self.fixed_question_ids = [str(q) for q in (fixed_question_ids or [])]
         if self.fixed_question_ids and int(num_samples) != len(self.fixed_question_ids):
-            # num_samples feeds the harness wall-clock budget, the coverage
+            # num_samples feeds the harness wall-clock budget, the completion
             # denominator and the broker call budget: it must match the set
             # actually run, and the fixed set is the authority.
             self.num_samples = len(self.fixed_question_ids)
@@ -855,12 +855,12 @@ class DomainTaskRunner:
         # events.jsonl without opening report.json (the small_1028_0046
         # audit lesson: a gate failure visible ONLY inside docker logs is
         # invisible to the loop).
-        if report_summary.get("patch_apply_summary"):
+        if report_summary.get("solution_patch_summary"):
             try:
-                self._event("question_patch_apply", genid=str(genid),
-                            **report_summary["patch_apply_summary"])
+                self._event("solution_patch_apply", genid=str(genid),
+                            **report_summary["solution_patch_summary"])
             except Exception as e:  # noqa: BLE001 -- audit write failure
-                print(f"[WARN] question_patch_apply event write failed: {e}")
+                print(f"[WARN] solution_patch_apply event write failed: {e}")
 
         report_sha = scores.sha256_file(report_path)
         final_output_summary = None
@@ -888,8 +888,10 @@ class DomainTaskRunner:
                 "harness_failed" if rc != 0 else "no_report"
             )
         else:
-            cov = report_summary.get("coverage")
-            score_status = "partial" if (cov is not None and cov < 1.0) else "ok"
+            cov = report_summary.get("evaluated_coverage")
+            comp = report_summary.get("sample_completion")
+            score_status = "partial" if any(
+                x is not None and x < 1.0 for x in (cov, comp)) else "ok"
             invalid_reason = None
 
         parent_score = parent.value.score if parent is not None else None
@@ -899,8 +901,10 @@ class DomainTaskRunner:
             genid=genid,
             parent_genid=(parent.genid if parent is not None else None),
             curr_patch_files=[],
-            value=NodeValue(score=score, score_status=score_status,
-                            coverage=report_summary.get("coverage")),
+            value=NodeValue(
+                score=score, score_status=score_status,
+                evaluated_coverage=report_summary.get("evaluated_coverage"),
+                sample_completion=report_summary.get("sample_completion")),
             scores={self.domain: score},
             modify_depth=_modify_depth(records),
             meta={

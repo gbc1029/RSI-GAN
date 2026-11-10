@@ -1010,14 +1010,14 @@ def run_polyglot_eval(
 ) -> Dict[str, Any]:
     """Parent-side polyglot scoring (Arch 2): docker eval of the child patches.
 
-    Each non-blank prediction is a unified diff produced by the task child;
-    BEFORE dispatch it passes the parent-side pre-flight gate
-    (gan.framework.polyglot_patch_repair): the same ``git apply --check`` the
-    eval-only container runs, plus a repair pass for the corruption classes
+    Each prediction is a unified diff produced by the task child (empty is
+    ``no_prediction``); BEFORE dispatch it passes the parent-side pre-flight
+    gate (gan.framework.polyglot_patch_repair): the same ``git apply --check``
+    the eval-only container runs, plus a repair pass for the corruption classes
     observed in small_1028_0046 (non-solution stanzas, no-trailing-newline
     glue). A patch that still fails the gate is NOT dispatched -- the eval
-    scores the pristine exercise (empty_patch) exactly as before, but the
-    report records the per-question ``patch_apply`` status and reason.
+    records ``no_solution_patch`` and runs NO tests (the container short-
+    circuits), while ``solution_patch_apply`` says why.
     Score = resolved/total; the harness's own aggregation json stays next to
     the per-instance artifacts as evidence.
     """
@@ -1038,24 +1038,25 @@ def run_polyglot_eval(
     from gan.framework.polyglot_patch_repair import PatchPreflight
     gate = PatchPreflight(dataset_root)
     patches: Dict[str, str] = {}
-    patch_apply: Dict[str, Any] = {}
+    solution_patch_apply: Dict[str, Any] = {}
     try:
         for qid, pred in rows:
-            if not (isinstance(pred, str) and pred.strip()):
-                patch_apply[qid] = {"status": "blank"}
-                continue
-            status, dispatch, info = gate.preflight(qid, pred)
+            # The gate owns the blank classification too: letting it count
+            # no_prediction is what makes solution_patch_summary's denominator
+            # explicit (the old caller-side ``continue`` lost the blank count).
+            status, dispatch, info = gate.preflight(
+                qid, pred if isinstance(pred, str) else "")
             row_info: Dict[str, Any] = {"status": status}
             if info.get("gate_error"):
                 row_info["gate_error"] = info["gate_error"]
             if status == "repaired":
                 row_info["dropped_files"] = info.get("dropped_files") or []
                 row_info["rebuilt_files"] = info.get("rebuilt_files") or []
-            patch_apply[qid] = row_info
+            solution_patch_apply[qid] = row_info
             if status in ("ok", "repaired"):
                 patches[qid] = dispatch
-            # rejected/blank: dispatch NOTHING -> the harness scores the
-            # pristine exercise (empty_patch) with the reason recorded above.
+            # rejected/no_prediction: dispatch NOTHING -> the harness records
+            # no_solution_patch (short-circuit; no tests) with the reason above.
     finally:
         gate_summary = gate.summary()
         gate.cleanup()
@@ -1076,30 +1077,42 @@ def run_polyglot_eval(
     total = len(task_list) if task_list else int(agg.get("submitted_instances") or 0)
     resolved = list(agg.get("resolved_ids") or [])
     unresolved = list(agg.get("unresolved_ids") or [])
-    empty = list(agg.get("empty_patch_ids") or [])
+    no_solution = list(agg.get("no_solution_patch_ids") or [])
     incomplete = list(agg.get("incomplete_ids") or [])
     evaluated = len(resolved) + len(unresolved)
     score = (len(resolved) / total) if total else None
     report = {
         "resolved_rate": score,
+        # The deliverable is a unified diff, not an answer string. Name the
+        # representation so an offline reader never parses it as prose.
+        "prediction_kind": "unified_diff",
         "resolved": resolved,
         "unresolved": unresolved,
-        "empty_patch": empty,
+        "no_solution_patch": no_solution,
         "incomplete": incomplete,
-        "total": total,
-        "coverage": (evaluated / total) if total else None,
+        # Explicit, unambiguous completion calibers (no bare ``coverage``
+        # and no duplicate generic ``total``):
+        # questions_total / sample_n_completed / sample_n_evaluated are the
+        # three counts; evaluated_coverage = evaluated / questions_total.
+        "questions_total": total,
+        "sample_n_completed": total,
+        "sample_n_evaluated": evaluated,
+        "evaluated_coverage": (evaluated / total) if total else None,
+        "unevaluated_rate": (1.0 - evaluated / total) if total else None,
         # CSV-domain schema aliases (docs/17 §5.1): the R4 anchor reader
         # (loop._read_per_question) reads question_ids_passed/failed — a miss
-        # is a miss, so empty_patch/incomplete count as failed. Additive only;
+        # is a miss, so no_solution_patch/incomplete count as failed. Additive only;
         # the resolved/unresolved views stay the primary evidence.
         "question_ids_passed": list(resolved),
-        "question_ids_failed": sorted(set(unresolved) | set(empty) | set(incomplete)),
-        # per-question patch-apply outcome (ok/repaired/rejected/blank):
-        # additive-only annotation -- the resolved/unresolved views and the
-        # resolved_rate denominator stay EXACTLY as before (a rejected patch
-        # is still a miss; the field exists so the miss is attributable).
-        "patch_apply": patch_apply,
-        "patch_apply_summary": gate_summary,
+        "question_ids_failed": sorted(
+            set(unresolved) | set(no_solution) | set(incomplete)),
+        # per-question solution-patch outcome (ok/repaired/rejected/
+        # no_prediction): additive-only annotation -- the resolved/unresolved
+        # views and the resolved_rate denominator stay EXACTLY as before (a
+        # rejected patch is still a miss; the field exists so the miss is
+        # attributable).
+        "solution_patch_apply": solution_patch_apply,
+        "solution_patch_summary": gate_summary,
     }
     report_path = os.path.join(output_path, "report.json")
     with open(report_path, "w", encoding="utf-8") as f:
@@ -3143,9 +3156,11 @@ def compute_report_summary(
     requested = int(requested) if (requested and requested > 0) else None
     summary: Dict[str, Any] = {
         "sample_n_requested": requested,
-        "sample_n_valid": None,
-        "coverage": None,
-        "invalid_rate": None,
+        "sample_n_completed": None,
+        "sample_n_evaluated": None,
+        "sample_completion": None,
+        "evaluated_coverage": None,
+        "unevaluated_rate": None,
         "contract_ok": None,
         "label_distribution": None,
         "overall_accuracy": None,
@@ -3164,18 +3179,44 @@ def compute_report_summary(
     # (the small_1028_0046 lesson: 31/90 corrupt patches went unnoticed for
     # 9 generations). Counts carry no benchmark signal; blind discipline
     # untouched. Deliberate extension -> run_tool_regression after this.
-    summary["patch_apply_summary"] = report.get("patch_apply_summary")
+    summary["solution_patch_summary"] = report.get("solution_patch_summary")
 
-    n_valid = report.get("total")
-    if isinstance(n_valid, (int, float)):
-        n_valid = int(n_valid)
-        summary["sample_n_valid"] = n_valid
-        if requested:
-            coverage = n_valid / requested
-            summary["coverage"] = coverage
-            summary["invalid_rate"] = 1.0 - coverage
+    # Three counts, three names. Never infer one caliber from another:
+    # ``questions_total`` is the denominator BEFORE grading (all submitted
+    # questions), ``sample_n_completed`` counts rows that came back at all, and
+    # ``sample_n_evaluated`` counts rows the harness actually graded. A report
+    # that predates these explicit fields falls back to ``total`` for both
+    # counts (that is the only sane reading of the legacy CSV report), but the
+    # framework-owned producers always stamp all three.
+    questions_total = report.get("questions_total")
+    if not isinstance(questions_total, (int, float)):
+        questions_total = report.get("total")
+    n_completed = report.get("sample_n_completed")
+    if not isinstance(n_completed, (int, float)):
+        n_completed = report.get("total")
+    n_evaluated = report.get("sample_n_evaluated")
+    if not isinstance(n_evaluated, (int, float)):
+        n_evaluated = n_completed
+    if isinstance(questions_total, (int, float)):
+        questions_total = int(questions_total)
     else:
-        n_valid = None
+        questions_total = None
+    if isinstance(n_completed, (int, float)):
+        n_completed = int(n_completed)
+        summary["sample_n_completed"] = n_completed
+        if requested:
+            summary["sample_completion"] = n_completed / requested
+    else:
+        n_completed = None
+    if isinstance(n_evaluated, (int, float)):
+        n_evaluated = int(n_evaluated)
+        summary["sample_n_evaluated"] = n_evaluated
+        if questions_total:
+            evaluated_coverage = n_evaluated / questions_total
+            summary["evaluated_coverage"] = evaluated_coverage
+            summary["unevaluated_rate"] = 1.0 - evaluated_coverage
+    else:
+        n_evaluated = None
 
     if contract.get("kind") == "label":
         allowed = {_normalize(a, contract) for a in (contract.get("allowed_labels") or [])}

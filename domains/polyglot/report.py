@@ -32,7 +32,7 @@ def get_all_performance(run_keyword, results_dir='./outputs', expected_num_tasks
     total_submitted_instances = 0
     total_unresolved_ids = []
     total_resolved_ids = []
-    total_emptypatch_ids = []
+    total_no_solution_patch_ids = []
     for file_name in matching_files:
         eval_agent_path = os.path.join(results_dir, file_name)
         eval_results = load_json_file(eval_agent_path)
@@ -43,7 +43,7 @@ def get_all_performance(run_keyword, results_dir='./outputs', expected_num_tasks
         accuracy_score = resolved_instances / submitted_instances if submitted_instances > 0 else 0
         performance_results.append({'file': file_name, 'accuracy_score': accuracy_score, **eval_results})
         total_unresolved_ids.extend(eval_results.get('unresolved_ids', []))
-        total_emptypatch_ids.extend(eval_results.get('empty_patch_ids', []))
+        total_no_solution_patch_ids.extend(eval_results.get('no_solution_patch_ids', []))
         total_resolved_ids.extend(eval_results.get('resolved_ids', []))
 
     # Calculate the overall accuracy score
@@ -55,7 +55,7 @@ def get_all_performance(run_keyword, results_dir='./outputs', expected_num_tasks
     overall_performance['total_instances'] = total_instances
     overall_performance['files'] = matching_files
     overall_performance['total_unresolved_ids'] = total_unresolved_ids
-    overall_performance['total_emptypatch_ids'] = total_emptypatch_ids
+    overall_performance['total_no_solution_patch_ids'] = total_no_solution_patch_ids
     overall_performance['total_resolved_ids'] = total_resolved_ids
     
     return performance_results, overall_performance

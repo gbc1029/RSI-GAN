@@ -26,9 +26,16 @@ import os
 
 from agent.base_agent import AgentSystem
 from agent.llm_withtools import chat_with_agent
+from utils import trajectory_log
 from utils.common import extract_jsons
 
 _DEFAULT_DESIGN = {"prompt": "You are an agent.", "tools": [], "params": {}}
+
+# One bounded repair session after a polyglot turn produced an EMPTY workspace
+# patch. Deliberately small: the repair only has to write the solution, not
+# re-explore. It still uses the normal tool channel (write_file), unlike the
+# format-repair turn which is a single tool-free LLM call.
+_EMPTY_PATCH_REPAIR_MAX_TOOL_CALLS = 8
 
 
 def _load_design():
@@ -97,6 +104,104 @@ class TaskAgent(AgentSystem):
         if not isinstance(prediction, str) or not prediction.strip():
             return "", "response must be a non-blank string"
         return prediction, None
+
+    def _solution_paths(self, inputs):
+        paths = inputs.get("solution_paths") or []
+        if isinstance(paths, str):
+            try:
+                paths = json.loads(paths)
+            except ValueError:
+                paths = []
+        return [str(p).strip() for p in paths if str(p).strip()]
+
+    def repair_empty_patch(self, inputs, msg_history):
+        """One bounded, framework-owned repair turn after an EMPTY patch.
+
+        The task child's normal turn can end with a valid JSON answer while the
+        workspace still equals the starter files.  In that case the parent-side
+        diff is empty and the eval short-circuits (no tests).  This method tells
+        the SAME session, with its existing context and tools, to write the
+        solution now.
+
+        Contract:
+          * polyglot only (the caller enforces the domain);
+          * one session, at most ``_EMPTY_PATCH_REPAIR_MAX_TOOL_CALLS`` tool
+            calls, then the worker recomputes the patch and gives up;
+          * only the exact ``solution_paths`` are named, and the required
+            envelope is spelled out (the earlier failures used a nested/partial
+            tool envelope and wrote a wrong path);
+          * every phase is an auditable trajectory row, never a silent retry.
+        """
+        design = _load_design()
+        tools = list(design.get("tools") or design.get("skills") or [])
+        tools_dir = os.environ.get("GAN_TASK_TOOLS_DIR") or os.environ.get("GAN_TASK_SKILLS_DIR")
+        paths = self._solution_paths(inputs)
+        base = {"kind": "empty_patch_repair", "solution_paths": paths,
+                "max_tool_calls": _EMPTY_PATCH_REPAIR_MAX_TOOL_CALLS}
+        if "write_file" not in tools:
+            trajectory_log.append(
+                self.trajectory_file,
+                {**base, "phase": "skipped",
+                 "reason": "write_file is not selected in the task design"})
+            return msg_history
+        if not paths:
+            trajectory_log.append(
+                self.trajectory_file,
+                {**base, "phase": "skipped",
+                 "reason": "inputs carry no solution_paths"})
+            return msg_history
+        path_lines = "\n".join(f"- {p}" for p in paths)
+        repair_instruction = f"""Your previous turn produced an EMPTY solution patch: no solution file differs from the starter, so the evaluator has nothing to test.
+
+Write the solution NOW using the `write_file` tool. The only writable solution files for this exercise are exactly:
+{path_lines}
+
+Rules:
+- Use one of the paths above EXACTLY as written (relative to your current workspace); do not create a nested directory or a different filename.
+- Call the tool with exactly this top-level shape (tool_name and tool_input at the top level, not nested under another key):
+<json>
+{{"tool_name": "write_file", "tool_input": {{"path": "{paths[0]}", "content": "the complete solution text"}}}}
+</json>
+- For a long file, call `write_file` again with `"mode": "append"` instead of one oversized payload.
+- Do not modify tests, configuration, or any file outside the list above.
+- Do not answer with a summary before a solution file has actually been written. After the write succeeds, stop; the final response only needs a 1-3 sentence summary."""
+        trajectory_log.append(
+            self.trajectory_file, {**base, "phase": "start",
+                                   "tools": tools,
+                                   "history_entries": len(msg_history or [])})
+        try:
+            new_history, info = chat_with_agent(
+                repair_instruction,
+                model=self.model,
+                msg_history=(msg_history or []),
+                logging=self.log,
+                tools_available=tools,
+                tools_dir=(tools_dir if tools else None),
+                trajectory_file=getattr(self, "trajectory_file", None),
+                reasoning_effort=self.reasoning_effort,
+                tool_timeout_s=240,
+                max_tool_calls=_EMPTY_PATCH_REPAIR_MAX_TOOL_CALLS,
+                tool_repeat_limit=2,
+                return_info=True,
+                **({"max_total_tokens": self.token_budget}
+                   if self.token_budget is not None else {}),
+                **({"cm": self.cm} if self.cm is not None else {}),
+            )
+            trajectory_log.append(
+                self.trajectory_file,
+                {**base, "phase": "end",
+                 "tool_calls": (info or {}).get("tool_calls"),
+                 "truncated": (info or {}).get("truncated"),
+                 "repeat_break": (info or {}).get("repeat_break"),
+                 "final_message_chars": len(
+                     str((new_history[-1] or {}).get("content", ""))
+                     if new_history else "")})
+            return new_history
+        except Exception as e:  # noqa: BLE001 -- best effort; worker re-diffs
+            trajectory_log.append(
+                self.trajectory_file,
+                {**base, "phase": "error", "error": f"{type(e).__name__}: {e}"})
+            return msg_history
 
     def forward(self, inputs):
         """
@@ -203,7 +308,7 @@ Do not call any tool. Return your final answer as exactly one tagged JSON object
                     tools_available=[],
                     trajectory_file=getattr(self, "trajectory_file", None),
                     reasoning_effort=self.reasoning_effort,
-                    max_tool_calls=0,
+                    single_llm_call=True,
                     **({"cm": self.cm} if self.cm is not None else {}),
                 )
                 prediction, extraction_error = self._extract_prediction(new_msg_history)

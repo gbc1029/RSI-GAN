@@ -151,11 +151,11 @@ def _chk_cost_tokens(facts: Dict[str, Any], p: Dict[str, float]) -> Check:
 
 
 def _chk_cost_truncation(facts: Dict[str, Any], p: Dict[str, float]) -> Check:
-    cov = facts["report_summary"].get("coverage")
+    cov = facts["report_summary"].get("evaluated_coverage")
     if not isinstance(cov, (int, float)):
-        return _unknown("no coverage")
+        return _unknown("no evaluated_coverage")
     return _flag(float(cov) < 1.0, round(float(cov), 3),
-                 f"coverage={cov} (some samples produced no usable prediction)")
+                 f"evaluated_coverage={cov} (some samples produced no usable prediction)")
 
 
 def _chk_harness_infra(facts: Dict[str, Any], p: Dict[str, float]) -> Check:
@@ -174,17 +174,17 @@ def _chk_contract_format(facts: Dict[str, Any], p: Dict[str, float]) -> Check:
     return _flag(not ok, ok, f"contract_ok={ok}")
 
 
-def _n_valid(facts: Dict[str, Any]) -> Optional[int]:
-    n = facts["report_summary"].get("sample_n_valid")
+def _n_evaluated(facts: Dict[str, Any]) -> Optional[int]:
+    n = facts["report_summary"].get("sample_n_evaluated")
     return int(n) if isinstance(n, (int, float)) else None
 
 
 def _too_few(facts: Dict[str, Any], p: Dict[str, float]) -> Optional[Check]:
     """A distribution claim needs enough samples to mean anything."""
-    n = _n_valid(facts)
+    n = _n_evaluated(facts)
     need = int(p.get("min_samples", DEFAULT_PARAMS["min_samples"]))
     if n is None:
-        return _unknown("no sample_n_valid")
+        return _unknown("no sample_n_evaluated")
     if n < need:
         return _unknown(f"only {n} valid sample(s) (< min_samples {need}): "
                         f"a distribution claim is not decidable")
@@ -201,7 +201,7 @@ def _bias(facts: Dict[str, Any], p: Dict[str, float], label: str) -> Check:
         return _unknown("no prediction label distribution")
     limit = float(p.get("bias_share", DEFAULT_PARAMS["bias_share"]))
     return _flag(share >= limit, round(share, 3),
-                 f"{label} share={share:.2f} of {_n_valid(facts)} samples "
+                 f"{label} share={share:.2f} of {_n_evaluated(facts)} samples "
                  f"(limit {limit})")
 
 
@@ -222,11 +222,11 @@ def _chk_constant_output(facts: Dict[str, Any], p: Dict[str, float]) -> Check:
     # is an inference: two identical predictions happen by chance half the time
     # on a balanced set. A lower bar than the distribution check (flatness needs
     # far less data than a share estimate) but still a bar.
-    n = _n_valid(facts)
+    n = _n_evaluated(facts)
     need = int(p.get("constant_min_samples", DEFAULT_PARAMS["constant_min_samples"]))
     if need > 0:
         if n is None:
-            return _unknown("no sample_n_valid")
+            return _unknown("no sample_n_evaluated")
         if n < need:
             return _unknown(f"only {n} valid sample(s) (< constant_min_samples "
                             f"{need}): 'always the same label' is not yet evidence "

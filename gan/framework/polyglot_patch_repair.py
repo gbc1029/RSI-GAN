@@ -23,8 +23,9 @@ this module is the parent-side gate that
      abort), re-derive the agent's new-side content, and re-emit the stanza
      with per-line ``\\ No newline at end of file`` markers;
 3. records the per-question outcome for report.json (ok / repaired /
-   rejected / blank) — a rejected patch is NOT dispatched: the eval scores
-   the pristine exercise exactly as before, but the report now says WHY.
+   rejected / no_prediction) — a rejected patch is NOT dispatched: the eval
+   container records no_solution_patch and runs NO tests, and the report says
+   WHY.
 
 Repair validates every candidate with the same ``git apply --check`` the
 container runs; the dispatch set only ever contains patches that passed it.
@@ -47,6 +48,7 @@ from typing import Any, Dict, List, Optional, Tuple
 _STATUS_OK = "ok"
 _STATUS_REPAIRED = "repaired"
 _STATUS_REJECTED = "rejected"
+_STATUS_NO_PREDICTION = "no_prediction"
 
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
@@ -261,13 +263,14 @@ class PatchPreflight:
         """Gate one prediction. Returns (status, dispatch_patch, info).
 
         status: ok (passes as-is) / repaired (passed after repair) /
-        rejected (still fails; dispatch nothing). The caller dispatches
-        dispatch_patch only for ok/repaired; '' otherwise (the eval then
-        scores the pristine exercise, recorded as empty_patch, exactly the
-        pre-gate behavior for a corrupt patch -- minus the silent mystery).
+        rejected (still fails; dispatch nothing) / no_prediction (the child
+        produced no diff). The caller dispatches dispatch_patch only for
+        ok/repaired; otherwise the eval short-circuits on the pristine
+        exercise and the status says why.
         """
         if not patch.strip():
-            return "blank", "", {}
+            self._count(_STATUS_NO_PREDICTION)
+            return _STATUS_NO_PREDICTION, "", {}
         repo = self._seed_repo(instance_id)
         ok, err = self._check(repo, patch)
         if ok:
@@ -329,8 +332,20 @@ class PatchPreflight:
         self.counts[status] = self.counts.get(status, 0) + 1
 
     def summary(self) -> Dict[str, Any]:
-        data = dict(self.counts)
-        data["total_gated"] = sum(self.counts.values())
+        """Per-outcome counts for report.json / the run_summary projection.
+
+        ``gated_patches`` excludes ``no_prediction``: the pre-flight gate never
+        ran for a blank diff, so counting it as "gated" would overstate the
+        gate's coverage. ``questions_total`` is the full denominator.
+        """
+        data = {status: int(self.counts.get(status, 0))
+                for status in (_STATUS_OK, _STATUS_REPAIRED,
+                               _STATUS_REJECTED, _STATUS_NO_PREDICTION)}
+        data["gated_patches"] = (data[_STATUS_OK] + data[_STATUS_REPAIRED]
+                                 + data[_STATUS_REJECTED])
+        data["questions_total"] = sum(data[s] for s in (
+            _STATUS_OK, _STATUS_REPAIRED, _STATUS_REJECTED,
+            _STATUS_NO_PREDICTION))
         return data
 
     def cleanup(self) -> None:

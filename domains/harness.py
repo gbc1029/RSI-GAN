@@ -1155,7 +1155,7 @@ def harness(
                 prediction = future.result()
             except Exception as e:
                 # Per-question isolation: a single failure must not abort the batch.
-                # Record a blank prediction (dropped by report -> lower coverage) and
+                # Record a blank prediction (dropped by report -> lower sample_completion) and
                 # log the failure for the record.
                 prediction = ""
                 try:

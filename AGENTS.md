@@ -334,7 +334,7 @@ with a GAN-native data layer.
     never licenses adding a name back).
 - The stage makes the two stories distinguishable: `design_dangling_stripped`
   carries `stage` = `self_improve_success` / `self_improve_exhausted` plus
-  `outcome` = applied / exhausted / rejected / empty_patch / apply_failed.
+  `outcome` = applied / exhausted / rejected / no_code_patch / apply_failed.
 - **Convergent & idempotent** (nested / chained heal): both directions share ONE
   predicate ("does the committed tree resolve this name"), so forward pruning
   leaves `tools subset-of resolvable` and the reverse direction may only re-add a
@@ -360,7 +360,7 @@ with a GAN-native data layer.
   any task node, so returning the bare parent silently reverted every earlier
   self-upgrade at the next parent switch (measured 2026-11-02 `verify_deep_v4`:
   planner's `f5ad5a5` — a 125-line tool plus its registry entry — vanished in
-  outer 2, which then produced an `empty_patch` and the exit heal reported the
+  outer 2, which then produced a `no_code_patch` and the exit heal reported the
   name as "not registered"). Only `checkpoint.code.commit` was carrying it, and
   only the RESUME path reads that.
 - **The lift is conditional, and the condition is what makes it safe**: a

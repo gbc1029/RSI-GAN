@@ -80,11 +80,11 @@ def process_entry(entry, out_dname, model_name_or_path, model_patch_paths, root_
         # (the eval then records unresolved; the error stays in this log).
         model_patch = ''
         if eval_only:
-            # The parent supplies the patch; a MISSING patch (blank prediction,
-            # dropped by run_polyglot_eval) evaluates the UNMODIFIED exercise
-            # as an empty patch. It must NOT fall into in-container agent
-            # staging below: root_dir is unset on this path, so staging would
-            # crash with FileNotFoundError and lose the instance entirely.
+            # The parent supplies the patch; a MISSING patch (no prediction
+            # from the child) is recorded as no_solution_patch and SHORT-
+            # CIRCUITS below -- no eval.sh, no tests. It must NOT fall into
+            # in-container agent staging: root_dir is unset on this path, so
+            # staging would crash with FileNotFoundError and lose the instance.
             if external_patch is not None:
                 model_patch = external_patch
                 if model_patch.strip():
@@ -174,15 +174,16 @@ def process_entry(entry, out_dname, model_name_or_path, model_patch_paths, root_
             ]
             exec_result = container.exec_run(cmd, environment=env_vars, workdir='/testbed/')
             # An in-container agent failure (missing credentials offline, provider
-            # outage, agent bug) must NOT lose the instance: continue with an empty
-            # model_patch so the eval still runs and records the outcome
-            # (empty_patch/unresolved) -- the full failure stays in this docker log.
+            # outage, agent bug) must NOT lose the instance: continue with an
+            # empty model_patch so it is recorded as no_solution_patch (short-
+            # circuit, no tests) instead of disappearing -- the full failure
+            # stays in this docker log.
             log_container_output(exec_result, raise_error=False)
 
             # Copy output files back to host
             logger.info("Copying output files back to host")
             # Artifact tolerance: a crashed agent (no credentials offline, provider
-            # outage) writes NO chat history -- record the instance as empty_patch
+            # outage) writes NO chat history -- record the instance as no_solution_patch
             # instead of losing it. Same for the optional extra history files and
             # the model_patch probe below.
             try:
@@ -212,7 +213,7 @@ def process_entry(entry, out_dname, model_name_or_path, model_patch_paths, root_
         # Directly do eval
         eval_result = ''
         if not model_patch:
-            eval_result = 'empty_patch'
+            eval_result = 'no_solution_patch'
             result = {
             "instance_id": instance_id,
             "model_name_or_path": model_name_or_path,
@@ -423,11 +424,11 @@ def harness(
     # write report to file
     incomplete_ids = [result["instance_id"] for result in results if not result["success"]]
     completed_ids = [result["instance_id"] for result in results if result["success"]]
-    # Get resolved/unresolved/error/empty patch IDs from results
+    # Get resolved/unresolved/error/no-solution-patch IDs from results
     resolved_ids = []
     unresolved_ids = []
     error_ids = []
-    empty_patch_ids = []
+    no_solution_patch_ids = []
     unstopped_containers = []
     unremoved_images = []
 
@@ -437,8 +438,8 @@ def harness(
                 resolved_ids.append(result["instance_id"])
             elif result.get("eval_result") == "unresolved":
                 unresolved_ids.append(result["instance_id"])
-            elif result.get("eval_result") == "empty_patch":
-                empty_patch_ids.append(result["instance_id"]) 
+            elif result.get("eval_result") == "no_solution_patch":
+                no_solution_patch_ids.append(result["instance_id"])
             else:
                 error_ids.append(result["instance_id"])
     
@@ -448,12 +449,12 @@ def harness(
         "completed_instances": len(completed_ids),
         "resolved_instances": len(resolved_ids),
         "unresolved_instances": len(unresolved_ids),
-        "empty_patch_instances": len(empty_patch_ids),
+        "no_solution_patch_instances": len(no_solution_patch_ids),
         "error_instances": len(error_ids),
         "unstopped_instances": len(unstopped_containers),
         "completed_ids": list(sorted(completed_ids)),
         "incomplete_ids": list(sorted(incomplete_ids)),
-        "empty_patch_ids": list(sorted(empty_patch_ids)),
+        "no_solution_patch_ids": list(sorted(no_solution_patch_ids)),
         "submitted_ids": list(sorted(result["instance_id"] for result in results)),
         "resolved_ids": list(sorted(resolved_ids)),
         "unresolved_ids": list(sorted(unresolved_ids)),

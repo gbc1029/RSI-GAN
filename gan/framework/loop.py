@@ -19,7 +19,8 @@ Failure semantics:
   but never a parent.
 - bench score completely missing => imputed from same-parent siblings' median
   (else the parent's score); imputed scores are NOT used as the evaluator's anchor.
-- partial coverage => score kept, ``score_status="partial"``, ``coverage`` recorded.
+- partial coverage => score kept, ``score_status="partial"``, ``evaluated_coverage``
+  (graded/requested) and ``sample_completion`` (rows/requested) recorded.
 
 Checkpointing: ``checkpoint.json`` is the latest snapshot; outer boundaries
 additionally write an immutable numbered ``ckpt/outer_<N>.json``. An outer
@@ -91,7 +92,8 @@ def _report_view_for_evaluator(report_summary):
     cannot drift again. The B1 lesson (issue ``harness.infra``, g0/i-2): the
     old inline strip list named two scalars while ``label_distribution`` rode
     through with the ground-truth distribution, compromising the blind
-    protocol from the framework side. Process facts (coverage / sample_n /
+    protocol from the framework side. Process facts (evaluated_coverage /
+    sample_completion / sample_n /
     contract_ok / patch counts) survive; the objective outcome family is
     revealed only through the reveal mechanism, never through this payload.
     """
@@ -712,7 +714,8 @@ class GanLoop:
                 "cost_tokens": child.value.cost_tokens,
                 "cost_wallclock_s": child.value.cost_wallclock_s,
                 "score_status": child.value.score_status,
-                "coverage": child.value.coverage,
+                "evaluated_coverage": child.value.evaluated_coverage,
+                "sample_completion": child.value.sample_completion,
             },
             textual={
                 "weaknesses": getattr(ctx, "weaknesses", []),
@@ -2233,7 +2236,8 @@ class GanLoop:
 
             scores: List[float] = []
             per_question: Dict[str, List[float]] = {}
-            coverage = None
+            evaluated_coverage = None
+            sample_completion = None
             op_dist: Dict[str, int] = {}
             response_kind: Dict[str, int] = {}
             issues: List[Dict[str, Any]] = []
@@ -2248,8 +2252,10 @@ class GanLoop:
                     continue
                 if node.value.score is not None and node.value.score_status in _MEASURED:
                     scores.append(node.value.score)
-                if node.value.coverage is not None:
-                    coverage = node.value.coverage
+                if node.value.evaluated_coverage is not None:
+                    evaluated_coverage = node.value.evaluated_coverage
+                if node.value.sample_completion is not None:
+                    sample_completion = node.value.sample_completion
                 for qid, v in self._read_per_question(g).items():
                     per_question.setdefault(qid, []).append(v)
                 rec = (node.meta or {}).get("receipt") or {}
@@ -2329,7 +2335,8 @@ class GanLoop:
                     "per_question": {q: list(v) for q, v in per_question.items()},
                     "mean": float(statistics.mean(scores)) if scores else None,
                     "std": float(statistics.pstdev(scores)) if len(scores) > 1 else 0.0,
-                    "coverage": coverage,
+                    "evaluated_coverage": evaluated_coverage,
+                    "sample_completion": sample_completion,
                     "n_valid": len(scores),
                     "mae": mae,
                     # Fixed-root evaluation (docs/14 §5.5). ``mean`` above stays
@@ -3017,7 +3024,8 @@ class GanLoop:
                 "domain": (self.domains[0] if self.domains else None),
                 "score": child.value.score,
                 "score_status": child.value.score_status,
-                "coverage": child.value.coverage,
+                "evaluated_coverage": child.value.evaluated_coverage,
+                "sample_completion": child.value.sample_completion,
                 "report_sha": child.meta.get("report_sha"),
                 "valid_parent": child.valid_parent,
             }, writer=self.ledger_writer)
@@ -3052,7 +3060,7 @@ class GanLoop:
             # leave the design claiming a state the tree never reached).
             self._heal_self_design(role, outer, res,
                                    stage="self_improve_exhausted",
-                                   outcome=("exhausted" if rejected else "empty_patch"))
+                                   outcome=("exhausted" if rejected else "no_code_patch"))
             return
         roles_root = self._roles_root()
         if not roles_root:
@@ -4379,7 +4387,9 @@ class GanLoop:
                     "stagnation_reference": anchor_reference,
                     "anchor_points": anc_child,
                     "anchor_parent_points": anc_parent,
-                    "score_status": child.value.score_status, "coverage": child.value.coverage,
+                    "score_status": child.value.score_status,
+                    "evaluated_coverage": child.value.evaluated_coverage,
+                    "sample_completion": child.value.sample_completion,
                     "imputed": bool(child.meta.get("imputed")),
                     "valid_parent": child.valid_parent,
                     "no_improve": no_improve, "penalties": packet.penalties,

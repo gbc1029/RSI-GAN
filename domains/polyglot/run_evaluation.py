@@ -345,10 +345,10 @@ def get_dataset_from_preds(
         print(f"{len(completed_ids)} instances already run, skipping...")
         dataset = [i for i in dataset if i[KEY_INSTANCE_ID] not in completed_ids]
 
-    empty_patch_ids = {k for k, v in predictions.items() if v["model_patch"] == "" or v["model_patch"] is None}
+    no_solution_patch_ids = {k for k, v in predictions.items() if v["model_patch"] == "" or v["model_patch"] is None}
 
     # filter dataset to only instances with predictions
-    dataset = [i for i in dataset if i[KEY_INSTANCE_ID] in prediction_ids and i[KEY_INSTANCE_ID] not in empty_patch_ids]
+    dataset = [i for i in dataset if i[KEY_INSTANCE_ID] in prediction_ids and i[KEY_INSTANCE_ID] not in no_solution_patch_ids]
     return dataset
 
 
@@ -380,7 +380,7 @@ def make_run_report(
     unresolved_ids = set()
     incomplete_ids = set()
     # get instances with empty patches
-    empty_patch_ids = set()
+    no_solution_patch_ids = set()
 
     # iterate through dataset and check if the instance has been run
     for instance in full_dataset:
@@ -391,7 +391,7 @@ def make_run_report(
             continue
         prediction = predictions[instance_id]
         if prediction.get("model_patch", None) in ["", None]:
-            empty_patch_ids.add(instance_id)
+            no_solution_patch_ids.add(instance_id)
             continue
         report_file = (
             RUN_EVALUATION_LOG_DIR
@@ -433,7 +433,7 @@ def make_run_report(
     print(f"Instances incomplete: {len(incomplete_ids)}")
     print(f"Instances resolved: {len(resolved_ids)}")
     print(f"Instances unresolved: {len(unresolved_ids)}")
-    print(f"Instances with empty patches: {len(empty_patch_ids)}")
+    print(f"Instances with no solution patch: {len(no_solution_patch_ids)}")
     print(f"Instances with errors: {len(error_ids)}")
     print(f"Unstopped containers: {len(unstopped_containers)}")
     print(f"Unremoved images: {len(unremoved_images)}")
@@ -445,12 +445,12 @@ def make_run_report(
         "completed_instances": len(completed_ids),
         "resolved_instances": len(resolved_ids),
         "unresolved_instances": len(unresolved_ids),
-        "empty_patch_instances": len(empty_patch_ids),
+        "no_solution_patch_instances": len(no_solution_patch_ids),
         "error_instances": len(error_ids),
         "unstopped_instances": len(unstopped_containers),
         "completed_ids": list(sorted(completed_ids)),
         "incomplete_ids": list(sorted(incomplete_ids)),
-        "empty_patch_ids": list(sorted(empty_patch_ids)),
+        "no_solution_patch_ids": list(sorted(no_solution_patch_ids)),
         "submitted_ids": list(sorted(predictions.keys())),
         "resolved_ids": list(sorted(resolved_ids)),
         "unresolved_ids": list(sorted(unresolved_ids)),

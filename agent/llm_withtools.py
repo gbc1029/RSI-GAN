@@ -589,6 +589,12 @@ def chat_with_agent(
     tools_available=[],  # Empty list means no tools, 'all' means all tools
     multiple_tool_calls=False,  # Whether to allow multiple tool calls in a single response
     max_tool_calls=40,  # Maximum number of tool calls allowed in a single response, -1 for unlimited
+    single_llm_call=False,  # Terminal one-shot: make exactly ONE LLM call, with
+                          # NO tools loaded and NO tool dispatch. Used by the
+                          # format-repair turn: a no-tool turn that still parsed
+                          # a tool-call envelope used to feed "Tool not found"
+                          # back to the model (and, with max_tool_calls=0, loop
+                          # without bound). This flag removes the whole channel.
     max_total_tokens=None,  # Reserved cost keys (docs/10 §10): soft per-SESSION
                           # token budget (summed over the session's usage rows).
                           # The call that crosses it still completes; the next
@@ -783,6 +789,27 @@ def chat_with_agent(
     truncated = False
 
     try:
+        if single_llm_call:
+            # One request, one reply, then return. Do NOT load tools, parse a
+            # tool-call block, dispatch it, or append a feedback turn: a repair
+            # turn's only job is to restate the final answer in the required
+            # envelope. Returning the raw reply lets the caller's extractor
+            # decide whether the repair succeeded.
+            _emit(logging, trajectory_file, "input", text=msg)
+            response, new_msg_history, info = _counting_llm(
+                msg=msg,
+                model=model,
+                msg_history=new_msg_history,
+            )
+            _emit(logging, trajectory_file, "output", text=response,
+                  **_output_fields(info))
+            if return_info:
+                return new_msg_history, {
+                    "truncated": False, "tool_calls": 0, "repeat_break": False,
+                    "token_budget_exhausted": False,
+                    "total_tokens": (tokens_used if tokens_used else None)}
+            return new_msg_history
+
         # Load all tools
         all_tools = load_tools(logging=logging, names=tools_available,
                                tools_dir=tools_dir, report_path=load_report_path)
