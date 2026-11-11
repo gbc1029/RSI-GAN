@@ -66,7 +66,12 @@ def tool_info():
                 }
             },
             "required": ["command", "path"]
-        }
+        },
+        "param_aliases": {
+            "file_path": "path",
+            "old_string": "old_str",
+            "new_string": "new_str",
+        },
     }
 
 class FileHistory:

@@ -8,7 +8,6 @@ import inspect
 import json
 import os
 import socket
-import stat
 import subprocess
 import sys
 import threading
@@ -175,36 +174,6 @@ def _exact_keys(value: Dict[str, Any], expected: set[str], label: str) -> None:
         raise RoleProcessError(
             f"invalid {label} fields: expected {sorted(expected)}, got {sorted(value)}"
         )
-
-
-def _purge_dir_fd(fd: int) -> None:
-    for name in os.listdir(fd):
-        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
-        if stat.S_ISDIR(info.st_mode):
-            child = os.open(
-                name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                dir_fd=fd,
-            )
-            try:
-                _purge_dir_fd(child)
-            finally:
-                os.close(child)
-            os.rmdir(name, dir_fd=fd)
-        else:
-            os.unlink(name, dir_fd=fd)
-
-
-def _purge_role_workspace(output_dir: str, role: str, instance: str) -> None:
-    root = os.path.join(output_dir, "workspaces", role, instance)
-    if not os.path.exists(root):
-        return
-    fd = os.open(
-        root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-    )
-    try:
-        _purge_dir_fd(fd)
-    finally:
-        os.close(fd)
 
 
 def _dict_list(value: Any, label: str) -> None:
@@ -1455,34 +1424,35 @@ def _worker_main() -> None:
                                   if k in sig.parameters}
                     result = sink(*args, **kwargs)
             finally:
+                # Workspace lifecycle is parent-owned (AccessBroker.end_session
+                # runs in RoleProcess.call's finally). The child no longer
+                # purges it: that required the role to delete parent-created
+                # directories whose ACL mask is r-x, the exact gen2
+                # PermissionError ('bash.py') failure.
+                #
+                # Settled CM session -> ONE summary record on the event
+                # channel (docs/10 §11 D11). Emitted on the failure path
+                # too: the turns that DID run are a fact worth recording,
+                # and the parent's cost ledger must not read "no session"
+                # for a session that existed and then failed.
                 try:
-                    _purge_role_workspace(
-                        init["output_dir"], role_name,
-                        f"{init['instance']}__{expected_seat}")
-                finally:
-                    # Settled CM session -> ONE summary record on the event
-                    # channel (docs/10 §11 D11). Emitted on the failure path
-                    # too: the turns that DID run are a fact worth recording,
-                    # and the parent's cost ledger must not read "no session"
-                    # for a session that existed and then failed.
+                    if role.cm_session is not None:
+                        cm_wiring.emit_summary(
+                            role.cm_session, role=role_name,
+                            seat=expected_seat, genid=cm_genid,
+                            event_path=role_paths.events_path(
+                                init["output_dir"]))
+                except Exception as exc:  # noqa: BLE001 -- audit-only
                     try:
-                        if role.cm_session is not None:
-                            cm_wiring.emit_summary(
-                                role.cm_session, role=role_name,
-                                seat=expected_seat, genid=cm_genid,
-                                event_path=role_paths.events_path(
-                                    init["output_dir"]))
-                    except Exception as exc:  # noqa: BLE001 -- audit-only
-                        try:
-                            role_trajectory_log.append(
-                                role_paths.events_path(init["output_dir"]),
-                                {"type": "cm_session_summary_failed",
-                                 "role": role_name, "seat": expected_seat,
-                                 "reason": f"{type(exc).__name__}: {exc}"[:200]})
-                        except Exception:  # noqa: BLE001 -- sink is down
-                            pass
-                    finally:
-                        role.cm_session = None
+                        role_trajectory_log.append(
+                            role_paths.events_path(init["output_dir"]),
+                            {"type": "cm_session_summary_failed",
+                             "role": role_name, "seat": expected_seat,
+                             "reason": f"{type(exc).__name__}: {exc}"[:200]})
+                    except Exception:  # noqa: BLE001 -- sink is down
+                        pass
+                finally:
+                    role.cm_session = None
             if dataclasses.is_dataclass(result):
                 result = dataclasses.asdict(result)
             _json_bytes(result)

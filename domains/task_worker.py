@@ -377,11 +377,21 @@ def _run_polyglot_turn(agent, inputs):
 
     Kept as a small helper (not inlined in the child loop) so the repair trigger
     is testable without an LLM or a sandbox. Returns the final workspace diff.
+
+    The prediction for polyglot is ALWAYS the workspace diff, never the
+    response text: the framework-owned output contract tells the task agent
+    that the written solution files are the deliverable and the response is
+    only a 1-3 sentence summary (``derive_response_contract`` in
+    ``gan/framework/task_execution.py``).  Treating the response as the
+    prediction made every successful task look like a prose patch: the gate
+    rejected all 16/16 samples while the workspace held valid solutions.  The
+    empty-patch trigger therefore keys on the DIFF, not on the response.
     """
     _polyglot_prepare(inputs)
-    prediction, msg_history = agent.forward(inputs)
+    response, msg_history = agent.forward(inputs)
+    prediction = _polyglot_workspace_patch(inputs)
     if not (prediction or "").strip():
-        # A valid JSON answer with no workspace change is an EMPTY solution
+        # A valid JSON summary with no workspace change is an EMPTY solution
         # patch: the eval short-circuits and the question scores 0 without
         # exercising the tests. Give the SAME session exactly one bounded
         # tool-enabled repair turn, then recompute the diff. If it is still
@@ -400,7 +410,11 @@ def _run_polyglot_turn(agent, inputs):
             getattr(agent, "trajectory_file", None),
             {"kind": "empty_patch_repair_result",
              "patch_chars": len(prediction or ""),
-             "still_empty": not bool((prediction or "").strip())})
+             "still_empty": not bool((prediction or "").strip()),
+             # The response is deliberately NOT the prediction; record only
+             # its size so an offline audit can tell "summary present" from
+             # "extraction failed" without ever treating prose as a patch.
+             "agent_response_chars": len(response or "")})
     return prediction
 
 

@@ -6,8 +6,10 @@ import os
 import re
 import sys
 import json
+import inspect
 import time
 from functools import partial
+from typing import Dict, List
 
 from agent.llm import (get_response_from_llm, reset_llm_call_sink,
                        set_llm_call_sink)
@@ -160,29 +162,159 @@ def _dispatch_precheck(tool_name, tool_input):
     return None
 
 
-def _required_missing(entry, tool_input):
-    """Generic ``input_schema.required`` presence check (P-b, dispatch level).
+# The tool-call ENVELOPE is a protocol, not a tool parameter. These aliases are
+# frozen framework-side: every role/tool shares the same envelope grammar, and
+# an evolved tool must not be able to redefine it.
+ENVELOPE_ALIASES = ("input", "arguments", "args")
+_RESERVED_ENVELOPE_KEYS = frozenset(("tool_name", "tool_input", "response",
+                                     *ENVELOPE_ALIASES))
 
-    Refuses a call whose REQUIRED parameters are absent BEFORE tool code runs,
-    replacing the bare ``TypeError`` fallback with a uniform, fixable message.
-    Deliberately minimal:
-    - the schema is trusted only STRUCTURALLY -- a missing or malformed
-      ``required`` (schemas are not structure-validated; ops_review R-a③)
-      skips the check entirely and falls back to the TypeError backstop;
-    - presence only, NO type checks: an unvalidated schema must not be able
-      to reject calls the tool itself would accept;
-    - a non-dict ``tool_input`` counts as missing everything declared;
-    - the TypeError fallback in ``_run_captured`` stays as the backstop for
-      schema/signature drift (a C1/C2 concern never arises here: the call
-      fails before any tool work starts).
+
+def _entry_schema(entry):
+    """Canonical schema for dispatch checks.
+
+    Tools declare either a JSON-Schema ``input_schema`` or the registry-style
+    ``params_schema`` mapping (write_file uses the latter).  For the mapping
+    form the FUNCTION SIGNATURE supplies required/default information -- the
+    mapping itself only names properties (and often omits "optional").
     """
     info = entry.get("info") if isinstance(entry, dict) else None
     schema = info.get("input_schema") if isinstance(info, dict) else None
+    if isinstance(schema, dict):
+        if isinstance(schema.get("properties"), dict):
+            return schema
+        # Malformed/partial JSON schema: do NOT infer required names from the
+        # signature -- the historical P-b contract is skip-and-let-TypeError.
+        return {"type": "object", "properties": {}, "required": []}
+    params = info.get("params_schema") if isinstance(info, dict) else None
+    if schema is None and params is None:
+        # No declared schema: preserve the documented P-b contract -- skip the
+        # presence check and let the tool's own TypeError be the backstop.
+        return {"type": "object", "properties": {}, "required": []}
+    if schema is not None and not isinstance(schema, dict):
+        return {"type": "object", "properties": {}, "required": []}
+    props = params if isinstance(params, dict) else {}
+    required: List[str] = []
+    fn = entry.get("function") if isinstance(entry, dict) else None
+    try:
+        sig = inspect.signature(fn)
+        for param in sig.parameters.values():
+            if param.kind in (param.VAR_POSITIONAL, param.VAR_KEYWORD):
+                continue
+            if param.default is inspect.Parameter.empty:
+                required.append(param.name)
+    except (TypeError, ValueError):
+        pass
+    return {"type": "object", "properties": props, "required": required}
+
+
+def _normalize_key(text: str) -> str:
+    return "".join(ch for ch in str(text or "").lower() if ch.isalnum())
+
+
+def _param_aliases(entry) -> Dict[str, str]:
+    """Tool-owned parameter aliases (never protocol aliases)."""
+    info = entry.get("info") if isinstance(entry, dict) else None
+    raw = info.get("param_aliases") if isinstance(info, dict) else None
+    if not isinstance(raw, dict):
+        return {}
+    schema = _entry_schema(entry)
+    props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+    out: Dict[str, str] = {}
+    for src, dst in raw.items():
+        if not isinstance(src, str) or not isinstance(dst, str):
+            continue
+        if src in _RESERVED_ENVELOPE_KEYS or dst in _RESERVED_ENVELOPE_KEYS:
+            continue
+        if src in props or dst not in props:
+            continue
+        out[src] = dst
+    return out
+
+
+def _apply_param_aliases(entry, tool_input):
+    """Map declared aliases to canonical names; return (input, audit)."""
+    if not isinstance(tool_input, dict):
+        return tool_input, {}
+    aliases = _param_aliases(entry)
+    if not aliases:
+        return tool_input, {}
+    out = dict(tool_input)
+    used: Dict[str, str] = {}
+    for src, dst in aliases.items():
+        if src not in out:
+            continue
+        if dst not in out:
+            out[dst] = out.pop(src)
+            used[src] = dst
+        else:
+            # canonical value already present: the alias is redundant and
+            # must not become an unexpected kwarg.
+            out.pop(src, None)
+    return out, ({"param_alias_used": used} if used else {})
+
+
+def _required_missing(entry, tool_input):
+    """Generic required-parameter presence check (P-b, dispatch level).
+
+    Uses the canonical ``_entry_schema`` (input_schema OR params_schema +
+    function signature), so the check is not silently disabled for tools whose
+    registry metadata uses the legacy mapping form.  Presence only: an
+    unvalidated schema must not reject a call the tool itself would accept.
+    """
+    schema = _entry_schema(entry)
     req = schema.get("required") if isinstance(schema, dict) else None
     if not isinstance(req, list):
         return []
     given = tool_input if isinstance(tool_input, dict) else {}
     return [k for k in req if isinstance(k, str) and k not in given]
+
+
+def _diagnose_tool_input(tool_name, tool_input, entry, missing):
+    """Bounded, schema-driven hint for a rejected call.
+
+    Only KEY/TYPE/ENUM facts; never echoes content.  The mechanism exists
+    because a bare "missing path, content" left the model guessing whether the
+    envelope key or a parameter name was wrong (field round: 206 such errors,
+    only 16% corrected on the next call).
+    """
+    schema = _entry_schema(entry)
+    props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+    given = tool_input if isinstance(tool_input, dict) else {}
+    parts: List[str] = []
+    if not isinstance(tool_input, dict):
+        parts.append(f"input must be an object, got {type(tool_input).__name__}")
+        given = {}
+    unknown = [str(k) for k in given if str(k) not in props]
+    if missing:
+        for req in missing:
+            req_norm = _normalize_key(req)
+            candidates = []
+            for key in unknown:
+                key_norm = _normalize_key(key)
+                if key_norm == req_norm:
+                    candidates.append(key)
+                elif req_norm and (key_norm.startswith(req_norm)
+                                   or key_norm.endswith(req_norm)
+                                   or req_norm in key_norm):
+                    candidates.append(key)
+            if candidates:
+                parts.append(f'received "{candidates[0]}"; did you mean "{req}"?')
+    # Enum hints are advisory only (the tool/owner still decides); they never
+    # change dispatch behavior or reject a value the tool would accept.
+    for key, value in given.items():
+        prop = props.get(str(key)) if isinstance(props, dict) else None
+        allowed = prop.get("enum") if isinstance(prop, dict) else None
+        if not isinstance(allowed, list) or not allowed:
+            continue
+        if value not in allowed:
+            shown = str(value)[:60]
+            parts.append(f'"{key}" value {shown!r} is not one of: '
+                         + ", ".join(str(a) for a in allowed[:8]))
+    if not parts:
+        return ""
+    text = "Hint: " + " ".join(parts)
+    return text[:600]
 
 
 def process_tool_call(tools_dict, tool_name, tool_input, timeout_s=None):
@@ -203,13 +335,19 @@ def process_tool_call(tools_dict, tool_name, tool_input, timeout_s=None):
     read their session state via contextvars, and a bare executor thread would
     start with an empty context and break every context-dependent tool.
     """
-    denied = _dispatch_precheck(tool_name, tool_input)
-    if denied:
-        return denied, {"dispatch_rejected": True}
     timeout_s = int(timeout_s or _TOOL_CALL_TIMEOUT_S)
     if tool_name not in tools_dict:
         return f"Error: Tool '{tool_name}' not found", {}
     entry = tools_dict[tool_name]
+    tool_input, alias_audit = _apply_param_aliases(entry, tool_input)
+    denied = _dispatch_precheck(tool_name, tool_input)
+    if denied:
+        audit = {"dispatch_rejected": True, **alias_audit}
+        hint = _diagnose_tool_input(tool_name, tool_input, entry, [])
+        if hint:
+            denied = f"{denied}\n{hint}"
+            audit["tool_arg_hint"] = hint
+        return denied, audit
     meta = entry.setdefault("_meta", {})
     if meta.get("wedges", 0) >= _WEDGE_DISABLE_LIMIT:
         return (f"Error: tool '{tool_name}' is DISABLED for this session: it wedged "
@@ -220,8 +358,14 @@ def process_tool_call(tools_dict, tool_name, tool_input, timeout_s=None):
     # code runs (uniform message instead of the raw TypeError fallback).
     missing = _required_missing(entry, tool_input)
     if missing:
-        return (f"Error: tool '{tool_name}' is missing required parameter(s): "
-                f"{', '.join(missing)}", {"dispatch_rejected": True})
+        hint = _diagnose_tool_input(tool_name, tool_input, entry, missing)
+        text = (f"Error: tool '{tool_name}' is missing required parameter(s): "
+                f"{', '.join(missing)}")
+        audit = {"dispatch_rejected": True, **alias_audit}
+        if hint:
+            text = f"{text}\n{hint}"
+            audit["tool_arg_hint"] = hint
+        return text, audit
 
     fn = entry["function"]
     ctx = contextvars.copy_context()
@@ -253,7 +397,7 @@ def process_tool_call(tools_dict, tool_name, tool_input, timeout_s=None):
         return (f"Error executing tool '{tool_name}': {result}",
                 {"tool_stdout": _audit_text(out_proxy), "tool_stderr": _audit_text(err_proxy)})
 
-    audit = {}
+    audit = dict(alias_audit)
     printed = _audit_text(out_proxy)
     errd = _audit_text(err_proxy)
     if printed:
@@ -407,6 +551,30 @@ def _nullish(value):
     return False
 
 
+def _extract_envelope(payload):
+    """Return ``(tool_input, source)`` from one parsed call object.
+
+    The envelope is FROZEN protocol: accept the historical aliases and the
+    "arguments at top level" slip, but never interpret a tool-specific
+    parameter here.  Source is recorded so the trajectory can distinguish a
+    canonical call from a repaired one.
+    """
+    if not isinstance(payload, dict):
+        return {}, "empty"
+    raw = payload.get("tool_input")
+    if not _nullish(raw):
+        return raw, "tool_input"
+    for key in ENVELOPE_ALIASES:
+        value = payload.get(key)
+        if not _nullish(value):
+            return value, key
+    extras = {k: v for k, v in payload.items()
+              if k not in _RESERVED_ENVELOPE_KEYS}
+    if extras:
+        return extras, "top_level"
+    return {}, "empty"
+
+
 def check_for_tool_uses(response):
     """
     Checks if the response contains one or more tool calls in json code blocks.
@@ -460,13 +628,18 @@ def check_for_tool_uses(response):
             # level and execute the call; string answers are untouched.
             resp = tool_use.get('response')
             if isinstance(resp, dict):
-                name, inp = resp.get('tool_name'), resp.get('tool_input')
+                name = resp.get('tool_name')
                 if not _nullish(name):
-                    tool_uses.append({'tool_name': name,
-                                      'tool_input': {} if _nullish(inp) else inp})
+                    inp, src = _extract_envelope(resp)
+                    item = {'tool_name': name, 'tool_input': inp}
+                    if src != "tool_input":
+                        item['input_source'] = src
+                    tool_uses.append(item)
                     continue
-            name, inp = tool_use.get('tool_name'), tool_use.get('tool_input')
-            name_null, inp_null = _nullish(name), _nullish(inp)
+            name = tool_use.get('tool_name')
+            name_null = _nullish(name)
+            inp, src = _extract_envelope(tool_use)
+            inp_null = _nullish(inp)
             if name_null and inp_null:
                 # A block carrying no usable tool_name AND no tool_input is
                 # the agent's ANSWER payload (the task template answers as
@@ -479,8 +652,11 @@ def check_for_tool_uses(response):
                 _note('tool_input present but tool_name is null/missing — '
                       'name the tool you intend to call')
                 continue
-            tool_uses.append({'tool_name': name,
-                              'tool_input': {} if inp_null else inp})
+            item = {'tool_name': name,
+                    'tool_input': {} if inp_null else inp}
+            if src != "tool_input":
+                item['input_source'] = src
+            tool_uses.append(item)
         except json.JSONDecodeError as e:
             # Field audit smoke_1030_204345 (go__poker): the bare "invalid
             # JSON" reason gave the model nothing to act on -- it re-emitted
@@ -945,9 +1121,19 @@ def chat_with_agent(
                 for tool_use in tool_uses:
                     tool_name = tool_use['tool_name']
                     tool_input = tool_use['tool_input']
-                    _emit(logging, trajectory_file, "tool_call", tool=tool_name, input=tool_input)
+                    call_fields = {"tool": tool_name, "input": tool_input}
+                    if tool_use.get("input_source"):
+                        call_fields["input_source"] = tool_use["input_source"]
+                    _emit(logging, trajectory_file, "tool_call", **call_fields)
                     tool_output, tool_audit = process_tool_call(
                         tools_dict, tool_name, tool_input, timeout_s=tool_timeout_s)
+                    if tool_audit.get("param_alias_used"):
+                        _emit(logging, trajectory_file, "tool_param_alias_used",
+                              tool=tool_name,
+                              aliases=tool_audit["param_alias_used"])
+                    if tool_audit.get("tool_arg_hint"):
+                        _emit(logging, trajectory_file, "tool_arg_hint",
+                              tool=tool_name, hint=tool_audit["tool_arg_hint"])
                     num_tool_calls += 1
                     # A dispatched call resets the output-incomplete retry
                     # counter (docs/17 §16.7): "consecutive" is literal -- a

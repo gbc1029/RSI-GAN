@@ -41,6 +41,73 @@ def _modify_depth(records: List[Dict[str, Any]]) -> int:
     return 0
 
 
+def _prediction_delivery_audit(predictions_path: str,
+                               domain: str) -> Optional[Dict[str, Any]]:
+    """Count whether polyglot predictions are actually unified diffs.
+
+    This is the framework-side fact that distinguishes "the agent produced no
+    deliverable" from "the delivery chain turned a valid workspace into prose".
+    It is score-free and deliberately narrow (polyglot only): the prediction
+    representation is the contract this domain declares.
+    """
+    if domain != "polyglot":
+        return None
+    out: Dict[str, Any] = {"rows": 0, "nonempty": 0, "diff": 0, "blank": 0,
+                           "missing": False}
+    if not os.path.isfile(predictions_path):
+        out["missing"] = True
+        return out
+    try:
+        with open(predictions_path, "r", encoding="utf-8", newline="") as f:
+            for row in csv.DictReader(f):
+                value = str(row.get("prediction") or "")
+                out["rows"] += 1
+                if not value.strip():
+                    out["blank"] += 1
+                    continue
+                out["nonempty"] += 1
+                stripped = value.lstrip()
+                if "diff --git" in value or (
+                        stripped.startswith("--- ") and "\n+++ " in value):
+                    out["diff"] += 1
+    except OSError:
+        out["missing"] = True
+    return out
+
+
+def _classify_zero_coverage(domain: str, report_summary: Dict[str, Any],
+                            delivery_audit: Optional[Dict[str, Any]],
+                            report_present: bool, harness_rc: int
+                            ) -> tuple[str, str, str]:
+    """Return ``(admission, fault_owner, failure_stage)`` for coverage==0.
+
+    Conservative by design: only a POSITIVE task-attributable fact yields
+    ``process_only``; unknown/ambiguous cases are framework-invalid, never a
+    silent benchmark zero.  (Planner-caused bootstrap regressions are a later
+    workstream, deliberately out of scope here.)
+    """
+    if harness_rc != 0 or not report_present:
+        return "skip_infra", "framework", "harness"
+    if domain != "polyglot" or not delivery_audit:
+        return "skip_infra", "framework", "unknown"
+    rows = int(delivery_audit.get("rows") or 0)
+    nonempty = int(delivery_audit.get("nonempty") or 0)
+    diff = int(delivery_audit.get("diff") or 0)
+    if rows <= 0 or delivery_audit.get("missing"):
+        return "skip_infra", "framework", "delivery"
+    if nonempty == 0:
+        # Every row is blank: the task agent never produced a deliverable.
+        return "process_only", "task_agent", "task_run"
+    if diff == 0:
+        # Non-empty rows but no diff: the parent-side delivery chain (or a
+        # tool-call parser regression) produced prose where a patch was
+        # required.  This is the exact failure mode of the 2026-11-10 run.
+        return "skip_infra", "framework", "delivery"
+    # A diff exists, so the artifact reached the gate; all-rejected then means
+    # the agent's diff was unusable, not that the chain lost it.
+    return "process_only", "task_agent", "delivery"
+
+
 def _final_output_summary(
     predictions_path: str,
     max_rows: int = 50,
@@ -620,6 +687,7 @@ class DomainTaskRunner:
 
         output_path = os.path.dirname(report_path)
         os.makedirs(output_path, exist_ok=True)
+        predictions_path = os.path.join(output_path, "predictions.csv")
         if self.domain == "polyglot":
             # Arch 2: the child's predictions are unified diffs; the parent
             # applies them inside the eval container and scores resolved/total.
@@ -850,6 +918,9 @@ class DomainTaskRunner:
                       f"(score will read None/failed): {report_path}")
         score = tx.extract_score(report, self.score_key, self.domain)
         report_summary = tx.compute_report_summary(report, self.num_samples, self.output_contract)
+        delivery_audit = _prediction_delivery_audit(predictions_path, self.domain)
+        if delivery_audit is not None:
+            report_summary["delivery_audit"] = delivery_audit
         # polyglot patch-gate aggregate (counts only): one durable event per
         # generation so the repaired/rejected rates are greppable in
         # events.jsonl without opening report.json (the small_1028_0046
@@ -881,18 +952,53 @@ class DomainTaskRunner:
                       event_path=paths.events_path(self.output_dir),
                       event_type="evidence_copy_failed", genid=str(genid))
 
-        # score status (unscored taxonomy; imputation is decided by the loop)
+        # Score status + evaluation admission are SEPARATE decisions.
+        #
+        # A benchmark score only exists when at least one sample was graded.
+        # ``coverage == 0`` therefore NEVER becomes a benchmark 0.0: the run is
+        # either a task-attributable delivery failure (process_only; the
+        # evaluator still gets the process evidence) or a framework/infra
+        # failure (invalid; no normal evaluator, no evolution).
+        cov = report_summary.get("evaluated_coverage")
+        comp = report_summary.get("sample_completion")
+        admission = "normal"
+        fault_owner = None
+        failure_stage = None
         if score is None:
-            score_status = "failed"
-            invalid_reason = None if report is not None else (
-                "harness_failed" if rc != 0 else "no_report"
-            )
+            admission, fault_owner, failure_stage = _classify_zero_coverage(
+                self.domain, report_summary, delivery_audit,
+                report is not None, rc)
+            if admission == "process_only":
+                score_status = "task_failed"
+                invalid_reason = "task_failed"
+            elif admission == "skip_infra":
+                score_status = "invalid"
+                invalid_reason = fault_owner or "framework"
+            else:
+                score_status = "failed"
+                invalid_reason = None if report is not None else (
+                    "harness_failed" if rc != 0 else "no_report"
+                )
+        elif cov == 0:
+            admission, fault_owner, failure_stage = _classify_zero_coverage(
+                self.domain, report_summary, delivery_audit,
+                report is not None, rc)
+            # No graded sample => no benchmark score.  ``extract_score`` may
+            # return 0.0 (resolved/total), which would masquerade as a real
+            # measurement.
+            score = None
+            score_status = ("task_failed" if admission == "process_only"
+                            else "invalid")
+            invalid_reason = ("task_failed" if admission == "process_only"
+                              else fault_owner or "framework")
         else:
-            cov = report_summary.get("evaluated_coverage")
-            comp = report_summary.get("sample_completion")
             score_status = "partial" if any(
                 x is not None and x < 1.0 for x in (cov, comp)) else "ok"
             invalid_reason = None
+
+        artifact_valid = score_status in ("ok", "partial")
+        benchmark_score = score if score is not None else None
+        fitness_score = 0.0 if score_status == "task_failed" else benchmark_score
 
         parent_score = parent.value.score if parent is not None else None
         delta = (score - parent_score) if (score is not None and parent_score is not None) else None
@@ -927,6 +1033,13 @@ class DomainTaskRunner:
                 "report_summary": report_summary,
                 "score_status": score_status,
                 "invalid_reason": invalid_reason,
+                "admission": admission,
+                "fault_owner": fault_owner,
+                "failure_stage": failure_stage,
+                "artifact_valid": bool(artifact_valid),
+                "benchmark_score": benchmark_score,
+                "fitness_score": fitness_score,
+                "delivery_audit": delivery_audit,
                 "toolset_report": toolset_report,
                 "design_stripped": design_stripped or None,
                 "final_output_summary": final_output_summary,

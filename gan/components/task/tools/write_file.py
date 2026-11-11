@@ -39,6 +39,13 @@ def tool_info():
                      "description": "write (default) overwrites; append adds "
                                     "to the existing file (creates if absent)"},
         },
+        # Tool-owned compatibility aliases (the tool contract, not the frozen
+        # envelope).  Agent edits to this tool must update this map atomically.
+        "param_aliases": {
+            "file_path": "path",
+            "filename": "path",
+            "text": "content",
+        },
     }
 
 

@@ -293,10 +293,13 @@ class AccessBroker:
         Granted source is copied into the workspace on demand, so clearing it is
         safe: it is never the only copy.
 
-        A failed clear drops the role's grants and RE-RAISES so the caller can
-        log it loudly: stale copies can no longer enter a patch. Their bytes do
-        stay on disk, though -- a later default grant keeps the existing copy
-        (``if_absent``), so recovery needs ``refresh=true`` or a manual clean-up.
+        A failed clear QUARANTINES the role workspace instead of leaving a stale
+        tree behind.  Renaming the whole role directory needs write permission
+        only on ``workspaces/`` (owned by the run user), never traversal of a
+        role-owned ``0700`` subtree -- so a permission failure cannot keep stale
+        source readable by the next session.  Grants and trajectory scopes are
+        dropped in every outcome; if quarantine itself fails the error is
+        re-raised (fail closed, never silently continue on a stale tree).
 
         Every instance that still holds EDITED files is backed up first (under
         ``workspaces/_backup/<role>/<instance>/``, outside the cleared tree) --
@@ -317,12 +320,23 @@ class AccessBroker:
         if os.path.isdir(p):
             try:
                 shutil.rmtree(p)
-            except OSError:
-                # still drop the grants: never let them point at a workspace we
-                # could not reset (that is the state that would win if_absent)
+            except OSError as exc:
+                quarantine = self._quarantine_role(role)
                 self._drop_role_grants(role)
-                raise
+                self._drop_role_scopes(role)
+                self.log_event({
+                    "type": "workspace_cleanup_failed", "role": str(role),
+                    "phase": "clear_workspace",
+                    "error": f"{type(exc).__name__}: {exc}"[:160],
+                    "quarantined": bool(quarantine),
+                    "quarantine_path": quarantine,
+                    "ts": time.time(),
+                })
+                if quarantine is None:
+                    raise
+                return
         self._drop_role_grants(role)
+        self._drop_role_scopes(role)
 
     @staticmethod
     def _purge_dir_fd(fd: int) -> None:
@@ -349,24 +363,77 @@ class AccessBroker:
         # backup is the "undo" the deep-write flow needs.
         if node_id is not None:
             self._backup_session_src(role, node_id, "session_reset")
-        if os.path.lexists(root):
-            if os.name == "posix":
-                fd = os.open(
-                    root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                )
-                try:
-                    self._purge_dir_fd(fd)
-                finally:
-                    os.close(fd)
-            else:
-                for name in os.listdir(root):
-                    path = os.path.join(root, name)
-                    if os.path.isdir(path) and not os.path.islink(path):
-                        shutil.rmtree(path)
-                    else:
-                        os.unlink(path)
-        self.grants.pop(key, None)
-        self._trajectory_scopes.pop(key, None)
+        try:
+            if os.path.lexists(root):
+                if os.name == "posix":
+                    fd = os.open(
+                        root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    )
+                    try:
+                        self._purge_dir_fd(fd)
+                    finally:
+                        os.close(fd)
+                else:
+                    for name in os.listdir(root):
+                        path = os.path.join(root, name)
+                        if os.path.isdir(path) and not os.path.islink(path):
+                            shutil.rmtree(path)
+                        else:
+                            os.unlink(path)
+        except OSError as exc:
+            # A role-owned 0700 directory can defeat the recursive purge.  Move
+            # the whole instance tree aside (rename needs only the parent's write
+            # permission), so the next session starts empty and the old bytes are
+            # retained as quarantine evidence rather than served again.
+            quarantine = self._quarantine_instance(role, node_id)
+            self.log_event({
+                "type": "workspace_cleanup_failed", "role": str(role),
+                "node_id": str(node_id), "phase": "session_reset",
+                "error": f"{type(exc).__name__}: {exc}"[:160],
+                "quarantined": bool(quarantine),
+                "quarantine_path": quarantine,
+                "ts": time.time(),
+            })
+            if quarantine is None:
+                raise
+        finally:
+            # The capability surface is revocable even when the bytes are not:
+            # never leave grants/scopes pointing at a workspace we failed to
+            # purge or quarantine.
+            self.grants.pop(key, None)
+            self._trajectory_scopes.pop(key, None)
+
+    def _quarantine_instance(self, role: str, node_id: Any) -> Optional[str]:
+        """Rename one instance workspace into ``workspaces/_quarantine``."""
+        root = os.path.join(self.workspaces_dir, str(role), str(node_id))
+        if not os.path.lexists(root):
+            return None
+        dest = os.path.join(self.workspaces_dir, "_quarantine", str(role),
+                            f"{node_id}-{time.time_ns()}")
+        try:
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            os.replace(root, dest)
+            return dest
+        except OSError:
+            return None
+
+    def _quarantine_role(self, role: str) -> Optional[str]:
+        """Rename one role workspace root into ``workspaces/_quarantine``."""
+        root = os.path.join(self.workspaces_dir, str(role))
+        if not os.path.lexists(root):
+            return None
+        dest = os.path.join(self.workspaces_dir, "_quarantine", str(role),
+                            f"{time.time_ns()}")
+        try:
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            os.replace(root, dest)
+            return dest
+        except OSError:
+            return None
+
+    def _drop_role_scopes(self, role: str) -> None:
+        for k in [k for k in self._trajectory_scopes if k[0] == role]:
+            self._trajectory_scopes.pop(k, None)
 
     def begin_session(self, role: str, node_id: Any) -> None:
         """Start with no grant, trajectory, or workspace state from an earlier call."""
@@ -606,6 +673,14 @@ class AccessBroker:
                                      base_root=base_root, backup_dir=backup_dir,
                                      discarded=discarded)
 
+        # Directory ACLs suffer the same umask-mask problem as files: a
+        # ``copytree`` directory keeps its source mode (e.g. 0755), and the
+        # inherited role entry is then masked to r-x -- the role can READ the
+        # tree but cannot unlink anything in it.  Normalise every directory in
+        # the instance workspace to group-writable (0770) so cleanup and later
+        # edits do not depend on the source tree's modes.
+        self._chmod_tree_dirs(src_root)
+
         rec = {
             "type": "source_access_grant",
             "role": role,
@@ -637,6 +712,23 @@ class AccessBroker:
                             "discarded": discarded,
                             "backup_dir": backup_dir if discarded else None}
         return granted
+
+    @staticmethod
+    def _chmod_tree_dirs(root: str) -> None:
+        """Best-effort 0770 on every directory under a workspace root.
+
+        The role's ACL mask is rewritten by chmod; a failure is advisory (the
+        parent may not own a directory a role created), and cleanup has its own
+        quarantine fallback.
+        """
+        try:
+            for dirpath, _dirnames, _files in os.walk(root):
+                try:
+                    os.chmod(dirpath, 0o770)
+                except OSError:
+                    continue
+        except OSError:
+            return
 
     def _unreadable_grants(self, granted: List[str], src_root: str) -> List[str]:
         """Granted paths that are NOT readable in the workspace right now.

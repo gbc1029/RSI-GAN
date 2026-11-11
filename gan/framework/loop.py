@@ -74,6 +74,8 @@ _EVALUATOR_META_KEYS = (
     "toolset_report",          # design-claims vs assembly
     "design_stripped",         # healing record
     "harness_rc", "invalid_reason", "score_status", "imputed",
+    "admission", "fault_owner", "failure_stage", "artifact_valid",
+    "benchmark_score", "fitness_score", "delivery_audit",
     "modify_depth",
     "final_output_summary",
     # deliberately NOT here: "records" (planner rationale), "receipt" (projected
@@ -921,6 +923,15 @@ class GanLoop:
         if status == "invalid":
             child.valid_parent = False
             child.value.score_status = "invalid"
+            return
+        if status == "task_failed":
+            # No graded sample, but the failure is attributable to the task
+            # agent.  It is a real candidate failure (never imputed, never a
+            # benchmark zero); the evaluator still gets process evidence.
+            child.valid_parent = False
+            child.value.score_status = "task_failed"
+            child.meta["invalid_reason"] = "task_failed"
+            child.meta.setdefault("fitness_score", 0.0)
             return
         if status == "failed":
             child.valid_parent = False
@@ -4154,6 +4165,36 @@ class GanLoop:
                     self._save_checkpoint("inner", outer, inner)
                     continue
 
+                # Evaluation admission is a SEPARATE decision from scoring.
+                # A framework/infra failure must not be handed to the normal
+                # evaluator: it would look like a task-agent defect (the
+                # 2026-11-10 polyglot delivery-chain bug taught exactly that).
+                admission = child.meta.get("admission") or "normal"
+                if admission == "skip_infra":
+                    detail = {
+                        "fault_owner": child.meta.get("fault_owner"),
+                        "failure_stage": child.meta.get("failure_stage"),
+                        "delivery_audit": child.meta.get("delivery_audit"),
+                        "score_status": child.value.score_status,
+                    }
+                    self.log_event({
+                        "type": "eval_skipped_infra", "genid": str(genid),
+                        "outer": outer, "inner": inner,
+                        **detail,
+                    })
+                    self.log_event({
+                        "type": "run_degraded", "genid": str(genid),
+                        "outer": outer, "inner": inner,
+                        "reason": "framework_infra",
+                        **detail,
+                    })
+                    self._finalize_invalid_node(
+                        child, "framework_infra",
+                        f"{child.meta.get('fault_owner')}/"
+                        f"{child.meta.get('failure_stage')}", outer, inner)
+                    self._save_checkpoint("inner", outer, inner)
+                    continue
+
                 # evaluator (execute even for missing bench; pass imputed info, not as anchor)
                 benchmark_for_eval = None if child.meta.get("imputed") else child.value.score
                 # Ablation switches for the evaluate seat (docs/11).
@@ -4236,6 +4277,10 @@ class GanLoop:
                                 "report_summary": report_view,
                                 "score_status": child.value.score_status,
                                 "imputed": bool(child.meta.get("imputed")),
+                                "admission": admission,
+                                "fault_owner": child.meta.get("fault_owner"),
+                                "failure_stage": child.meta.get("failure_stage"),
+                                "artifact_valid": child.meta.get("artifact_valid"),
                                 # Task-side CM health (docs/19 §12.44 D3):
                                 # a process fact for attribution (the agent
                                 # ran on the fail-open preset this round). The

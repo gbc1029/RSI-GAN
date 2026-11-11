@@ -66,7 +66,11 @@ command itself (sed -n line ranges, grep, redirect to a file and view it).
                 }
             },
             "required": ["command"]
-        }
+        },
+        "param_aliases": {
+            "cmd": "command",
+            "script": "command",
+        },
     }
 
 

@@ -28,23 +28,51 @@ def _schema_issue(info):
       silent degradation, never an availability loss).
     """
     schema = info.get("input_schema") if isinstance(info, dict) else None
-    if schema is None:
+    params = info.get("params_schema") if isinstance(info, dict) else None
+    if schema is None and params is None:
         return None, None
-    if not isinstance(schema, dict):
+    if schema is not None and not isinstance(schema, dict):
         return None, (f"input_schema is {type(schema).__name__}, not dict "
                       f"(P-b precheck inactive)")
-    req = schema.get("required")
-    if req is None:
-        return None, None
-    if not isinstance(req, list) or any(not isinstance(k, str) for k in req):
-        return None, ("input_schema.required is not a list of strings "
-                      "(P-b precheck inactive)")
-    props = schema.get("properties")
-    if isinstance(props, dict):
-        ghost = [k for k in req if k not in props]
-        if ghost:
-            return (f"required names not declared in properties: {ghost} "
-                    f"(every call would be dispatch-rejected)", None)
+    if schema is None:
+        if not isinstance(params, dict):
+            return None, (f"params_schema is {type(params).__name__}, not dict "
+                          f"(P-b precheck inactive)")
+        props = params if isinstance(params, dict) else {}
+    else:
+        req = schema.get("required")
+        if req is not None:
+            if not isinstance(req, list) or any(not isinstance(k, str) for k in req):
+                return None, ("input_schema.required is not a list of strings "
+                              "(P-b precheck inactive)")
+            props = schema.get("properties")
+            if isinstance(props, dict):
+                ghost = [k for k in req if k not in props]
+                if ghost:
+                    return (f"required names not declared in properties: {ghost} "
+                            f"(every call would be dispatch-rejected)", None)
+        props = schema.get("properties")
+    if not isinstance(props, dict):
+        props = {}
+    aliases = info.get("param_aliases")
+    if aliases is not None:
+        if not isinstance(aliases, dict):
+            return f"param_aliases is {type(aliases).__name__}, not dict", None
+        if len(aliases) > 8:
+            return "param_aliases has more than 8 entries", None
+        reserved = {"tool_name", "tool_input", "input", "arguments", "args",
+                    "response"}
+        for src, dst in aliases.items():
+            if not isinstance(src, str) or not isinstance(dst, str):
+                return "param_aliases keys/values must be strings", None
+            if src in reserved or dst in reserved:
+                return f"param_aliases uses reserved envelope key: {src!r}->{dst!r}", None
+            if src in props:
+                return (f"param_aliases source {src!r} is already a declared "
+                        f"property", None)
+            if dst not in props:
+                return (f"param_aliases target {dst!r} is not a declared "
+                        f"property", None)
     return None, None
 
 
