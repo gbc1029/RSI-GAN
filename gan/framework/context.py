@@ -59,6 +59,15 @@ def reset_plan_context(token) -> None:
 _EVAL_CTX: contextvars.ContextVar = contextvars.ContextVar("gan_eval_ctx", default=None)
 
 
+# Fields the evaluator may revise on a THIS-ROUND issue (docs/20 §6). The
+# handle (`issue_id`), the cross-round identity (`issue_key`, except the
+# `other.new` escape hatch) and provenance are framework-owned.
+_AMENDABLE_FIELDS = ("description", "severity", "evidence", "suggested_fix")
+# Minimum length of a retraction reason: a withdrawal without a stated reason is
+# not auditable, and the whole point of keeping it is the audit trail.
+RETRACT_REASON_MIN_CHARS = 10
+
+
 @dataclass
 class EvalContext:
     predicted_score: Optional[float] = None
@@ -77,11 +86,121 @@ class EvalContext:
     def add_issue(self, issue: Dict[str, Any]) -> None:
         self.issues.append(issue)
 
-    def add_fix_verdict(self, issue_id: str, fixed: bool, evidence: str = "") -> None:
-        self.fix_verdicts.append({
-            "issue_id": issue_id, "fixed": bool(fixed), "evidence": evidence or "",
-            "judged_by": "evaluator",
-        })
+    def add_fix_verdict(self, issue_id: str, fixed: bool, evidence: str = "") -> str:
+        """Record the FIX VERDICT for one issue — upsert by ``issue_id``.
+
+        A verdict is a FINAL VALUE (docs/20 §6): the blind phase and the reveal
+        phase may both judge the same issue, and the later call replaces the
+        earlier one. It used to append, which made every re-judge a second
+        observation and inflated the issue ledger's counters (measured:
+        ``other.new`` raised once was folded as ``judged=2 / judged_fixed=2``).
+
+        Returns ``"recorded"`` (new) or ``"updated"`` (replaced in place) so the
+        tool can tell the model which one happened; the position is preserved so
+        the delivered order still follows the reporting order.
+        """
+        item = {"issue_id": issue_id, "fixed": bool(fixed),
+                "evidence": evidence or "", "judged_by": "evaluator"}
+        for i, cur in enumerate(self.fix_verdicts):
+            if isinstance(cur, dict) and str(cur.get("issue_id")) == str(issue_id):
+                self.fix_verdicts[i] = item
+                return "updated"
+        self.fix_verdicts.append(item)
+        return "recorded"
+
+    # -- this round's issue list: amend / retract (docs/20 §6) -------------
+    def find_issue(self, issue_id: str) -> Optional[Dict[str, Any]]:
+        for it in self.issues:
+            if isinstance(it, dict) and str(it.get("issue_id")) == str(issue_id):
+                return it
+        return None
+
+    def _issue_ids(self) -> str:
+        ids = [str(it.get("issue_id")) for it in self.issues
+               if isinstance(it, dict) and it.get("issue_id")]
+        return ", ".join(ids) if ids else "(none)"
+
+    def amend_issue(self, iid: str = "", **fields: Any) -> str:
+        """Revise a THIS-ROUND issue in place; returns a message or an error.
+
+        Only the reporting fields are revisable. A parent-round issue (``judge_fix``
+        territory) is refused: the previous round's conclusion is frozen, and the
+        only act available on it is a fix verdict. ``issue_key`` may be re-set ONLY
+        while it still holds the ``other.new`` escape hatch (a mistyped key must be
+        repairable; a planner-owned/evaluator-owned key is a settled identity).
+        """
+        # `issue_id` may also arrive INSIDE the field bag (a caller spreading a
+        # dict); it is framework-owned, so it is captured and refused rather than
+        # shadowing the target.
+        attempted_id = fields.pop("issue_id", None)
+        issue_id = str(iid or attempted_id or "")
+        it = self.find_issue(issue_id)
+        if it is None:
+            return (f"Error: unknown issue_id '{issue_id}'; this round has: "
+                    f"{self._issue_ids()}")
+        if it.get("retracted"):
+            return (f"Error: issue '{issue_id}' was retracted; it cannot be amended "
+                    f"(re-report it as a new issue if the finding is real).")
+        applied: Dict[str, Any] = {}
+        skipped: List[str] = []
+        if attempted_id is not None and str(attempted_id) != issue_id:
+            skipped.append("issue_id (framework-owned)")
+        for k, v in (fields or {}).items():
+            if k in _AMENDABLE_FIELDS:
+                if v is not None:
+                    applied[k] = v
+                continue
+            if k == "issue_key":
+                from gan.framework.issue_keys import (normalize_issue_key,
+                                                     validate_issue_key)
+                if str(it.get("issue_key")) != "other.new":
+                    skipped.append(f"issue_key (only re-settable from 'other.new', "
+                                   f"current '{it.get('issue_key')}')")
+                    continue
+                err = validate_issue_key(v)
+                if err:
+                    skipped.append(f"issue_key ({err})")
+                    continue
+                applied["issue_key"] = normalize_issue_key(v)
+                continue
+            if k in ("issue_id", "retracted", "retract_reason"):
+                skipped.append(f"{k} (framework-owned)")
+                continue
+            if v is not None:
+                skipped.append(f"{k} (not an amendable field)")
+        if not applied:
+            return (f"Error: nothing amended on '{issue_id}'; amendable fields: "
+                    f"{', '.join(_AMENDABLE_FIELDS)} (+ issue_key while 'other.new'). "
+                    f"Refused: {'; '.join(skipped) if skipped else 'none given'}")
+        it.update(applied)
+        it["amended"] = int(it.get("amended") or 0) + 1
+        msg = f"issue '{issue_id}' amended: {', '.join(sorted(applied))}"
+        if skipped:
+            msg += f"; refused: {'; '.join(skipped)}"
+        return msg
+
+    def retract_issue(self, issue_id: str, reason: str) -> str:
+        """Withdraw a THIS-ROUND issue (a self-admitted false report).
+
+        Retraction is pre-delivery by construction: it happens inside
+        ``evaluate()`` whereas the planner only ever sees `make_feedback`'s
+        output, so a retracted issue is never delivered, never judged and never
+        folded as "raised" — its trace lives in ``eval.json`` and (optional) in
+        the issue ledger's ``retracted`` counter. Idempotent.
+        """
+        it = self.find_issue(issue_id)
+        if it is None:
+            return (f"Error: unknown issue_id '{issue_id}'; this round has: "
+                    f"{self._issue_ids()}")
+        why = str(reason or "").strip()
+        if len(why) < RETRACT_REASON_MIN_CHARS:
+            return (f"Error: a retraction needs a reason of at least "
+                    f"{RETRACT_REASON_MIN_CHARS} characters (got {len(why)}).")
+        if it.get("retracted"):
+            return f"issue '{issue_id}' was already retracted"
+        it["retracted"] = True
+        it["retract_reason"] = why
+        return f"issue '{issue_id}' retracted (it will not be delivered to the planner)"
 
 
 def set_eval_context(ctx: EvalContext):

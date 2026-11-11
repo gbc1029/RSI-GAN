@@ -1,4 +1,9 @@
-"""report_issue - record a discovered issue (tracked through the issue-outcome classification)."""
+"""report_issue - record a discovered issue (tracked through the issue-outcome classification).
+
+The issue stays editable for the rest of THIS round (`docs/20 §6`): `amend_issue`
+revises its reporting fields, `retract_issue` withdraws it before delivery. Both
+refuse a previous round's issue, which is frozen and only supports `judge_fix`.
+"""
 from gan.framework.context import get_eval_context
 from gan.framework.issue_keys import KEY_NAMES, normalize_issue_key, validate_issue_key
 

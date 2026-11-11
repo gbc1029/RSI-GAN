@@ -289,6 +289,19 @@ def should_require_deep_probe(
     )
 
 
+def _delivered_issues(ctx: Any) -> List[Dict[str, Any]]:
+    """This round's issues MINUS the ones the evaluator retracted (docs/20 §6).
+
+    The ONE seam every downstream consumer reads from: the planner injection, the
+    next round's judging set, the ledger's ``raised`` counter, the feedback digest
+    and the supernode's issue counts. ``eval.json`` deliberately keeps the FULL
+    list (written earlier from ``ctx.issues``) as the audit trail, so a withdrawal
+    is never erased -- only withheld from delivery.
+    """
+    return [it for it in (getattr(ctx, "issues", None) or [])
+            if not (isinstance(it, dict) and it.get("retracted"))]
+
+
 class GanLoop:
     def __init__(
         self,
@@ -1584,9 +1597,110 @@ class GanLoop:
                 return rep
         return None
 
+    def _issue_hygiene(self, outer_genids: List[Any]) -> Dict[str, Any]:
+        """Reporting hygiene over this outer's resolved rounds (docs/20 §6.6).
+
+        Two DIFFERENT signals are kept apart on purpose:
+
+        * ``retracted`` -- the evaluator withdrew its own report before delivery
+          (admission; biased DOWN: staying silent is cheaper than withdrawing);
+        * ``disputed``  -- the planner rejected the finding as untrue (an
+          accusation from an interested party; biased UP).
+
+        They are mutually exclusive by construction (a retracted issue is filtered
+        out before the planner ever sees it), so they are reported as two rates and
+        NEVER summed into one "false-positive rate". ``out_of_scope`` is a
+        responsibility claim, not a validity claim, so it stays a separate counter
+        and is excluded from both rates. ``judged_unfixed`` / ``unjudged`` are the
+        VERDICT axis and are likewise not reporting defects.
+
+        Denominator = ``eval.json``'s FULL issue list (retracted items included).
+        Only rounds whose planner round already happened are counted; the rest are
+        reported as ``pending_rounds`` so the partition stays exact.
+        """
+        buckets = {"retracted": 0, "disputed": 0, "declined": 0,
+                   "deferred": 0, "absorbed": 0, "ignored": 0}
+        verdicts = {"judged_fixed": 0, "judged_unfixed": 0, "unjudged": 0}
+        by_key: Dict[str, Dict[str, int]] = {}
+        reported = 0
+        pending = 0
+        window: List[str] = []
+        for idx, g in enumerate(outer_genids or []):
+            issues = self._read_eval_issues(g)
+            if not issues:
+                continue
+            # The answering round is the FIRST node of this outer whose parent is
+            # `g` -- not necessarily the next slot: selection can branch, so the
+            # planner round that answers `g` may appear later than `idx + 1`.
+            child = None
+            for cand_id in outer_genids:
+                if str(cand_id) == str(g):
+                    continue
+                cand = self.task_tree.get(cand_id)
+                if cand is not None and str(getattr(cand, "parent_genid", "")) == str(g):
+                    child = cand
+                    break
+            if child is None:
+                pending += 1
+                continue
+            window.append(str(g))
+            responses: Dict[str, Dict[str, Any]] = {}
+            for rec in (child.meta or {}).get("records") or []:
+                if isinstance(rec, dict) and rec.get("op") == "respond_issue":
+                    iid = str(rec.get("issue_id") or "")
+                    if iid and iid not in responses:
+                        responses[iid] = rec
+            vmap = {str(v.get("issue_id")): v
+                    for v in self._read_fix_verdicts(child.genid)}
+            for it in issues:
+                reported += 1
+                key = str(it.get("issue_key") or "other.new")
+                row = by_key.setdefault(key, {"reported": 0, **{k: 0 for k in buckets}})
+                row["reported"] += 1
+                if it.get("retracted"):
+                    buckets["retracted"] += 1
+                    row["retracted"] += 1
+                    continue
+                iid = str(it.get("issue_id") or "")
+                resp = responses.get(iid)
+                kind = str((resp or {}).get("response_kind") or "")
+                accepted = bool((resp or {}).get("accepted")) if resp is not None else False
+                if resp is None:
+                    bucket = "ignored"
+                elif kind == "deferred":
+                    bucket = "deferred"
+                elif kind == "disputed" and not accepted:
+                    bucket = "disputed"
+                elif kind == "out_of_scope" and not accepted:
+                    bucket = "declined"
+                elif accepted:
+                    bucket = "absorbed"
+                else:
+                    bucket = "ignored"
+                buckets[bucket] += 1
+                row[bucket] += 1
+                # Verdict axis: a valid-but-unfixed issue is NOT a reporting
+                # defect, so it is counted separately (never in `buckets`).
+                v = vmap.get(iid)
+                if v is None:
+                    verdicts["unjudged"] += 1
+                elif bool(v.get("fixed")):
+                    verdicts["judged_fixed"] += 1
+                else:
+                    verdicts["judged_unfixed"] += 1
+        rates: Dict[str, Optional[float]] = {"retract": None, "dispute": None}
+        if reported:
+            rates["retract"] = round(buckets["retracted"] / reported, 3)
+            rates["dispute"] = round(buckets["disputed"] / reported, 3)
+        return {"window": {"rounds": len(window), "genids": window,
+                           "pending_rounds": pending},
+                "reported": reported, "buckets": buckets, "verdicts": verdicts,
+                "rates": rates, "by_key": by_key}
+
     def _fill_self_improve_payloads(self, outer: Any,
                                     recent_eval: Dict[str, Any],
-                                    recent_plan: Dict[str, Any]) -> None:
+                                    recent_plan: Dict[str, Any],
+                                    outer_genids: Optional[List[Any]] = None) -> None:
         """Fill both self-improve payloads for THIS outer.
 
         Two fact classes, two gates (docs/19 §12.51, F6):
@@ -1646,6 +1760,24 @@ class GanLoop:
                           event_path=paths.events_path(self.output_dir),
                           event_type="cm_report_payload_failed",
                           seat="self_improve")
+        # Reporting hygiene (docs/20 §6.6): the evaluator's OWN accuracy facts.
+        # Deliberately NOT part of any fitness term -- once "false reports" move
+        # a score, the optimal policy becomes "retract nothing, report less",
+        # which would replace a visible self-correction with silence.
+        if outer_genids:
+            try:
+                hyg = self._issue_hygiene(outer_genids)
+                recent_eval["issue_hygiene"] = hyg
+                self.log_event({"type": "issue_hygiene", "outer": outer,
+                                "reported": hyg["reported"],
+                                "buckets": hyg["buckets"],
+                                "verdicts": hyg["verdicts"],
+                                "rates": hyg["rates"],
+                                "window": hyg["window"]})
+            except Exception as e:  # noqa: BLE001 -- advisory, never fatal
+                soft_fail(f"issue hygiene build failed (outer {outer}): {e}",
+                          event_path=paths.events_path(self.output_dir),
+                          event_type="issue_hygiene_failed", outer=outer)
 
     def _cm_latch_fingerprint(self, role: str, seat: str,
                               keys: Optional[Dict[str, Any]],
@@ -2221,17 +2353,32 @@ class GanLoop:
         except Exception:  # noqa: BLE001 -- advisory
             return None
 
-    def _read_fix_verdicts(self, genid: Any) -> List[Dict[str, Any]]:
-        """fix_verdicts from eval.json (the evaluator's judge_fix outcomes)."""
+    def _read_eval_record(self, genid: Any) -> Dict[str, Any]:
+        """The round's ``eval.json`` (evaluator-side facts), or ``{}``."""
         try:
             p = os.path.join(paths.runs_dir(self.output_dir, genid), "eval.json")
             if not os.path.isfile(p):
-                return []
+                return {}
             with open(p, "r", encoding="utf-8") as f:
                 rec = json.load(f)
-            return [v for v in rec.get("fix_verdicts") or [] if isinstance(v, dict)]
+            return rec if isinstance(rec, dict) else {}
         except Exception:  # noqa: BLE001 -- advisory
-            return []
+            return {}
+
+    def _read_fix_verdicts(self, genid: Any) -> List[Dict[str, Any]]:
+        """fix_verdicts from eval.json (the evaluator's judge_fix outcomes)."""
+        rec = self._read_eval_record(genid)
+        return [v for v in rec.get("fix_verdicts") or [] if isinstance(v, dict)]
+
+    def _read_eval_issues(self, genid: Any) -> List[Dict[str, Any]]:
+        """The round's FULL issue list from eval.json (retracted items included).
+
+        ``meta["feedback"]["issues"]`` is the DELIVERED list and is filtered, so
+        it can never be the denominator of a reporting-hygiene statistic -- a
+        self-retraction would silently shrink both the numerator and the divisor.
+        """
+        rec = self._read_eval_record(genid)
+        return [it for it in rec.get("issues") or [] if isinstance(it, dict)]
 
     def _record_supernode(self, outer: int, outer_genids: List[Any]) -> None:
         """Aggregate + persist the per-outer supernode (advisory sink)."""
@@ -2596,6 +2743,14 @@ class GanLoop:
                     if isinstance(it, dict) and it.get("issue_key"):
                         obs.append({"key": str(it["issue_key"]), "kind": "raised",
                                     "genid": str(g)})
+                # Self-admitted false reports (docs/20 §6). Read from eval.json,
+                # NOT from meta["feedback"]: a retracted issue was filtered out of
+                # the delivered list on purpose, and its withdrawal is exactly the
+                # fact this counter exists to keep.
+                for it in self._read_eval_issues(g):
+                    if it.get("retracted") and it.get("issue_key"):
+                        obs.append({"key": str(it["issue_key"]),
+                                    "kind": "retracted", "genid": str(g)})
                 pmap: Dict[str, str] = {}
                 parent = None
                 if node.parent_genid not in (None, ""):
@@ -4456,8 +4611,27 @@ class GanLoop:
                 # loop-local mirror is refreshed at SELECTION (parent.meta), so
                 # a branching re-selection can never inherit the wrong branch's
                 # feedback.
+                #
+                # THIS IS THE SINGLE RETRACTION SEAM (docs/20 §6): an issue the
+                # evaluator withdrew is dropped HERE, so every downstream consumer
+                # (planner injection, next round's judging set, ledger "raised",
+                # digest, supernode issue counts) sees only the delivered list.
+                # `eval.json` keeps the full list WITH the flag as the audit trail
+                # -- see `_write_eval`, which runs earlier and is not filtered.
+                for it in (getattr(ctx, "issues", None) or []):
+                    if isinstance(it, dict) and it.get("retracted"):
+                        # Durable audit surface (eval.json carries it too); the
+                        # event makes a withdrawal scannable without opening the
+                        # run dir. Only the identity + the reason ride here --
+                        # neither reaches the planner.
+                        self.log_event({"type": "issue_retracted",
+                                        "outer": outer,
+                                        "genid": str(child.genid),
+                                        "issue_id": str(it.get("issue_id") or ""),
+                                        "issue_key": str(it.get("issue_key") or ""),
+                                        "reason_chars": len(str(it.get("retract_reason") or ""))})
                 child.meta["feedback"] = make_feedback(
-                    issues=getattr(ctx, "issues", []),
+                    issues=_delivered_issues(ctx),
                     diff_summary=diff_summary,
                     penalties=packet.penalties,
                 )
@@ -4498,7 +4672,8 @@ class GanLoop:
             # (diagnostics), the cost material only under cost.record_usage
             # (docs/19 §12.51 — they used to share one gate, which silently
             # removed the failure report when usage recording was off).
-            self._fill_self_improve_payloads(outer, recent_eval, recent_plan)
+            self._fill_self_improve_payloads(outer, recent_eval, recent_plan,
+                                             outer_genids=outer_genids)
             # visible task trajectories for self-improvement: this outer's gens
             # + the direct parent of the last generation (read-only).
             si_own = list(outer_genids)

@@ -1,6 +1,11 @@
 """judge_fix - evaluator judges whether a prior-round issue was actually fixed.
 
 "fixed" must be judged from the trajectory/code (NOT merely "a diff exists").
+
+The verdict is a FINAL VALUE (docs/20 §6): calling `judge_fix` again for the same
+`issue_id` REPLACES the earlier verdict instead of adding a second observation.
+The reveal phase may re-judge an issue when it has better evidence (source
+access); the delivered ledger sees exactly one verdict per issue.
 """
 from gan.framework.context import get_eval_context
 
@@ -46,8 +51,10 @@ def tool_function(issue_id, fixed, evidence="", **kwargs):
     ctx = get_eval_context()
     if ctx is None:
         return "Error: no eval context"
-    ctx.add_fix_verdict(issue_id, bool(fixed), clip_evidence(evidence))
-    return f"fix verdict recorded for '{issue_id}': fixed={bool(fixed)}"
+    how = ctx.add_fix_verdict(issue_id, bool(fixed), clip_evidence(evidence))
+    return (f"fix verdict {how} for '{issue_id}': fixed={bool(fixed)}"
+            + (" (replaced the earlier verdict -- the final value is delivered)"
+               if how == "updated" else ""))
 
 
 op_info = tool_info

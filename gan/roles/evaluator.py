@@ -21,6 +21,114 @@ class Evaluator(Role):
     def __init__(self, model: str, output_dir: str, instance: Optional[str] = None, **kwargs):
         super().__init__("evaluator", model, output_dir, load_seed("evaluator"), instance=instance, **kwargs)
 
+    # -- issue board (docs/20 §6) ------------------------------------------
+    # Three sets, two views, ONE store (`EvalContext` + the caller's previous-round
+    # / ledger projections). The board exists because "visible" must not depend on
+    # the chat history surviving context management: before this, the reveal phase
+    # could only recover the round's issues from the transcript, and a CM slice
+    # could elide exactly those tool results.
+    #
+    #   J  previous-round issues   blind: read + judge_fix   reveal: read + judge_fix
+    #   C  carried_over (ledger)   blind: read-only, no judge_fix   reveal: not injected
+    #   R  this round's issues     blind: empty (it writes them)    reveal: read + amend/retract
+    #
+    # Verdicts and this-round issues are delivered as FINAL VALUES: the later
+    # judge_fix replaces the earlier one, and a retracted issue never reaches the
+    # planner at all (the filter sits in `make_feedback`, not here).
+    _BOARD_J_CAP = 3000
+    _BOARD_C_CAP = 1200
+    _BOARD_R_CAP = 3000
+
+    def _issue_board(self, phase: str,
+                     parent_feedback: Optional[Dict[str, Any]] = None,
+                     carried_over: Optional[List[Dict[str, Any]]] = None,
+                     ctx: Optional[EvalContext] = None) -> List[str]:
+        """Render the issue board blocks for one phase (docs/20 §6)."""
+        parts: List[str] = []
+        prev = list((parent_feedback or {}).get("issues") or [])
+        if prev:
+            judged = {str(v.get("issue_id")) for v in
+                      (getattr(ctx, "fix_verdicts", None) or [])
+                      if isinstance(v, dict) and v.get("issue_id")}
+            if phase == "reveal":
+                # Completion + refinement, NOT an independent second opinion
+                # (docs/20 §6.2): the score is already known here, so a re-judge
+                # is a revision by the same judge. Do not show the decided VALUE --
+                # only whether a verdict exists -- so the second look is not
+                # anchored on the first one.
+                unjudged = [str(it.get("issue_id")) for it in prev
+                            if isinstance(it, dict)
+                            and str(it.get("issue_id")) not in judged]
+                head = (
+                    "\n## YOUR issues from the previous round (finalize the verdicts)\n"
+                    "Every issue below must END this phase with a `judge_fix` verdict. "
+                    "You may judge an issue again if the reveal-phase evidence "
+                    "(source access) is better: a later `judge_fix` REPLACES the "
+                    "earlier value -- the delivered verdict is the final one. "
+                    "Copy `issue_id` EXACTLY as shown (it carries the round prefix)."
+                )
+                if unjudged:
+                    head += ("\nStill unjudged: " + ", ".join(unjudged)
+                             + " -- these need a verdict before the phase ends.")
+                elif judged:
+                    head += "\nAll of them already carry a verdict; re-judge only " \
+                            "if you have stronger evidence."
+            else:
+                head = (
+                    "\n## YOUR issues from the previous round\n"
+                    "For EACH issue below, call `judge_fix(issue_id, fixed, evidence)` "
+                    "judging from the NEW trajectory/code whether it was actually "
+                    "fixed (not merely changed). "
+                    "Copy `issue_id` EXACTLY as shown (it carries the round prefix; a "
+                    "bare `i-N` is not a valid reference)."
+                )
+            parts.append(
+                head + "\n```json\n"
+                + json.dumps(prev, ensure_ascii=False, indent=2)[:self._BOARD_J_CAP]
+                + "\n```"
+            )
+        if phase == "blind" and carried_over:
+            # Cross-outer ledger projection (gan/framework/issue_ledger.py).
+            # CONTEXT ONLY -- deliberately NOT in the "judge each issue" block:
+            # the causal chain across outers is broken (the evaluator's own
+            # design, the restored parent design and the code branch all changed
+            # in between), so a cross-outer "fixed?" verdict is unattributable.
+            # Re-DETECT instead: raise the key again with a fresh description.
+            parts.append(
+                "\n## Carried-over open issues from earlier outer generations "
+                "(context only -- do NOT call judge_fix for these)\n"
+                "These defects were raised in a previous outer generation and are "
+                "still open. They are not part of this round's judging set. If one "
+                "is still present, raise it again with `report_issue` and the SAME "
+                "`issue_key`, writing a fresh description/evidence/fix — the older "
+                "prescription was written against an older design and older code.\n"
+                f"```json\n{json.dumps(carried_over, ensure_ascii=False, indent=2)[:self._BOARD_C_CAP]}\n```"
+            )
+        if phase == "reveal":
+            mine = list(getattr(ctx, "issues", None) or [])
+            retracted = [it for it in mine if isinstance(it, dict) and it.get("retracted")]
+            if mine:
+                parts.append(
+                    "\n## This round's issues (finalize before the phase ends)\n"
+                    "This is YOUR issue list for this round, as it will be delivered. "
+                    "`amend_issue(issue_id, ...)` may revise "
+                    "description/severity/evidence/suggested_fix (and `issue_key` "
+                    "while it is still `other.new`); `retract_issue(issue_id, reason)` "
+                    "withdraws a finding you now know to be wrong. Withdrawn issues are "
+                    "not delivered to the planner; a reason of at least 10 characters "
+                    "is required because the withdrawal is audited. The list freezes "
+                    "when this phase ends.\n"
+                    + "\n```json\n"
+                    + json.dumps(mine, ensure_ascii=False, indent=2)[:self._BOARD_R_CAP]
+                    + "\n```"
+                )
+                if retracted:
+                    parts.append(
+                        f"\nRetracted this round (not delivered): "
+                        + ", ".join(str(it.get("issue_id")) for it in retracted)
+                    )
+        return parts
+
     # -- instructions ------------------------------------------------------
     def _blind_instruction(
         self,
@@ -80,33 +188,7 @@ class Evaluator(Role):
                 "\n## Feedback digest on YOUR previous issues (text; no scores)\n"
                 f"{parent_feedback.get('digest')}"
             )
-        if parent_feedback and parent_feedback.get("issues"):
-            parts.append(
-                "\n## YOUR issues from the previous round\n"
-                "For EACH issue below, call `judge_fix(issue_id, fixed, evidence)` judging "
-                "from the NEW trajectory/code whether it was actually fixed (not merely changed). "
-                "Copy `issue_id` EXACTLY as shown (it carries the round prefix; a bare "
-                "`i-N` is not a valid reference).\n"
-                f"```json\n{json.dumps(parent_feedback.get('issues'), ensure_ascii=False, indent=2)[:3000]}\n```"
-            )
-        if carried_over:
-            # Cross-outer ledger projection (gan/framework/issue_ledger.py).
-            # CONTEXT ONLY -- deliberately NOT in the "judge each issue" block:
-            # the causal chain across outers is broken (the evaluator's own
-            # design, the restored parent design and the code branch all changed
-            # in between), so a cross-outer "fixed?" verdict is unattributable
-            # and would inject noise into verdict_stability. Re-DETECT instead:
-            # raise the key again with a fresh description when it is still real.
-            parts.append(
-                "\n## Carried-over open issues from earlier outer generations "
-                "(context only -- do NOT call judge_fix for these)\n"
-                "These defects were raised in a previous outer generation and are "
-                "still open. They are not part of this round's judging set. If one "
-                "is still present, raise it again with `report_issue` and the SAME "
-                "`issue_key`, writing a fresh description/evidence/fix — the older "
-                "prescription was written against an older design and older code.\n"
-                f"```json\n{json.dumps(carried_over, ensure_ascii=False, indent=2)[:1200]}\n```"
-            )
+        parts.extend(self._issue_board("blind", parent_feedback, carried_over, None))
         if parent_feedback and parent_feedback.get("diff_summary") is not None:
             # The block is scoped to the parent round explicitly --
             # the ops list LAGS one round by design, per the ledger decision,
@@ -126,7 +208,10 @@ class Evaluator(Role):
             parts.append(f"\n{cost_statement}")
         return "\n".join(parts)
 
-    def _reveal_instruction(self, benchmark_score: float, penalties_hint: Optional[Dict[str, Any]] = None) -> str:
+    def _reveal_instruction(self, benchmark_score: float,
+                            parent_feedback: Optional[Dict[str, Any]] = None,
+                            ctx: Optional[EvalContext] = None,
+                            penalties_hint: Optional[Dict[str, Any]] = None) -> str:
         parts = [
             "\n## REVEAL PHASE\nThe benchmark objective score is now revealed: "
             f"`benchmark_score = {benchmark_score}`.\n"
@@ -138,6 +223,11 @@ class Evaluator(Role):
             "Note: deep registry changes (`register_component` / `unregister_component` / `update_component`) "
             "are currently unavailable in this session."
         ]
+        # J (previous-round issues, now with verdict status) + R (this round's
+        # issues, amendable/retractable). C (carried_over) is deliberately NOT
+        # injected here: it is cross-outer history that was already consumed by
+        # the blind phase and is never a legitimate `judge_fix` target.
+        parts.extend(self._issue_board("reveal", parent_feedback, None, ctx))
         if penalties_hint:
             parts.append(f"\nPenalty hints: {json.dumps(penalties_hint, ensure_ascii=False)}")
         return "\n".join(parts)
@@ -246,7 +336,9 @@ class Evaluator(Role):
             if benchmark_score is not None:
                 ctx.revealed = True
                 self.run(
-                    self._reveal_instruction(benchmark_score),
+                    self._reveal_instruction(benchmark_score,
+                                             parent_feedback=parent_feedback,
+                                             ctx=ctx),
                     msg_history=hist,
                     max_tool_calls=reveal_cap,
                     tool_repeat_limit=tool_repeat_limit,
@@ -293,6 +385,14 @@ class Evaluator(Role):
         cm_json = json.dumps(cm_rep, ensure_ascii=False) if cm_rep else ""
         cm_pol = (recent or {}).get("cm_policy") or {}
         cm_pol_json = json.dumps(cm_pol, ensure_ascii=False) if cm_pol else ""
+        # Reporting hygiene (docs/20 §6.6): counts only, never a score. Two
+        # signals stay separate because they are biased in OPPOSITE directions --
+        # `retracted` is your own admission (under-reported: silence is cheaper),
+        # `disputed` is the planner's accusation (over-reported: refusing work is
+        # cheaper). Neither is rewarded or punished; nothing is gained by
+        # reporting fewer issues.
+        hyg = (recent or {}).get("issue_hygiene") or {}
+        hyg_json = json.dumps(hyg, ensure_ascii=False) if hyg else ""
         instruction = (
             "Improve YOURSELF (the evaluator's own design) using only design operators "
             "(`set_prompt`/`set_config`/`select_component`/`deselect_component`/`set_param`; "
@@ -315,6 +415,16 @@ class Evaluator(Role):
             + ((f"\n## Your context-manager policy (framework-measured; fix it with "
                 f"`request_source_access` + `edit_source`)\n"
                 f"{cm_pol_json}\n") if cm_pol_json else "")
+            + ((f"\n## Your reporting hygiene (framework-measured counts; your own "
+                f"issues this outer)\n"
+                f"`reported` = issues you filed; `retracted` = you withdrew them "
+                f"before delivery; `disputed` = the planner rejected the finding as "
+                f"untrue; `declined` = it answered 'not my job'; `absorbed` = it "
+                f"accepted and acted; `ignored` = it never answered. `judged_*` / "
+                f"`unjudged` are the FIX axis and are not reporting defects. Use it "
+                f"to sharpen how you report (evidence, severity, key choice); it is "
+                f"not a target and no score depends on it.\n"
+                f"{hyg_json}\n") if hyg_json else "")
             + f"\n## Feedback digests\n{digest_text}"
         )
         # Scaffold (design context, self-seat access, session run, patch retry

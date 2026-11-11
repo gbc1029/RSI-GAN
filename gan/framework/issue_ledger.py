@@ -11,12 +11,17 @@ carrier at all. Every outer re-discovered the same defects.
 
 This ledger is that carrier. It is keyed by the CLOSED vocabulary in
 ``gan/framework/issue_keys.py`` (not by ``issue_id``, which is a per-round
-handle) and accumulates four observation kinds:
+handle) and accumulates five observation kinds:
 
     raised          the evaluator reported this key in a round
     judged_fixed    a judge_fix verdict said the parent's issue was fixed
     judged_unfixed  ... said it was not
     stance          the planner's structured response_kind to the parent's issue
+    retracted       the evaluator WITHDREW its own report before delivery
+
+``retracted`` is a pure hygiene counter (docs/20 §6): a retracted issue is never
+delivered, so it contributes no ``raised`` -- the key cannot be "kept alive" by a
+self-admitted false report. It never moves ``status``.
 
 Persistence is a guarded write (B46 step 1): decision-adjacent state goes
 through the per-run ``WriterToken``, exactly like the supernode records.
@@ -64,7 +69,8 @@ _KIND_RAISED = "raised"
 _KIND_FIXED = "judged_fixed"
 _KIND_UNFIXED = "judged_unfixed"
 _KIND_STANCE = "stance"
-_KINDS = (_KIND_RAISED, _KIND_FIXED, _KIND_UNFIXED, _KIND_STANCE)
+_KIND_RETRACTED = "retracted"
+_KINDS = (_KIND_RAISED, _KIND_FIXED, _KIND_UNFIXED, _KIND_STANCE, _KIND_RETRACTED)
 
 STATUS_OPEN = "open"
 STATUS_FIXED = "fixed"
@@ -106,6 +112,9 @@ def _blank(key: str) -> Dict[str, Any]:
         "key": key,
         "owner": owner_of(key),
         "raised": 0,
+        # Self-admitted false reports (withdrawn before delivery). Hygiene
+        # counter only -- it never feeds ``status`` and never counts as raised.
+        "retracted": 0,
         "judged": 0,
         "judged_fixed": 0,
         # Truth accounting (gan/framework/issue_checks.py): ``verified`` counts
@@ -147,6 +156,10 @@ def _apply_one(rec: Dict[str, Any], obs: Dict[str, Any], outer: Any) -> None:
     elif kind == _KIND_UNFIXED:
         rec["judged"] = int(rec.get("judged") or 0) + 1
         rec["last_verdict"] = "unfixed"
+    elif kind == _KIND_RETRACTED:
+        # Hygiene only: a withdrawn report is NOT a raise (the issue never
+        # reached the planner) and must not move ``status``.
+        rec["retracted"] = int(rec.get("retracted") or 0) + 1
     elif kind == _KIND_STANCE:
         stance = str(obs.get("stance") or "unspecified")
         stances = rec.get("stances")
@@ -268,6 +281,11 @@ def carried_over(output_dir: str, *, limit: int = 6,
             continue
         if status_of(rec) != STATUS_OPEN:
             continue
+        # A key whose only observations are ``retracted`` (and/or a verdict)
+        # was never actually raised: carrying it would resurrect a withdrawn
+        # finding as "still open" (docs/20 §6).
+        if int(rec.get("raised") or 0) <= 0:
+            continue
         owner = owner_of(key)
         if audience == "planner" and owner == OWNER_FRAMEWORK:
             continue
@@ -299,13 +317,16 @@ def summary(output_dir: str) -> Dict[str, Any]:
     keys = data.get("keys") or {}
     by_status: Dict[str, int] = {}
     by_owner: Dict[str, int] = {}
+    retracted = 0
     for key, rec in keys.items():
         if not isinstance(rec, dict):
             continue
         by_status[status_of(rec)] = by_status.get(status_of(rec), 0) + 1
+        retracted += int(rec.get("retracted") or 0)
         owner = owner_of(key)
         by_owner[owner] = by_owner.get(owner, 0) + 1
-    return {"keys": len(keys), "by_status": by_status, "by_owner": by_owner}
+    return {"keys": len(keys), "by_status": by_status, "by_owner": by_owner,
+            "retracted": retracted}
 
 
 def not_actionable_keys(output_dir: str) -> List[str]:

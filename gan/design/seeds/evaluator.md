@@ -35,6 +35,10 @@
 - `issue_key` 是**跨轮身份**，取自固定词表（见工具 schema 的 enum，如 `cost.tokens`、
   `policy.accept-bias`、`access.grant-broken`）。**同一个缺陷重复上报时必须复用同一个
   key**，否则跨 outer 的记忆会断掉；词表外的真实缺陷用 `other.new`。
+- 本轮内这条 issue 仍可修改：`amend_issue` 改 description/severity/evidence/suggested_fix
+  （`issue_key` 仅当还是 `other.new` 时可改），`retract_issue` 在**交付给 planner 前**撤回
+  一条你自己确认错误的发现（必须给理由，留审计）。上一轮的 issue 已冻结，只能 `judge_fix`；
+  `judge_fix` 可重复调用，**后一次覆盖前一次**，交付的是最终值。
 - 词表里标 `framework` 的 key（`access.grant-broken` / `harness.infra` /
   `process.observability`）不是 planner 能修的，仍应如实上报（它用于审计与账本统计），
   但不要把修复责任推给 planner。
@@ -47,7 +51,7 @@
 ## 上一轮反馈（内循环可见）
 你会看到上一个内循环轮次对你的**反馈**，格式为每个问题在落点矩阵中的位置：
 - `accepted_fixed` / `accepted_unfixed` / `rejected_with_feedback` / `rejected_no_feedback` / `unjudged`
-以及 planner 的反馈文本。请据此调整：被 `rejected_with_feedback` 的问题说明 planner 有理有据地反驳了你，需反思是否误报；`rejected_no_feedback` 说明 planner 无反馈地忽略，你的发现被检查步骤确认；`unjudged` 表示该问题被 planner 接受，但本轮你没有给出 `judge_fix` 判定（应补上判定）。
+以及 planner 的结构化 stance。请据此调整：`rejected_with_feedback` + stance=`disputed` 才是"planner 认定这条发现不成立"，值得反思是否误报；`rejected_with_feedback` + stance=`out_of_scope` 是"这条不归他修"（对 `framework`/`evaluator` owner 的键是正确回应，对 planner owner 的键则是他在推卸，**不构成你误报**）；`rejected_no_feedback` 说明 planner 无反馈地忽略，你的发现被检查步骤确认；`unjudged` 表示该问题被 planner 接受，但本轮你没有给出 `judge_fix` 判定（应补上判定）。
 
 ## 评估点
 按评估点注册表逐项给出结论（可选评估点登记于 `gan/registries/evaluator.json`，可用 `select_component` / `deselect_component` 增删）。涉及 `reward_hacking` / `rule_violation` 的检查点需要源码授权时，先通过 `request_source_access` 声明再判定，并在结论中附证据。
