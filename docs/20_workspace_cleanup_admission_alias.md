@@ -469,6 +469,14 @@ planner，白烧一轮 `respond_issue` 预算。
 | `gan/design/seeds/planner.md` | `out_of_scope` 的适用边界（只有 framework/evaluator owner 合法；其余请用 `disputed` 并指出应为哪个 key） |
 | `gan/design/seeds/evaluator.md` | 落点解释修正（`disputed` 才是"不认同"，`out_of_scope` 不构成误报）；说明可 amend/retract 与 `judge_fix` 最终值 |
 
+### 6.11 冒烟后修复（同日第二批）
+
+| 文件 | 改动 |
+|---|---|
+| `gan/framework/loop.py` | `_issue_hygiene` 改为 **stance 优先**分类（`disputed`/`out_of_scope`/`deferred` 由 stance 决定；`acted`/`acted_differently` → absorbed；只有无 stance 时才看 `accepted`）。依据见 §6.10：planner 一律填 `accepted=true`，把 `out_of_scope` 误记成 `absorbed` |
+| `gan/roles/evaluator.py` | 新增 `unjudged_parent_issues(parent_feedback, ctx)`；**reveal 调用点按未判条数追加预算**（每条 +1 次调用）。依据见 §6.10：g3 的 reveal 把 6 次预算花在自省+amend 上，两条判决未补完 |
+| `scripts/local/test_issue_board.py` | 新增 E9（stance 优先）、H1–H3（未判集合/预算余量），共 47 条断言 |
+
 ### 6.8 验证（离线）
 
 ```text
@@ -528,3 +536,92 @@ scripts/local/test_frozen.py              PASSED
      并把 planner-owned 的 `out_of_scope` 记为独立的 `p_evaded` 计数、不改 `status`。
    - 种子文案已提示 p 不要滥用（§6.7），但这只是软约束。
 6. **board 体积**：J 3000 / R 3000 / C 1200 字符级截断（沿用旧上限）；行数不设上限。
+
+### 6.10 冒烟实测（2026-11-12，真实 API，polyglot）
+
+**配置**：`/opt/rsi-gan/runs/polyglot/smoke6_1112_0145`，`--subset small --num_samples 2
+--outer 2 --inner 2 --eval-subset val --eval-anchor-k 2 --eval-samples 1
+--base-seed 20261112 --anchor-k 2`，模型 `openai/glm-5.3-flash`，预算取 loop.yaml 默认
+（plan 20 / evaluate 15 / self-improve 15），single layout。总耗时 ≈ 68 min
+（outer1 17:45–18:11，outer2 18:14–18:47，两届 val 评估 + 归档到 18:53）。
+
+#### 结果一：交付链/准入拆分（§2/§3 的修改）确实生效
+
+| 轮次 | 覆盖率 | patch gate | delivery_audit | admission | score |
+|---|---|---|---|---|---|
+| g0 | 1.0 | ok=2 rejected=0 no_pred=0 | rows=2 nonempty=2 diff=2 | normal | 0.0 |
+| g1 | 1.0 | ok=2 rejected=0 no_pred=0 | rows=2 nonempty=2 diff=2 | normal | 0.5 |
+| g2 | 1.0 | ok=2 rejected=0 no_pred=0 | rows=2 nonempty=2 diff=2 | normal | 0.5 |
+| g3 | 1.0 | ok=2 rejected=0 no_pred=0 | rows=2 nonempty=2 diff=2 | normal | 0.0 |
+
+对照上一轮（`evo_1110_2007_s1`，修复前）：320 行里 **319 rejected + 1 no_prediction，
+coverage 恒 0，全部分数被钉在 0**。本轮 4/4 全部 `admission=normal`、`coverage=1.0`、
+交付全是 diff，分数出现真实差异（0/0.5/0.5/0）。这是"prose 当交付"这条链修好的直接证据。
+
+#### 结果二：issue board 按预期工作
+
+| 轮次 | blind 注入 | reveal 注入 | 实际动作 |
+|---|---|---|---|
+| g0（本轮首轮） | J 空、C 空、**无 R** | J 空 + **R**（"This round's issues" / "The list freezes"） | blind: report_issue×2；reveal: **amend_issue×1** + report_issue×1（新增 i-3） |
+| g1（同 outer） | **J 全量**（判 3 条） | J（"finalize the verdicts"）+ R | blind: **judge_fix×3**；reveal: **0 次 judge_fix**（板子提示"全部已判，只在有更强证据时重判"→ 无空转） |
+| g2（跨 outer） | **C（carried_over）** + 无 J | J 空 + R | blind: report_issue×4；reveal: amend×1 + report×1 |
+| g3（同 outer） | J 全量 | J（"Still unjudged: g2/i-4, g2/i-5"）+ R | blind: **judge_fix×3**；reveal: 6 次调用全是 read_session_trajectory×5 + amend×1，**两条仍未被判** |
+
+- `carried_over` 在 g2 只以"病史"形态出现（`issue_key` + `owner`，无 id/无处方），并且
+  evaluator **按提示用同一 key 重新检出**：`process.dead-end` 的 g2 版本描述里写着
+  "Carried over from outer 1, still mildly present in gen 2"。
+- `amend_issue` 被自然使用了 3 次（g0/i-1、g2/i-2、g3/i-2），全部发生在 reveal 阶段——
+  与"最终值交付"的语义一致。
+- `retract_issue` 本轮 **0 次使用**（撤回路径只有离线单测覆盖）。
+- verdict 折叠无重复：每轮 `fix_verdicts` 的 `issue_id` 集合唯一；ledger 的 `judged`
+  计数与"被判定过的轮次数"一致（`harness.infra` raised=4 / judged=2 = 两轮各判一次），
+  上一轮那种 `raised=1 / judged=2` 的双计没有再出现。
+
+#### 结果三：`issue_hygiene` 按口径产出（并暴露一个口径 bug）
+
+实际事件（运行时口径）：
+
+```json
+outer1: reported=3  buckets={retracted:0, disputed:0, declined:0, deferred:0, absorbed:3, ignored:0}
+        verdicts={judged_fixed:1, judged_unfixed:2, unjudged:0}  rates={retract:0.0, dispute:0.0}
+outer2: reported=5  buckets={retracted:0, disputed:0, declined:0, deferred:0, absorbed:4, ignored:1}
+        verdicts={judged_fixed:1, judged_unfixed:2, unjudged:2}  rates={retract:0.0, dispute:0.0}
+```
+
+两条不变量成立：`reported == Σbuckets`，`reported − retracted == Σverdicts`。
+
+但 `declined=0` 是**错的**：本轮 planner 第一次真正用上了 `out_of_scope`
+（`harness.infra` ×3 + `calibration.over-prediction` ×1，全部落在 framework/evaluator
+owned 键上——种子的 owner 约束生效了），而它同时把 `accepted` 一律填 `true`。
+原实现"先看 accepted"就把这些算成了 `absorbed`。**已修正为 stance 优先**（见 §6.11）：
+
+```text
+按 stance 重算：outer1 declined=2 absorbed=1；outer2 declined=1 absorbed=3 ignored=1
+```
+
+#### 结果四：本轮发现并修复的两个问题
+
+1. **bucket 口径 bug**（上面那条）：`accepted` 是 planner 的默认值，`response_kind`
+   才是具体主张；分类必须 stance 优先，`accepted` 只在无 stance 时兜底。
+2. **reveal 预算不足以完成判决**：g3 的 reveal 阶段上限是
+   `max(6, blind//3)=6`，模型把 6 次调用全花在 `read_session_trajectory×5 + amend×1`，
+   尽管板子明确写了 "Still unjudged: g2/i-4, g2/i-5"，仍留下 2 条未判。
+   修复：reveal 调用点按"仍未判的条数"追加预算（每条 1 次），把"补完判决"从
+   "看模型心情"变成"有预算保证"。
+
+#### 结果五：登记但本轮不修的三点
+
+1. **`meta.patch_applied` 名义歧义 → 反复误报**：本轮 4 次 `harness.infra` 全部基于
+   "`patch_applied=false, task_patch_files=[]` 所以 solution 没被应用"——但该字段是
+   **planner 的代码补丁**是否落到 task agent 上，与"每题的 solution diff 是否被 harness
+   应用"是两件事（`solution_patch_summary.ok=2`、`delivery_audit.diff=2` 已证明交付成功）。
+   机械检查器其实已识破：两届 `outer_stats` 都是 `unsupported=1`（父代该缺陷本来就 ABSENT）。
+   建议：投影层改名为 `task_agent_code_patch_applied`（或补一个 solution 侧事实），
+   否则这个误报会一直占着 high severity 和 `carried_over` 名额。
+2. **`harness.infra` 已进入 `not_actionable`**（2 次 `out_of_scope` + 0 次确认修复）。
+   对 framework-owned 键这算合理（没人能修），但它也从此不再进小抄——"真实框架缺陷
+   的提醒"会消失。与 §6.9-5 登记的是同一个机制，本轮按 owner 不拆分的裁决不做处理。
+3. **evaluator 读不到 task 的产物目录**：`request_source_access` 对
+   `work/<genid>/repo/...` 被拒绝（"outside your role's surface"）。它想核对
+   "solution 是否真的被应用"，却只能靠 `meta.patch_applied` 猜——这正是第 1 点的成因。
+   是否给 eval 席位一个只读的 solution 视图，是独立的一项权限决策。

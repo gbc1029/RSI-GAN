@@ -1665,14 +1665,21 @@ class GanLoop:
                 resp = responses.get(iid)
                 kind = str((resp or {}).get("response_kind") or "")
                 accepted = bool((resp or {}).get("accepted")) if resp is not None else False
+                # STANCE FIRST (measured 2026-11-12): the planner emits
+                # ``accepted=true`` alongside ``out_of_scope`` -- the boolean is
+                # its blanket default while the stance is the specific claim. The
+                # stance names what it actually did, so it decides the bucket;
+                # ``accepted`` is only the fallback when no stance arrived.
                 if resp is None:
                     bucket = "ignored"
+                elif kind == "disputed":
+                    bucket = "disputed"
+                elif kind == "out_of_scope":
+                    bucket = "declined"
                 elif kind == "deferred":
                     bucket = "deferred"
-                elif kind == "disputed" and not accepted:
-                    bucket = "disputed"
-                elif kind == "out_of_scope" and not accepted:
-                    bucket = "declined"
+                elif kind in ("acted", "acted_differently"):
+                    bucket = "absorbed"
                 elif accepted:
                     bucket = "absorbed"
                 else:

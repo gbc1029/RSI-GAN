@@ -17,6 +17,28 @@ from gan.roles.base_role import Role
 BLIND_RETRY_MAX_TOOL_CALLS = 3
 
 
+def unjudged_parent_issues(parent_feedback: Optional[Dict[str, Any]],
+                           ctx: Any) -> List[str]:
+    """Previous-round issue ids that still lack a fix verdict (docs/20 §6).
+
+    Used twice: the reveal board names them, and ``evaluate()`` adds ONE tool
+    call of budget per missing verdict -- measured 2026-11-12: the reveal run hit
+    its cap (6) on self-inspection + one amend and left two verdicts unjudged
+    even though the board had just told it they were missing.
+    """
+    judged = {str(v.get("issue_id")) for v in
+              (getattr(ctx, "fix_verdicts", None) or [])
+              if isinstance(v, dict) and v.get("issue_id")}
+    out: List[str] = []
+    for it in (parent_feedback or {}).get("issues") or []:
+        if not isinstance(it, dict):
+            continue
+        iid = str(it.get("issue_id") or "")
+        if iid and iid not in judged:
+            out.append(iid)
+    return out
+
+
 class Evaluator(Role):
     def __init__(self, model: str, output_dir: str, instance: Optional[str] = None, **kwargs):
         super().__init__("evaluator", model, output_dir, load_seed("evaluator"), instance=instance, **kwargs)
@@ -56,9 +78,7 @@ class Evaluator(Role):
                 # is a revision by the same judge. Do not show the decided VALUE --
                 # only whether a verdict exists -- so the second look is not
                 # anchored on the first one.
-                unjudged = [str(it.get("issue_id")) for it in prev
-                            if isinstance(it, dict)
-                            and str(it.get("issue_id")) not in judged]
+                unjudged = unjudged_parent_issues(parent_feedback, ctx)
                 head = (
                     "\n## YOUR issues from the previous round (finalize the verdicts)\n"
                     "Every issue below must END this phase with a `judge_fix` verdict. "
@@ -307,6 +327,8 @@ class Evaluator(Role):
         blind_cap = max_tool_calls if max_tool_calls is not None else 30
         reveal_cap = (reveal_max_tool_calls if reveal_max_tool_calls is not None
                       else max(6, blind_cap // 3))
+        # (the verdict-completion headroom is added AT the reveal call, once the
+        # blind phase's verdicts are known -- see below).
         try:
             hist = self.run(self._blind_instruction(run_summary or {}, parent_feedback, blind_enabled, task_brief,
                                                     cost_statement=cost_statement,
@@ -340,7 +362,14 @@ class Evaluator(Role):
                                              parent_feedback=parent_feedback,
                                              ctx=ctx),
                     msg_history=hist,
-                    max_tool_calls=reveal_cap,
+                    # Verdict completion is a MANDATORY act of this phase, not
+                    # exploration: give ONE call per still-unjudged parent issue
+                    # on top of the normal cap, so self-inspection cannot consume
+                    # the budget and leave the judging set half-finished
+                    # (measured 2026-11-12: 5x read_session_trajectory + 1 amend
+                    # exhausted the cap; 2 verdicts stayed unjudged).
+                    max_tool_calls=(reveal_cap
+                                    + len(unjudged_parent_issues(parent_feedback, ctx))),
                     tool_repeat_limit=tool_repeat_limit,
                     trajectory_file=self.session_trajectory(node_id),
                 )
