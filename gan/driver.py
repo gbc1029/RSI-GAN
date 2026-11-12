@@ -604,6 +604,41 @@ def _guard_layout(output_dir: str, layout: str, *, explicit: Optional[str],
             f"once (git history is kept, the layout change is not reversible)")
 
 
+def _restore_roles_commit(output_dir: str, roots: Any, code_root: str,
+                          code: Dict[str, Any]) -> Dict[str, Any]:
+    """Resume: put the roles repo back on the checkpointed commit (split layout).
+
+    A resume restores the TASK commit; leaving the roles repo on its own HEAD
+    would pair the checkpointed design/supernode with newer role code. Returns
+    ``{restored, from, to, reason}`` — ``reason`` is one of ``no_record`` (an
+    old checkpoint), ``same``, ``failed`` (git refused; the caller continues on
+    HEAD and records it), or absent on success.
+    """
+    from gan.framework import code_repo
+    want = (code or {}).get("roles_commit")
+    if not want or roots is None or not getattr(roots, "roles", None):
+        return {"restored": False, "reason": "no_record", "from": None, "to": want}
+    out: Dict[str, Any] = {"restored": False, "from": None, "to": want}
+    try:
+        head = code_repo.current_commit(roots.roles)
+    except Exception as e:  # noqa: BLE001 -- undefined tree: report, then continue
+        out.update(reason="failed", error=f"{type(e).__name__}: {e}"[:200])
+        return out
+    out["from"] = head
+    if head == want:
+        out["reason"] = "same"
+        return out
+    try:
+        code_repo.checkout(roots.roles, want)
+        from gan.framework.compose import build_composed_view
+        build_composed_view(roots.base, roots.task, roots.roles, code_root)
+    except Exception as e:  # noqa: BLE001 -- advisory: the event carries the truth
+        out.update(reason="failed", error=f"{type(e).__name__}: {e}"[:200])
+        return out
+    out["restored"] = True
+    return out
+
+
 def _materialize_run_roots(repo_root: str, output_dir: str, layout: str):
     """Materialize the run layout; returns (code_root, roots).
 
@@ -1163,24 +1198,24 @@ def run_gan_driver(
                         build_composed_view(roots.base, roots.task, roots.roles, code_root)
                     _log_event(output_dir, {"type": "code_state_restored",
                                             "from": current, "to": commit})
-                # Role-code restoration is NOT implemented yet (docs/20 §8.6):
-                # only the task commit is restored, so a split resume continues
-                # on whatever the roles repo HEAD is. Record the divergence
-                # instead of pretending the checkpoint was honoured.
-                roles_commit = (payload.get("code") or {}).get("roles_commit")
-                if layout == "split" and roles_commit:
-                    try:
-                        roles_head = code_repo.current_commit(roots.roles)
-                    except Exception as e:  # noqa: BLE001 -- advisory report
-                        roles_head = None
-                        _log_event(output_dir, {"type": "resume_roles_head_unknown",
-                                                "error": f"{type(e).__name__}: {e}"[:200]})
-                    if roles_head != roles_commit:
+                # Role code: restore the roles repo to the checkpointed tip.
+                # Without it a split resume pairs the checkpointed design /
+                # supernode with NEWER role code — the very mismatch the
+                # outer-select pair restore exists to prevent (docs/20 §8.7.9).
+                if layout == "split":
+                    rep = _restore_roles_commit(output_dir, roots, code_root,
+                                                payload.get("code") or {})
+                    if rep.get("restored"):
+                        _log_event(output_dir, {"type": "code_roles_restored",
+                                                "from": rep.get("from"),
+                                                "to": rep.get("to")})
+                    elif rep.get("reason") == "failed":
                         _log_event(output_dir, {
-                            "type": "resume_roles_commit_not_restored",
-                            "checkpoint": roles_commit, "head": roles_head,
-                            "hint": "role-code restore is unsupported so far; the run "
-                                    "continues on the roles repo HEAD (docs/20 §8.6)"})
+                            "type": "code_roles_restore_failed",
+                            "checkpoint": rep.get("to"), "head": rep.get("from"),
+                            "error": rep.get("error"),
+                            "hint": "continuing on the roles repo HEAD; role code may "
+                                    "not match the checkpoint (docs/20 §8.7.9)"})
             else:
                 _log_event(output_dir, {"type": "code_layer_absent",
                                         "hint": "checkpoint predates the code layer"})

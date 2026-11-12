@@ -986,7 +986,7 @@ split → `ckpt/code/task`，单布局 → `ckpt/code`；两处不再是"写死 
 | 套件 | 结果 |
 |---|---|
 | 新增 `scripts/local/test_split_authority.py` | **31/31**：A 段 patch 校验按 owner 路由（含 A8 反向断言）、B 段 resync 按 owner 取源、C 段投影按 owner 装配（**C6 = 跨层例外：`schema_ext` 必须是演化后的 roles 版本，不是 base 的初始快照**）、C0 单布局仍 fail-closed、D 段 manifest 守卫三态 |
-| 新增 `scripts/local/test_outer_roles_restore.py` | **19/19**：钩子顺序（apply 先于 heal）、可用性跳过、跨仓回滚、真实 git 仓库的 checkout/回滚、`_verify_outer_pair` 四例（含"被 heal 剥过不算不一致"）、supernode 锚点与事件存在 |
+| 新增 `scripts/local/test_outer_roles_restore.py` | **25/25**：钩子顺序（apply 先于 heal）、可用性跳过、跨仓回滚、真实 git 仓库的 checkout/回滚、`_verify_outer_pair` 四例（含"被 heal 剥过不算不一致"）、supernode 锚点与事件存在 |
 | 回归 | `run_tool_regression` 7/7、`test_frozen`、`test_issue_board`、`test_patch_outcome_label`、`test_projection_hygiene` 7/7、`test_blind_reveal_gate`、`test_cm_eval_seat` 35/35、`test_split_authority`、`test_outer_roles_restore`、`test_domain_entry`（E 段 SKIP） |
 
 ### 8.7.8 仍未做（按依赖排序）
@@ -1000,3 +1000,23 @@ split → `ckpt/code/task`，单布局 → `ckpt/code`；两处不再是"写死 
 2. resume 恢复 `roles_commit`（本体）。
 3. `heal_tool_overlap` 阈值重标：对齐之后 `stripped` 预期≈0，阈值应退化为 tripwire。
 4. 组合视图新鲜度 tripwire（若仍要保留"任何路径读派生视图"的写法）。
+
+### 8.7.9 补丁：resume 恢复 roles_commit（取代 §8.7.3 的"仅告警"与 §8.7.8-2 的待办）
+
+`resume` 原先只恢复 task commit（§8.7.3 只加了 `resume_roles_commit_not_restored` 事件）。
+补上本体：
+
+- `driver._restore_roles_commit(output_dir, roots, code_root, code)`：split 下读 checkpoint 的
+  `code.roles_commit` → `checkout(roles_root, 该提交)` → **重建 composed 视图**（角色子进程读的是
+  视图，不重建会拿到旧模块）。返回 `{restored, from, to, reason}`，`reason ∈ no_record |
+  same | failed`（分别为旧 checkpoint 无该字段 / 已一致 / git 拒绝）。
+- 事件：成功 → `code_roles_restored{from,to}`；失败 → `code_roles_restore_failed
+  {checkpoint, head, error, hint}` 并**继续**在 HEAD 上跑（git 层拒绝不该让一次崩溃恢复直接
+  失效，但也不再假装 checkpoint 被遵从）。
+- 单布局不受影响（无 `roles_commit` → `no_record`，无动作）。
+
+为什么必须恢复而不是"以 HEAD 为准"：resume 恢复的是 **checkpoint 那一刻**的设计与 supernode，
+若 role code 停在更新的 HEAD，就重新制造了 §8.7.4 要消灭的"旧设计 + 新代码"错配。
+
+断言（`test_outer_roles_restore.py` E 段，6 条）：无字段→no-op；已一致→no-op；不一致→恢复且
+HEAD 落到该提交；恢复后 composed 视图存在；未知提交→`failed` 且带 error；失败时 HEAD 不变。
