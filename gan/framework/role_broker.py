@@ -157,17 +157,46 @@ def _sealed_secret_fd(value: str) -> int:
         raise
 
 
-def _copy_runtime_projection(code_root: str, role: str) -> str:
+def _projection_roots(config: Dict[str, Any]) -> Any:
+    """``RepoRoots`` for the role runtime projection, or None (single layout).
+
+    Split layout passes the three owner roots; the projection must be assembled
+    from THEM, never from the derived composed view (``code_root``), because the
+    overlay cannot distinguish fresh from stale and ``gan/design/schema_ext/
+    <role>.json`` inside it is base's INITIAL snapshot (docs/20 §8.5).
+    """
+    cfg = (config or {}).get("repo_roots") or None
+    if not isinstance(cfg, dict):
+        return None
+    from gan.framework.repo_roots import RepoRoots
+    roots = RepoRoots(base=cfg.get("base"), task=cfg.get("task"),
+                      roles=cfg.get("roles"), layout="split")
+    if not (roots.base and roots.task and roots.roles):
+        return None
+    return roots
+
+
+def _copy_runtime_projection(code_root: str, role: str,
+                             roots: Any = None) -> str:
     """Create the read-only code view needed by one role worker.
 
-    The authoritative per-run tree remains parent-only.  The projection keeps
-    frozen runtime plumbing plus the catalogs needed by the active role, while
+    The authoritative trees remain parent-only.  The projection keeps frozen
+    runtime plumbing plus the catalogs needed by the active role, while
     deliberately omitting domains, git metadata, credentials, and run data.
+
+    ``roots`` (split layout) makes every input come from the repo that OWNS it
+    (``RepoRoots.repo_dir``) instead of from the derived composed view; ``None``
+    (single layout) keeps the one-tree behaviour unchanged.
     """
     root = tempfile.mkdtemp(prefix=f"rsi-role-{role}-")
 
+    def source_of(rel: str) -> str:
+        if roots is None:
+            return os.path.join(code_root, rel)
+        return os.path.join(roots.repo_dir(rel) or code_root, rel)
+
     def copy_tree(rel: str, *, names: set[str] | None = None) -> None:
-        src = os.path.join(code_root, rel)
+        src = source_of(rel)
         if not os.path.isdir(src):
             return
         for dirpath, dirnames, filenames in os.walk(src, followlinks=False):
@@ -199,7 +228,7 @@ def _copy_runtime_projection(code_root: str, role: str) -> str:
                 "gan/tools/__init__.py", "gan/tools/assembly.py",
                 "gan/roles/base_role.py",
                 f"gan/roles/{role}.py"):
-        src = os.path.join(code_root, rel)
+        src = source_of(rel)
         if os.path.isfile(src):
             if os.path.islink(src):
                 raise RuntimeError(f"role runtime input contains a symlink: {rel}")
@@ -212,11 +241,27 @@ def _copy_runtime_projection(code_root: str, role: str) -> str:
     # unrelated to this worker and never enter its namespace.
     for rel in ("gan/registries/__init__.py", "gan/registries/loader.py",
                 f"gan/registries/{role}.json", "gan/registries/task.json"):
-        src = os.path.join(code_root, rel)
+        src = source_of(rel)
         if os.path.isfile(src):
             dst = os.path.join(root, rel)
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             shutil.copy2(src, dst)
+    # ``gan/design`` is the ONE cross-layer directory above: the directory is
+    # base-owned (frozen's role sets name only the FILES
+    # ``gan/design/schema_ext/<role>.json``), so the directory copy brings base's
+    # INITIAL snapshot of the role's own dynamic-key catalog. Overlay the owner's
+    # current copy, or the child would reject keys declared in an earlier outer
+    # as unknown AND rewrite the catalog from that stale base (dropping every
+    # earlier declaration) — see docs/20 §8.5. The other roles' schema_ext files
+    # are irrelevant to this worker and stay as copied.
+    if roots is not None:
+        for rel in (f"gan/design/schema_ext/{role}.json",
+                    "gan/design/schema_ext/task.json"):
+            src = source_of(rel)
+            if os.path.isfile(src) and not os.path.islink(src):
+                dst = os.path.join(root, rel)
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.copy2(src, dst)
     for component_role in (role, "task"):
         copy_tree(f"gan/components/{component_role}")
 
@@ -530,6 +575,8 @@ def _relay(client: socket.socket, process: subprocess.Popen[bytes]) -> None:
 class _RoleBrokerState:
     def __init__(self, config: Dict[str, Any]) -> None:
         self.config = config
+        # Owner roots for the role runtime projection (split layout only).
+        self.repo_roots = _projection_roots(config)
         self._lock = threading.Lock()
         self._acl_lock = threading.Lock()
         self._active: Dict[str, int] = {}
@@ -837,7 +884,8 @@ class _RoleBrokerState:
         role_uid, role_gid = int(account["uid"]), int(account["gid"])
         output_dir, code_root = str(cfg["output_dir"]), str(cfg["code_root"])
         try:
-            runtime_root = _copy_runtime_projection(code_root, role)
+            runtime_root = _copy_runtime_projection(code_root, role,
+                                                    roots=self.repo_roots)
         except Exception:
             self._finish_failed_launch(scope, [], launched=False)
             raise

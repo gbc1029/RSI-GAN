@@ -2496,6 +2496,13 @@ class GanLoop:
                 },
                 "code_commits": {
                     "task": task_commit,
+                    # The ROLE-REPO head this design pair was recorded with
+                    # (split layout only; None in single, where role code shares
+                    # the task tree). `outer_select` restores the design AND this
+                    # commit together, so a selected outer is a self-consistent
+                    # (design, role code) pair instead of "old design + newest
+                    # code" (docs/20 §8.6).
+                    "roles": roles_head,
                     "planner": self._role_commits.get("planner") or roles_head,
                     "evaluator": self._role_commits.get("evaluator") or roles_head,
                 },
@@ -2573,7 +2580,18 @@ class GanLoop:
         return self._archive
 
     def _select_outer_parent(self, outer: int) -> None:
-        """Outer-level parent selection (docs/14 §5.1 step 1); no-op when disabled."""
+        """Outer-level parent selection (docs/14 §5.1 step 1); no-op when disabled.
+
+        Restores the selected supernode as a PAIR (docs/20 §8.6): the design
+        snapshot AND the role-code commit it was recorded with
+        (``code_commits.roles``). Design-only restore used to pair an older
+        design with the newest role code, which the heal can only see as
+        "component missing" — a behavioral change is invisible to it.
+
+        Single layout has no independent role repo (role code shares the task
+        tree), so the code half degrades to the old design-only behaviour and
+        says so (``outer_parent_roles_missing``).
+        """
         if not self.outer_select_enabled:
             return
         arch = self._archive_obj()
@@ -2581,14 +2599,74 @@ class GanLoop:
             return  # cold start: complete chain
         exclude = {oid for oid, last in self._selected_history.items()
                    if last >= outer - self.cooldown_window}
+        roles_root = self._roles_root()
+        split = getattr(self.roots, "layout", "single") == "split"
+        state: Dict[str, Any] = {}
+
+        def apply_candidate(sn: Any, parent_outer: Any) -> bool:
+            """Check the candidate's role commit out; False = candidate unusable."""
+            sha = ((sn or {}).get("code_commits") or {}).get("roles")
+            if not sha or not roles_root or not split:
+                self.log_event({"type": "outer_parent_roles_missing", "outer": outer,
+                                "parent_outer": parent_outer,
+                                "layout": getattr(self.roots, "layout", "single")})
+                return True  # design-only: a legal but degraded restore
+            from gan.framework import code_repo
+            prev_head = code_repo.current_commit(roles_root)
+            prev_commits = dict(self._role_commits)
+            if prev_head == sha:
+                state.update(prev_head=prev_head, prev_commits=prev_commits,
+                             restored=False)
+                return True
+            try:
+                code_repo.checkout(roles_root, sha)
+            except code_repo.RepoIntegrityError:
+                raise  # undefined tree: abort the run, never retry a candidate
+            except Exception as e:  # noqa: BLE001 -- missing commit = candidate issue
+                self.log_event({"type": "outer_parent_roles_failed", "outer": outer,
+                                "parent_outer": parent_outer, "commit": sha,
+                                "error": f"{type(e).__name__}: {e}"[:200]})
+                return False
+            self._rebuild_composed_view()
+            # The per-role tips were recorded against the OLD head; point them at
+            # the commit the run now actually sits on (the checkpoint records
+            # `_role_commits.get(role) or roles_head`, so a stale value would
+            # name a tip that is not HEAD).
+            for role in ("planner", "evaluator"):
+                self._role_commits[role] = sha
+            state.update(prev_head=prev_head, prev_commits=prev_commits,
+                         restored=True)
+            self.log_event({"type": "outer_parent_roles_restored", "outer": outer,
+                            "parent_outer": parent_outer, "from": prev_head,
+                            "to": sha})
+            return True
+
+        def rollback_candidate() -> None:
+            if not state.get("restored"):
+                return
+            from gan.framework import code_repo
+            try:
+                code_repo.checkout(roles_root, state["prev_head"])
+                self._rebuild_composed_view()
+            except Exception as e:  # noqa: BLE001 -- must not mask the verdict
+                soft_fail(f"role-code rollback failed (outer {outer}): {e}",
+                          event_path=paths.events_path(self.output_dir),
+                          event_type="outer_parent_roles_rollback_failed", outer=outer)
+            self._role_commits.clear()
+            self._role_commits.update(state.get("prev_commits") or {})
+            self.log_event({"type": "outer_parent_roles_rolled_back", "outer": outer,
+                            "to": state["prev_head"]})
+
         try:
             from gan.framework.outer_select import select_and_restore
             sn, report = select_and_restore(
-                self.output_dir, arch, self._roles_root(), self.ledger_writer,
+                self.output_dir, arch, roles_root, self.ledger_writer,
                 self._outer_select_rng, tournament_k=self.tournament_k,
                 max_tries=self.restore_max_tries,
                 tool_overlap_threshold=self.heal_tool_overlap,
-                exclude=exclude)
+                exclude=exclude,
+                apply_candidate=apply_candidate,
+                rollback_candidate=rollback_candidate)
             if sn is None:
                 self.log_event({"type": "outer_parent_none", "outer": outer,
                                 "reason": report.get("reason")})
@@ -2598,10 +2676,47 @@ class GanLoop:
             self._parent_supernode = sn
             self.log_event({"type": "outer_parent_selected", "outer": outer,
                             "parent_outer": parent_outer})
+            self._verify_outer_pair(sn, parent_outer, outer, report)
         except Exception as e:  # noqa: BLE001 -- advisory, never fatal
             soft_fail(f"outer parent selection failed (outer {outer}): {e}",
                       event_path=paths.events_path(self.output_dir),
                       event_type="outer_select_failed", outer=outer)
+
+    def _verify_outer_pair(self, sn: Any, parent_outer: Any, outer: int,
+                           report: Dict[str, Any]) -> None:
+        """Prove the restored (design, role code) pair really came from ``sn``.
+
+        The role design hash is only comparable where the heal changed NOTHING
+        (``stripped`` empty): healing legitimately rewrites a design the tree
+        cannot deliver, and that is not an inconsistency. Advisory: a mismatch is
+        reported, never fatal.
+        """
+        try:
+            from gan.framework import code_repo
+            roles_root = self._roles_root()
+            expected = ((sn or {}).get("code_commits") or {}).get("roles")
+            code_ok = True
+            if expected and roles_root and getattr(self.roots, "layout", "") == "split":
+                code_ok = code_repo.current_commit(roles_root) == expected
+            design_ok = True
+            by_role = {r.get("role"): r for r in (report.get("reports") or [])
+                       if isinstance(r, dict)}
+            for role in ("planner", "evaluator"):
+                rep = by_role.get(role) or {}
+                if rep.get("stripped"):
+                    continue  # healed: the recorded hash no longer applies
+                exp = (sn or {}).get(f"{role}_design_hash")
+                if exp and self._design_hash(role) != exp:
+                    design_ok = False
+            if not (code_ok and design_ok):
+                self.log_event({"type": "outer_parent_pair_inconsistent",
+                                "outer": outer, "parent_outer": parent_outer,
+                                "roles_commit": expected, "design_ok": design_ok,
+                                "code_ok": code_ok})
+        except Exception as e:  # noqa: BLE001 -- advisory verification
+            soft_fail(f"outer pair verification failed (outer {outer}): {e}",
+                      event_path=paths.events_path(self.output_dir),
+                      event_type="outer_parent_pair_unverified", outer=outer)
 
     def _archive_supernode(self, outer: int) -> None:
         """Hard gate -> fitness -> MOME archive (docs/14 §5.1 step 8); no-op when disabled."""
@@ -3456,10 +3571,21 @@ class GanLoop:
         only the granted files. With ``drop_missing``, a file absent from the
         (new) baseline is REMOVED from the workspace — a stale copy would fake a
         deletion diff.
+
+        Each file is refreshed from the repo that OWNS it
+        (``AccessBroker.repo_dir``; docs/20 §8). In split layout the broker's
+        ``repo_root`` is the DERIVED composed view, so syncing from that string
+        would make the refresh depend on the overlay being fresh — a stale
+        overlay there becomes a revert diff at commit time.
         """
-        code_root = getattr(self.broker, "repo_root", None)
-        if not code_root:
+        broker = getattr(self, "broker", None)
+        if broker is None or not getattr(broker, "repo_root", None):
             return
+        repo_dir = getattr(broker, "repo_dir", None)
+
+        def _owner_root(rel: str) -> str:
+            return repo_dir(rel) if callable(repo_dir) else broker.repo_root
+
         akey = f"outer_{outer}"
         sync_failures: List[str] = []
         for role, seat in (("planner", "plan"), ("evaluator", "evaluate")):
@@ -3470,7 +3596,7 @@ class GanLoop:
                 sync_failures.append(f"src_dir({role}): {e}")
                 continue
             for rel in files or []:
-                s = os.path.join(code_root, rel)
+                s = os.path.join(_owner_root(rel), rel)
                 d = os.path.join(src, rel)
                 if not os.path.isfile(s):
                     if drop_missing and os.path.isfile(d):

@@ -577,6 +577,33 @@ def _start_role_broker(socket_path: str, config: Dict[str, Any]) -> _RoleBrokerC
     return _RoleBrokerController(process, parent_control)
 
 
+def _guard_layout(output_dir: str, layout: str, *, explicit: Optional[str],
+                  migrate: bool) -> None:
+    """Refuse an INFERRED layout change over an existing run (docs/20 §8.6).
+
+    ``ensure_roots`` MIGRATES a legacy single tree to split on request. That is
+    right for a deliberate one-time operator decision and wrong for a default
+    that changed under an existing run: resuming an archived run after an
+    upgrade would silently convert it. So a persisted manifest that disagrees
+    with the requested layout is an error unless the operator named the layout
+    explicitly AND asked to migrate.
+    """
+    from gan.framework import code_repo as _code_repo
+    manifest_layout = _code_repo.read_manifest(output_dir).get("layout")
+    if not manifest_layout or manifest_layout == layout:
+        return
+    if explicit is None:
+        raise RuntimeError(
+            f"this run was created with layout={manifest_layout!r} but the configured "
+            f"layout is {layout!r}; pass --layout {manifest_layout} to keep running it, "
+            f"or --layout {layout} --migrate-layout to convert it once (irreversible)")
+    if not migrate:
+        raise RuntimeError(
+            f"--layout {layout} disagrees with this run's code manifest "
+            f"(layout={manifest_layout!r}); add --migrate-layout to convert the run "
+            f"once (git history is kept, the layout change is not reversible)")
+
+
 def _materialize_run_roots(repo_root: str, output_dir: str, layout: str):
     """Materialize the run layout; returns (code_root, roots).
 
@@ -656,6 +683,8 @@ def run_gan_driver(
     preflight: bool = False,
     resume: bool = False,
     force: bool = False,
+    layout: Optional[str] = None,
+    migrate_layout: bool = False,
 ) -> str:
     from gan.framework import checkpoint as ckpt_mod
     from gan.framework import models as model_registry
@@ -667,7 +696,13 @@ def run_gan_driver(
         raise ValueError("--resume and --force are mutually exclusive")
 
     cfg = load_gan_loop_config(cfg_overrides)
-    layout = str(cfg.get("loop.code_layout", "single"))
+    # Layout precedence: EXPLICIT argument (--layout) > loop.yaml. The persisted
+    # code manifest then decides alone whether that is legal (_guard_layout), so
+    # an existing run is never silently converted by a changed default.
+    explicit_layout = str(layout) if layout else None
+    layout = explicit_layout or str(cfg.get("loop.code_layout", "single"))
+    if layout not in ("single", "split"):
+        raise ValueError(f"layout must be 'single' or 'split' (got {layout!r})")
     G = int(cfg.get("loop.outer_generations", 2))
     # Per-outer launch budget (main generations + evaluation rounds); see
     # _launch_budget for why both terms and the --inner override matter.
@@ -677,6 +712,8 @@ def run_gan_driver(
     if task_llm_calls_per_question < 1:
         raise ValueError("loop.task_llm_max_calls_per_question must be positive")
     repo_root, output_dir = _validate_run_paths(repo_root, output_dir)
+    _guard_layout(output_dir, layout, explicit=explicit_layout,
+                  migrate=bool(migrate_layout))
     env_file = os.path.join(repo_root, ".env")
     if os.path.isfile(env_file):
         from dotenv import load_dotenv
@@ -913,6 +950,16 @@ def run_gan_driver(
             "output_dir": output_dir,
             "code_root": (paths.compose_root(output_dir)
                           if layout == "split" else paths.code_root(output_dir)),
+            # The role runtime projection is assembled from the AUTHORS of each
+            # file, not from the derived composed view (docs/20 §8.5): a
+            # projection that dereferences the overlay could not tell a fresh
+            # overlay from a stale one, and `gan/design/schema_ext/<role>.json`
+            # would silently be base's INITIAL snapshot. Pure path derivation
+            # (like code_root above) — the repos are materialized later.
+            "repo_roots": ({"base": paths.base_root(output_dir),
+                            "task": paths.task_root(output_dir),
+                            "roles": paths.roles_root(output_dir)}
+                           if layout == "split" else None),
             "owner_uid": owner_uid,
             "owner_gid": owner_gid,
             "accounts": role_accounts,
@@ -1116,6 +1163,24 @@ def run_gan_driver(
                         build_composed_view(roots.base, roots.task, roots.roles, code_root)
                     _log_event(output_dir, {"type": "code_state_restored",
                                             "from": current, "to": commit})
+                # Role-code restoration is NOT implemented yet (docs/20 §8.6):
+                # only the task commit is restored, so a split resume continues
+                # on whatever the roles repo HEAD is. Record the divergence
+                # instead of pretending the checkpoint was honoured.
+                roles_commit = (payload.get("code") or {}).get("roles_commit")
+                if layout == "split" and roles_commit:
+                    try:
+                        roles_head = code_repo.current_commit(roots.roles)
+                    except Exception as e:  # noqa: BLE001 -- advisory report
+                        roles_head = None
+                        _log_event(output_dir, {"type": "resume_roles_head_unknown",
+                                                "error": f"{type(e).__name__}: {e}"[:200]})
+                    if roles_head != roles_commit:
+                        _log_event(output_dir, {
+                            "type": "resume_roles_commit_not_restored",
+                            "checkpoint": roles_commit, "head": roles_head,
+                            "hint": "role-code restore is unsupported so far; the run "
+                                    "continues on the roles repo HEAD (docs/20 §8.6)"})
             else:
                 _log_event(output_dir, {"type": "code_layer_absent",
                                         "hint": "checkpoint predates the code layer"})

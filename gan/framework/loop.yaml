@@ -9,10 +9,14 @@
 # 双循环调度
 # ---------------------------------------------------------------------------
 loop:
-  code_layout: single           # code-tree layout: single | split (docs/12). First-run
-                                # default only; consumer: gan/build.py build_gan_loop
-                                # (a resume auto-detects from the persisted code manifest,
-                                # which wins over this key).
+  code_layout: split            # code-tree layout: single | split (docs/12). New runs
+                                # default to split: role code and task code then live in
+                                # SEPARATE git repos, so a task-parent checkout can never
+                                # revert a role self-improvement (docs/20 §8). Consumers:
+                                # gan/driver.py (decision + manifest guard) and
+                                # gan/build.py build_gan_loop. A run's own code manifest
+                                # always wins for that run: an inferred mismatch is
+                                # refused, an explicit --layout needs --migrate-layout.
   outer_generations: 10         # G: number of meta-level (outer) generations
                                 # (2026-10: raised 2 -> 10 so the outer_select axis can
                                 # actually engage -- selection needs a non-cold archive)

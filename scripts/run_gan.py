@@ -193,6 +193,16 @@ def main():
                    help="Max children per task-tree node (loop.yaml tree.branch_limit).")
     p.add_argument("--depth-limit", type=int, default=None, metavar="D",
                    help="Max task-tree depth (loop.yaml tree.depth_limit).")
+    p.add_argument("--layout", choices=("single", "split"), default=None,
+                   help="Code-tree layout (docs/12): 'single' = one tree for task+role "
+                        "code, 'split' = read-only base + separate task/roles repos plus a "
+                        "derived composed view. Omit to follow loop.yaml / the run's own "
+                        "code manifest. Naming a layout that contradicts an existing run "
+                        "also needs --migrate-layout.")
+    p.add_argument("--migrate-layout", action="store_true",
+                   help="Allow --layout to CONVERT an existing run's code tree (single -> "
+                        "split, one-time; git history is kept, the change is not "
+                        "reversible). Ignored when the layout already matches.")
     p.add_argument("--resume", action="store_true",
                    help="Continue an interrupted run: skip completed outers and resume at "
                         "the next one (restores the last OUTER-boundary checkpoint; never "
@@ -282,6 +292,7 @@ def main():
     _knobs = (
         ("sampling.base_seed", args.base_seed),
         ("sampling.anchor_k", args.anchor_k),
+        ("loop.code_layout", args.layout),
         ("eval.subset", args.eval_subset),
         ("eval.anchor_k", args.eval_anchor_k),
         ("eval.eval_samples", args.eval_samples),
@@ -350,6 +361,8 @@ def main():
             preflight=args.preflight,
             resume=args.resume,
             force=args.force,
+            layout=args.layout,
+            migrate_layout=args.migrate_layout,
         )
         print(f"GAN driver done. code_root={code_root}; "
               f"output_dir={os.path.abspath(args.output_dir)}")

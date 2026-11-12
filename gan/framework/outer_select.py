@@ -89,13 +89,23 @@ def select_and_restore(output_dir: str, archive: MomeArchive,
                        roles_root: Optional[str], writer: Any,
                        rng: random.Random, tournament_k: int = 3,
                        max_tries: int = 3, tool_overlap_threshold: float = 0.5,
-                       exclude: Optional[set] = None) -> tuple:
+                       exclude: Optional[set] = None,
+                       apply_candidate: Optional[Any] = None,
+                       rollback_candidate: Optional[Any] = None) -> tuple:
     """Pick a parent and restore its designs; returns (supernode, report).
 
     ``report`` = {"outer", "reports", "tries"}; the returned supernode is None
     on cold start / all-divergent (chain fallback). A divergent candidate is
     rolled back to the pre-attempt designs before the next try. ``exclude`` =
     cooldown outer ids passed through to the tournament.
+
+    ``apply_candidate(sn, outer) -> bool`` runs BEFORE the heal and is how the
+    caller switches the role CODE to the candidate's commit (split layout,
+    docs/20 §8.6): healing must see the tree the design was written against.
+    It must be atomic — False means "this candidate has no usable code" and
+    nothing was changed. ``rollback_candidate()`` undoes the last successful
+    apply whenever the candidate is rejected (divergent) or selection gives up,
+    so code and design can never be left from different outers.
     """
     from gan.design.store import DesignStore
 
@@ -107,6 +117,11 @@ def select_and_restore(output_dir: str, archive: MomeArchive,
         except Exception:  # noqa: BLE001 -- advisory
             backup[role] = None
 
+    # Tracks whether a candidate's CODE half is currently applied, so the
+    # give-up path cannot roll back a state that was never entered (the loop
+    # also holds its own guard; this keeps the CONTRACT here explicit).
+    applied = {"code": False}
+
     def rollback() -> None:
         for role, cfg in backup.items():
             if cfg is not None:
@@ -114,6 +129,16 @@ def select_and_restore(output_dir: str, archive: MomeArchive,
                     store.save(cfg, role)
                 except Exception:  # noqa: BLE001 -- advisory
                     pass
+        # Code is rolled back AFTER the designs (reverse of the apply order:
+        # code first, then the heal). Never let a missing callback leave the
+        # design from one outer and the code from another — and never fire it
+        # twice for one candidate.
+        if applied["code"] and rollback_candidate is not None:
+            applied["code"] = False
+            try:
+                rollback_candidate()
+            except Exception:  # noqa: BLE001 -- advisory, verdict still stands
+                pass
 
     tried: List[Dict[str, Any]] = []
     for _ in range(int(max_tries)):
@@ -127,6 +152,21 @@ def select_and_restore(output_dir: str, archive: MomeArchive,
         if not isinstance(designs, dict) or not isinstance(designs.get("planner"), dict):
             tried.append({"outer": entry["outer"], "reason": "no designs"})
             continue
+        # Switch the role CODE first (split layout) so the heal below judges the
+        # design against the tree it was actually written for. A candidate whose
+        # code is unavailable is skipped without touching the designs.
+        if apply_candidate is not None:
+            reason = None
+            try:
+                usable = bool(apply_candidate(sn, entry["outer"]))
+            except Exception as e:  # noqa: BLE001 -- a candidate problem, not a run one
+                usable = False
+                reason = f"code_error: {type(e).__name__}: {e}"[:200]
+            if not usable:
+                tried.append({"outer": entry["outer"],
+                              "reason": reason or "code_unavailable"})
+                continue
+            applied["code"] = True
         reports = []
         ok = True
         for role in ("planner", "evaluator"):

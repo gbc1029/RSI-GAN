@@ -94,11 +94,30 @@ def git(code_root, *args):
 
 
 def git_audit(run_dir, replay_d):
-    """Offline integrity checks: ref existence, claimed vs actual commit parents."""
-    code_root = os.path.join(run_dir, "ckpt", "code")
+    """Offline integrity checks: ref existence, claimed vs actual commit parents.
+
+    The git root follows the run's LAYOUT (``ckpt/code.json``): single layout has
+    ONE tree at ``ckpt/code``, split layout puts the task lineage in
+    ``ckpt/code/task`` and keeps ``ckpt/code`` as a container of base/task/roles
+    plus the derived composed view (which has no ``.git``) — auditing the
+    container would silently skip every split run (docs/20 §8.6).
+    """
+    manifest = {}
+    manifest_path = os.path.join(run_dir, "ckpt", "code.json")
+    try:
+        with open(manifest_path, encoding="utf-8") as f:
+            manifest = json.load(f) or {}
+    except (OSError, ValueError):
+        manifest = {}
+    layout = str(manifest.get("layout") or "single")
+    code_root = (os.path.join(run_dir, "ckpt", "code", "task") if layout == "split"
+                 else os.path.join(run_dir, "ckpt", "code"))
     if not os.path.isdir(os.path.join(code_root, ".git")):
+        print(f"[lineage] no git code tree (layout={layout}) at {code_root} — "
+              f"the git audit is skipped (the run has no code layer, or its "
+              f"repos are gone)", file=sys.stderr)
         return None
-    audit = dict(refs={}, parents={})
+    audit = dict(layout=layout, refs={}, parents={})
 
     def ref_commit(ref):
         out, ok = git(code_root, "rev-parse", ref)
@@ -276,7 +295,8 @@ def write_audit(run_dir, replay_d, inner_nodes, outer_nodes, ga, path):
 
     commits = {m.get("commit") for m in inner_nodes.values()}
     if ga:
-        L.append(f"- git code root：`{ga['code_root']}`；树内 commit 总数："
+        L.append(f"- git code root（`{ga.get('layout')}` 布局）：`{ga['code_root']}`；"
+                 f"树内 commit 总数："
                  f"{len(set(ga['refs'].values()))}（全部 ref 指向 {len(commits)} 个 commit）")
         if len(commits) == 1:
             L.append("- ⚠ **退化树**：所有代共享同一 commit（每代 `applied:false`，patch 从未落地）——"

@@ -1,7 +1,7 @@
 # 20. Workspace 清理、评估准入/计分拆分、工具参数别名
 
 日期：2026-11-11
-状态：已实现（1/2/3）；3.A 明确延后，未实现；第 6 项（issue board / 撤回 / 误报聚合）见 §6，同日追加；§7（patch 字段主语/二义、`accepted` 语义）随后追加。
+状态：已实现（1/2/3）；3.A 明确延后，未实现；第 6 项（issue board / 撤回 / 误报聚合）见 §6，同日追加；§7（patch 字段主语/二义、`accepted` 语义）随后追加；§8 为 split layout 两批：§8.1-§8.6 修「权威根 vs 派生视图」（第一批），§8.7 落地 P0-A（角色运行时投影按 owner 装配）、**默认布局切 split**、启动参数与 manifest 守卫、outer-select 的 design–code 对齐、离线分析器适配（第二批）。split 的端到端冒烟仍是未验证项（§8.7.8）。
 范围：本文件是新开的第 20 号文档，不修改既有文档正文。第 6 项按约定追加在本文件（不另开 21 号）。
 
 ---
@@ -760,3 +760,243 @@ solution"有错误模型，那需要 §7.4 的 intake 闸门或 solution 侧的�
   `test_projection_hygiene.py` 7/7、`test_cm_eval_seat.py` 35/35。
 - 代码净增约 20 行（含注释）；**判定逻辑零改动**：`classify_issue` / `issue_hygiene` /
   `verdict_stability` / `issue_checks` 全部未动。
+
+---
+
+# 8. split layout 的「权威根 vs 派生视图」修正（第一批）
+
+日期：2026-11-12
+范围：为「默认切 split + outer-select 的 design/code 对齐」扫清障碍的**第一批**改动。
+**默认布局本批不改**（仍为 `loop.yaml: loop.code_layout: single`），因为 split 目前**仍不可用**
+（见 §8.5 未决项）。
+
+## 8.0 结论速览
+
+| 项 | 状态 |
+|---|---|
+| **P0-B** `check_patch` 在派生视图上跑 git → `RepoIntegrityError`（致命） | ✅ 本批已修 |
+| **P1-C** `_resync_workspace` 从派生视图刷新 grant 副本（陈旧即静默 revert） | ✅ 本批已修 |
+| **P0-A** `_copy_runtime_projection` 拒绝 symlink → role seat 起不来 | ⛔ **未修，等裁决**（§8.5） |
+| 默认改 split / `--layout` / 迁移守卫 / resume 护栏 | ⛔ 未开始（等 P0-A） |
+| outer-select 的 design–code 对齐 | ⛔ 未开始 |
+| 离线分析器适配 | ⛔ 未开始 |
+
+**一句话**：split 的根本病灶只有一条——**「派生视图（`ckpt/code/composed`）」被当成了权威根**。
+本批修掉了其中两处（写/校验侧），还剩一处（读取侧的角色运行时投影）。
+
+## 8.1 病灶
+
+`gan/framework/compose.py` 把 base+task+roles 覆盖成 `ckpt/code/composed`，即 split 下的
+`code_root`（`build.py:255`、`driver.py:915`）。它是**并集读视图**：文件齐全、**没有 `.git`**、
+由 `_rebuild_composed_view` 全树重建。它有三个合法用途（任务子进程的 `prepare_run_dir` 拷贝、
+`preflight_tools` 的注册表读、CM 源码读——都只做 `open()`，解引用即可），但**不能**用于
+git 级校验、写入定位、补丁 a-side 定位。
+
+## 8.2 P0-B：`check_patch` 的落点错（实测）
+
+RPC 链路：角色子进程 → `role_process._dispatch_broker`（父进程侧）→
+
+```python
+code_repo.check_patch(broker.repo_root, …)      # 旧代码
+```
+
+`broker.repo_root` = composed 视图；`check_patch` 第一件事是
+`prev = current_commit(code_root)`（`code_repo.py:778`）。实测：
+
+```
+check_patch RAISED: RepoIntegrityError cannot read HEAD of the code tree …:
+  git rev-parse HEAD failed rc=128: fatal: not a git repository
+```
+
+而 `RepoIntegrityError` 在 `_apply_self_patch` 里是**故意致命**的（`loop.py:3273-3276`：树状态
+未定义不得继续），所以 split 下**第一次 plan/self-improve 的提交前校验就会终止整轮**——而且
+启动阶段看不出来，要跑到第一次 patch 才炸。
+
+**修法**：`AccessBroker.check_patch(patch, *, role, seat)`（`access.py`）
+
+```python
+files = code_repo.changed_files(patch)
+owners = {self.repo_dir(rel) for rel in files}          # RepoRoots.repo_dir = owner 仓库
+if len(owners) > 1:                                      # frozen.SEAT_WRITE 已禁止，防御性
+    return False, "patch spans repository owners: …"
+return code_repo.check_patch(owners.pop(), patch, role=role, seat=seat)
+```
+
+`role_process._dispatch_broker` 改为调用它（保留 `code_repo.check_patch(broker.repo_root, …)`
+兜底，供没有该方法的假 broker 使用）。单布局下 `repo_dir(rel) == repo_root`，**逐位等价于旧行为**。
+
+## 8.3 P1-C：`_resync_workspace` 的读源错
+
+`loop._resync_workspace` 原先 `s = os.path.join(self.broker.repo_root, rel)`：切 base / 应用 task
+补丁后刷新 grant 副本时，源是**派生视图**。视图新鲜时内容正确（symlink 解引用），但把正确性
+押在「重建一定跑过」上——一旦 overlay 陈旧，刷新会把旧内容写回 workspace，提交时变成**静默
+revert diff**（正是 AGENTS.md「Deep-write recovery」第 3 层要防的那一类）。
+
+**修法**：逐文件 `broker.repo_dir(rel)`（owner 仓库）刷新；broker 没有该方法时退回 `repo_root`
+（老测试用的假 broker 不会崩）。
+
+**顺带更正一条早期结论**：`gan/build.py:405` 其实**已经**把 `roots=roots` 传给 `AccessBroker`，
+所以 `AccessBroker.repo_dir()` / `patch.build_patch_from_workspace` 的 a-side 一直是按 owner
+解析的——本批**不需要**补这一处（早前判断为「未接线」是误读，已核实）。
+
+## 8.4 校验
+
+新增 `scripts/local/test_split_authority.py`（**14 断言**，不入库）：
+
+- A0-A1 派生视图是并集、且确实**没有 `.git`**；
+- A2-A3 `repo_dir` 把角色文件路由到 roles 仓库、task 文件路由到 task 仓库；
+- A4-A5 self_improve 补丁对 roles 仓库校验通过、plan 补丁对 task 仓库校验通过（无 `RepoIntegrityError`）；
+- A6-A7 跨两个 owner 的补丁被**拒绝**且拒绝文本点名两个仓库；
+- A8 **反向断言**：直接对 composed 调 `code_repo.check_patch` 仍抛 `RepoIntegrityError`（证明这个守卫不是空转）；
+- A9-A10 单布局控制组：`repo_dir == repo_root`，同一补丁照旧通过；
+- B1-B2 resync 从 owner 仓库取值（假 broker：`repo_root` 里放陈旧字节、owner 里放新字节 → 副本必须是新字节）；
+- B3 没有 `repo_dir` 的老 broker 退化为 `repo_root`，不崩。
+
+回归：`run_tool_regression.py` 7/7、`test_frozen.py`、`test_issue_board.py`、
+`test_patch_outcome_label.py`、`test_projection_hygiene.py` 7/7 全绿。
+
+## 8.5 未决：P0-A（角色运行时投影）——停在这里等裁决
+
+`role_broker._copy_runtime_projection(code_root, role)` 对输入**硬拒绝 symlink**（两处
+`raise`）。split 下 `code_root` 是 link farm，实测：
+
+```
+compose: {'files': 3, 'linked': 3, 'copied': 0}
+is_symlink(composed/agent/x.py) = True
+projection FAILED: RuntimeError role runtime input contains a symlink: agent
+```
+
+⇒ **split 下角色 seat 起不来**，所以本批不动默认值。
+
+两条候选修法，**二者取一的决定权交给用户**，原因是实施时发现了一个原方案没算到的事实：
+
+> `materialize_split` 先把**整棵源码树**复制进 base，再把 owner 文件复制进 task/roles。
+> 因此 base 里**保存着全树快照（含初始版 `gan/roles/*.py`、`gan/design/schema_ext/*.json`、
+> `gan/registries/*.json`）**，`owner_repo()` 表达的是「谁写」，不是「base 里没有」。
+> 后续 self-improve 对 `gan/design/schema_ext/planner.json` 的提交只落在 roles 仓库，
+> base 永远是初始版。
+
+- **方案 A（按 owner 取源）**：每个投影 rel 用 `RepoRoots.repo_dir(rel)` 选真实仓库。
+  结构最干净，但 `gan/design` 这个目录整体归 base（`owner_repo("gan/design") == "base"`），
+  于是子进程会拿到 **base 里的初始版 `schema_ext/<role>.json`** ——动态键（`add_config_key`）
+  在 roles 仓库里的演进就读不到，角色的 `set_config` 校验会失配。要修就得再补一条
+  「`gan/design/schema_ext/<role>.json` 从 roles 覆盖」的特例清单，且今后每加一个跨层目录
+  都要记得补——脆弱。
+- **方案 B（受控解引用）**：保留单一来源（派生视图），把两处 symlink 守卫从「一律 raises」
+  改成「**必须解析到 base/task/roles 三者之内**，然后 `copytree(symlinks=False)` 解引用」。
+  `roots` 为空（单布局）时行为完全不变（本来就是 fail-closed）。约 25 行，无特例清单，
+  不改变投影内容（今天单布局下投影就是从同一棵树的同样这些路径来的）。
+
+**当前倾向 B**（更小、无跨层特例、单布局零差异），但这属于「改哪一侧」的方向性选择，
+按约定不自行决定。
+
+## 8.6 本批之后仍未做（顺序即依赖）
+
+1. P0-A 落地 + 一次 **split 冒烟**（验收：三仓 + composed、`code.roles_commit`、roles 仓库有
+   self-improve 提交而 task 仓库没有、无 `role_worker_launch_failed`）。
+2. 默认改 split + `scripts/run_gan.py --layout` + manifest 冲突守卫（禁止静默迁移老 run）。
+3. resume 护栏（`roles_commit` 只写了没有读者 → 至少留事件；恢复本体延后）。
+4. outer-select 的 design–code 对齐（supernode 补 `code_commits.roles` + 钩子 + 自证断言）。
+5. 离线分析器按 manifest 选根（`analysis/gan_lineage_graph.py` 写死 `ckpt/code` 且要求 `.git`）。
+
+---
+
+## 8.7 第二批落地：P0-A（方案 A）、默认切 split、outer-select 对齐
+
+日期：2026-11-12（紧接 §8.1-§8.6）
+**本节取代 §8.0 表格中 P0-A / 默认布局 / outer-select / 离线分析器四行的状态**（§8.0-§8.6
+保持为第一批的历史记录，不改写）。
+
+### 8.7.1 P0-A：角色运行时投影按 owner 装配（选方案 A）
+
+§8.5 的两案裁决为 **A**（按 owner 取源）。理由不是"更干净"，而是 **B 只修崩溃、不修陈旧**：
+B 让角色运行时继续读派生视图，于是"视图陈旧 ⇒ 子进程拿到旧代码"这一类风险原样保留——那正是
+§8.3 刚在 `_resync_workspace` 上修掉的同一类问题，也与 `AGENTS.md` 新增的原则（"权威 = owner
+仓库"）相冲突。
+
+实现（`gan/framework/role_broker.py`）：
+
+- `_projection_roots(config)`：从 broker config 的 `repo_roots`（driver 传入的三个路径字符串，
+  纯路径推导、在仓库物化之前即可算）构造 `RepoRoots(layout="split")`；缺任一根或单布局为 `None`。
+- `_copy_runtime_projection(code_root, role, roots=None)`：新增 `source_of(rel)`，`roots` 存在时
+  每个 rel 用 `RepoRoots.repo_dir(rel)` 解析到 owner 仓库，`None` 时行为与原来**逐位相同**。
+- **跨层例外（唯一的）**：`gan/design` 目录本身归 base，但 `gan/design/schema_ext/<role>.json`
+  归角色。目录级 `copy_tree("gan/design")` 从 base 拷完后，再从 owner 仓库**覆盖**
+  `gan/design/schema_ext/{<role>,task}.json`。不补这一步的后果不是报错而是**静默丢演化**：
+  子进程读不到早先 outer 声明的动态键（`add_config_key` / `set_config` 都只传 `overlay_root`，
+  `_schema_path` 回落到投影内的模块相对路径），进而用那份陈旧目录覆盖写回，
+  把之前的声明整份抹掉，最后由 `heal_design_keys` 把设计里的对应键剥掉。
+- symlink 守卫**保持 fail-closed 不变**（owner 仓库内本无链接，它因此成为真正的兜底）。
+
+### 8.7.2 默认布局改为 split + 启动参数 + manifest 守卫
+
+| 落点 | 改动 |
+|---|---|
+| `gan/framework/loop.yaml` | `loop.code_layout: split`（注释重写：新 run 默认 split，manifest 对该 run 有最终发言权） |
+| `scripts/run_gan.py` | 新增 `--layout {single,split}`（缺省 None=跟随配置）与 `--migrate-layout`；`--layout` 走既有 `_knobs` 通道写 `loop.code_layout`，并显式传 `layout=`/`migrate_layout=` 给 driver（用于区分"显式"与"推断"） |
+| `gan/driver.py` | `run_gan_driver(..., layout=None, migrate_layout=False)`；新增 `_guard_layout()`，在 `_validate_run_paths` 之后、`_materialize_run_roots` **之前**执行 |
+
+`_guard_layout` 的三态（这是本批最容易被忽略的一条，缺了它"改默认值"会**静默迁移**所有老 run）：
+
+| 情形 | 行为 |
+|---|---|
+| manifest 缺失（新 run） | 放行 |
+| manifest 与请求一致 | 放行 |
+| manifest 不一致 + **推断**（未传 `--layout`） | **报错**，提示 `--layout <manifest>` 保持原布局，或显式 + `--migrate-layout` 转换 |
+| manifest 不一致 + **显式** `--layout` 但无 `--migrate-layout` | **报错**，提示加 `--migrate-layout` |
+| manifest 不一致 + 显式 + `--migrate-layout` | 放行（`ensure_roots` 走一次性迁移，git 历史保留） |
+
+### 8.7.3 resume 护栏（恢复本体仍未做）
+
+`driver.py` 的 resume 分支只恢复 task commit。新增：split 下若 checkpoint 的
+`code.roles_commit` 与 roles 仓库 HEAD 不同，记 `resume_roles_commit_not_restored
+{checkpoint, head, hint}`（HEAD 读失败另记 `resume_roles_head_unknown`）。
+**不拒绝续跑**（拒绝会让所有崩溃重启失效），但再也不会假装 checkpoint 被完整遵从。
+
+### 8.7.4 outer-select 的 design–code 对齐
+
+| 落点 | 改动 |
+|---|---|
+| `loop._record_supernode` | `code_commits` 增 `roles`（该 outer 结束时的 roles HEAD，split 下有效；单布局为 `None`）——supernode 从此记录**一对自洽的 (design, role code)** |
+| `outer_select.select_and_restore` | 新增两个可选钩子：`apply_candidate(sn, outer) -> bool`（heal **之前**调用，契约：原子，False=该候选的代码不可用、什么都没改）、`rollback_candidate()`；"已应用"状态由本地 `applied["code"]` 跟踪，**一个候选最多回滚一次**，未应用则从不回滚 |
+| `loop._select_outer_parent` | 闭包 `apply_candidate`：取 `sn.code_commits.roles` → 存 prev → `checkout(roles_root, sha)` → `_rebuild_composed_view()` → 把 `_role_commits` 重指到该 sha（否则 checkpoint 会记一个不在 HEAD 上的 tip）；闭包 `rollback_candidate`：反向 checkout + rebuild + 恢复 `_role_commits` 快照 |
+| 失败分级 | **提交不存在/字段缺失** = 候选问题（跳过候选，`code_unavailable`/`code_error`）；**git 层完整性失败** = `RepoIntegrityError` 上抛（树状态未定义，不得续跑） |
+| 自证 `_verify_outer_pair` | 恢复后校验 `current_commit(roles) == sn.code_commits.roles`，且（**仅在该角色本轮没有被 heal 剥过**时）`_design_hash(role) == sn[<role>_design_hash]`；不符记 `outer_parent_pair_inconsistent{design_ok, code_ok}`。heal 合法改写设计不算不一致——那是 `stripped` 非空的正常情形 |
+| 单布局降级 | `code_commits.roles` 为 `None` ⇒ 钩子记 `outer_parent_roles_missing` 并返回 True，行为回到"只恢复设计"（合法但降级，且留痕） |
+
+事件族：`outer_parent_roles_restored` / `_rolled_back` / `_failed` / `_missing` /
+`_rollback_failed` / `outer_parent_pair_inconsistent` / `outer_parent_pair_unverified`。
+
+### 8.7.5 离线分析器
+
+`analysis/gan_lineage_graph.py:git_audit` 改为按 `ckpt/code.json` 的 layout 选根：
+split → `ckpt/code/task`，单布局 → `ckpt/code`；两处不再是"写死 + 无 `.git` 就静默跳过"。
+真正没有代码树时向 stderr 打一行（带 layout 与实际路径）说明为何跳过；审计行改为
+`git code root（<layout> 布局）`。
+
+### 8.7.6 本地测试脚本改正
+
+`scripts/local/test_domain_entry.py`（**在 HEAD 上就已经失败**，与本批无关）：
+① 补 `eval.anchor_k: 2`（driver 拒绝 `anchor_k > num_samples` 的截断组合）；
+② 显式传 `layout="single"`（该 fixture 用 `ensure_code_root` 造单树，默认改为 split 后必须显式）；
+③ 其 E 段需要 `SUDO_UID/SUDO_GID`（沙箱驱动身份），无该身份时**显式 SKIP** 而不是报错。
+
+### 8.7.7 校验
+
+| 套件 | 结果 |
+|---|---|
+| 新增 `scripts/local/test_split_authority.py` | **31/31**：A 段 patch 校验按 owner 路由（含 A8 反向断言）、B 段 resync 按 owner 取源、C 段投影按 owner 装配（**C6 = 跨层例外：`schema_ext` 必须是演化后的 roles 版本，不是 base 的初始快照**）、C0 单布局仍 fail-closed、D 段 manifest 守卫三态 |
+| 新增 `scripts/local/test_outer_roles_restore.py` | **19/19**：钩子顺序（apply 先于 heal）、可用性跳过、跨仓回滚、真实 git 仓库的 checkout/回滚、`_verify_outer_pair` 四例（含"被 heal 剥过不算不一致"）、supernode 锚点与事件存在 |
+| 回归 | `run_tool_regression` 7/7、`test_frozen`、`test_issue_board`、`test_patch_outcome_label`、`test_projection_hygiene` 7/7、`test_blind_reveal_gate`、`test_cm_eval_seat` 35/35、`test_split_authority`、`test_outer_roles_restore`、`test_domain_entry`（E 段 SKIP） |
+
+### 8.7.8 仍未做（按依赖排序）
+
+1. **一次 split 冒烟**（唯一未验证的环节：本批之前 split 从未跑通过）。验收项：
+   三仓 + composed 就位；无 `role_worker_launch_failed`；`code.roles_commit` 存在；
+   roles 仓库有 self-improve 提交而 task 仓库没有；离线 `lineage_audit.md` 的根指向
+   `ckpt/code/task`；若开 `outer_select`：`outer_parent_roles_restored` 出现且
+   `outer_parent_pair_inconsistent` 不出现；最后 **resume 一次**确认
+   `resume_roles_commit_not_restored` 按预期出现。
+2. resume 恢复 `roles_commit`（本体）。
+3. `heal_tool_overlap` 阈值重标：对齐之后 `stripped` 预期≈0，阈值应退化为 tripwire。
+4. 组合视图新鲜度 tripwire（若仍要保留"任何路径读派生视图"的写法）。

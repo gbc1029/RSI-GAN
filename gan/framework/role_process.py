@@ -890,6 +890,13 @@ def _dispatch_broker(
             raise TypeError("check_patch expects patch, role, and seat")
         if kwargs["role"] != expected_role or kwargs["seat"] != expected_seat:
             raise PermissionError("check_patch identity does not match the active role seat")
+        # The BROKER owns the root decision: in split layout ``repo_root`` is the
+        # derived composed view, which carries every file but no git metadata, so
+        # a git-backed validation must run against the OWNER repo instead
+        # (``AccessBroker.check_patch`` resolves it; docs/20 §8).
+        if hasattr(broker, "check_patch"):
+            return list(broker.check_patch(str(args[0]), role=expected_role,
+                                           seat=expected_seat))
         from gan.framework import code_repo
         return list(code_repo.check_patch(
             broker.repo_root, str(args[0]), role=expected_role, seat=expected_seat))

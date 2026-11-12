@@ -24,7 +24,7 @@ import shutil
 import stat
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from gan.framework import frozen, paths
 from gan.framework.repo_roots import RepoRoots
@@ -942,6 +942,30 @@ class AccessBroker:
         from gan.framework.trajectory import outer_session_index
         node_seat = self._allow_declared_outer(node_id, outer, seat=seat)
         return outer_session_index(self.output_dir, outer, role, seat=node_seat)
+
+    def check_patch(self, patch: str, *, role: str, seat: str) -> Tuple[bool, str]:
+        """Dry-run a session's patch against the repo that OWNS its files.
+
+        ``repo_root`` is the composed view in split layout (docs/12): it carries
+        every file but no git metadata, and ``code_repo.check_patch`` starts by
+        reading HEAD, so validating there raises ``RepoIntegrityError`` — a
+        deliberate run-killer, which made the split layout unable to accept any
+        patch (docs/20 §8). The AUTHORITY for a patch is the owner repo
+        (``RepoRoots.repo_dir``), never the derived view.
+
+        A seat's write allowlist lives inside exactly ONE owner
+        (``frozen.SEAT_WRITE``: plan -> task source, self_improve -> role
+        sources), so a patch spanning two owners is a contract violation and is
+        refused here instead of being validated against the wrong tree. An empty
+        patch keeps the legacy target (nothing to validate anyway).
+        """
+        from gan.framework import code_repo
+        files = code_repo.changed_files(patch) if (patch or "").strip() else []
+        owners = {self.repo_dir(rel) for rel in files} if files else {self.repo_root}
+        if len(owners) > 1:
+            return False, ("patch spans repository owners: "
+                           + ", ".join(sorted(str(o) for o in owners)))
+        return code_repo.check_patch(owners.pop(), patch, role=role, seat=seat)
 
     def build_patch(self, role: str, node_id: Any, *, seat: str,
                     report: Optional[Dict[str, Any]] = None) -> str:
