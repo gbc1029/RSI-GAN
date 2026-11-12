@@ -173,8 +173,11 @@ def run_check_step(
 # ---------------------------------------------------------------------------
 _LABEL_TEXT = {
     CELL_ACCEPTED_FIXED: "accepted and actually fixed",
-    CELL_ACCEPTED_UNFIXED: "accepted but NOT fixed",
-    CELL_REJECTED_WITH_FEEDBACK: "rejected by planner with a reason",
+    CELL_ACCEPTED_UNFIXED: "accepted as real, but NOT fixed this round",
+    # `accepted=false` means the planner DENIES the finding (his own claim, not
+    # a ruling) -- "rejected" was read as "he refused to act", which is
+    # `accepted_unfixed` + a declined stance instead (docs/20 §7).
+    CELL_REJECTED_WITH_FEEDBACK: "denied by planner (a finding he does not accept)",
     CELL_REJECTED_NO_FEEDBACK: "silently ignored by planner",
     CELL_UNJUDGED: "accepted but NOT judged this round (no judge_fix given)",
 }

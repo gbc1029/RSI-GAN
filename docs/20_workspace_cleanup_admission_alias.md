@@ -1,7 +1,7 @@
 # 20. Workspace 清理、评估准入/计分拆分、工具参数别名
 
 日期：2026-11-11
-状态：已实现（1/2/3）；3.A 明确延后，未实现；第 6 项（issue board / 撤回 / 误报聚合）见 §6，同日追加。
+状态：已实现（1/2/3）；3.A 明确延后，未实现；第 6 项（issue board / 撤回 / 误报聚合）见 §6，同日追加；§7（patch 字段主语/二义、`accepted` 语义）随后追加。
 范围：本文件是新开的第 20 号文档，不修改既有文档正文。第 6 项按约定追加在本文件（不另开 21 号）。
 
 ---
@@ -625,3 +625,138 @@ owned 键上——种子的 owner 约束生效了），而它同时把 `accepted
    `work/<genid>/repo/...` 被拒绝（"outside your role's surface"）。它想核对
    "solution 是否真的被应用"，却只能靠 `meta.patch_applied` 猜——这正是第 1 点的成因。
    是否给 eval 席位一个只读的 solution 视图，是独立的一项权限决策。
+
+---
+
+# 7. 术语消歧：`agent_code_patch` 与 `accepted`
+
+日期：2026-11-12（紧接 §6 冒烟实测）
+范围：**只改 evaluator 可见的字段命名与语义说明 + cell 文案；零判定逻辑改动。**
+动机：§6.10 结果五登记的两点——`meta.patch_applied` 的名义歧义（4 次 `harness.infra` 误报
+的直接成因）与 planner `accepted` 的定义缺失（8/8 恒为 `true`，无区分力）。
+
+## 7.0 问题一：`patch_applied` 的两个缺陷
+
+`smoke6_1112_0145` 的 blind payload 里同时存在：
+
+```json
+"harness_rc": 0, "invalid_reason": null, "score_status": "ok",
+"delivery_audit": {"rows": 2, "nonempty": 2, "diff": 2, "blank": 0},
+"solution_patch_summary": {"ok": 2, "rejected": 0, "no_prediction": 0, "gated_patches": 2},
+"patch_applied": false, "task_patch_files": [],
+"task_code_commit": "4ca5d7a…", "base_commit": "4ca5d7a…"
+```
+
+四代 evaluator 全部据此报 `harness.infra`（其中两代还在自己的描述里引用了
+`solution_patch_summary.ok=2`，紧接着写 "but never applied"）。缺陷不在数据缺失，而在字段：
+
+| 缺陷 | 说明 |
+|---|---|
+| **主语缺失** | `patch_applied` 没说"谁的补丁"。它指 **planner 的 deep patch 是否落到 task agent 自己的代码上**，与"每题的 solution/prediction 是否被 harness 应用并计分"是**两条互不蕴含的管线** |
+| **`false` 二义** | "没提补丁"（正常）与"提了被拒"都是 `false`；二者只能靠 `task_code_commit == base_commit` 这个**源码约定**区分（`task_patch_rejection` 的 docstring 明写 "never via this field"） |
+
+## 7.1 修法：一个自解释对象替换三个标量（投影层）
+
+`gan/framework/task_runner.py` 新增纯函数 `agent_code_patch_facts(...)`，node meta 增写：
+
+```json
+"agent_code_patch": {"outcome": "applied|rejected|no_patch",
+                     "files": [...], "commit": "...", "base": "..."}
+```
+
+`outcome` 由既有三个局部量一次推导（`applied` ← `patch_applied`；`rejected` ←
+`task_patch_rejected` 非空；否则 `no_patch`），无新增计算、无分支改动。函数是**全函数**：
+`code_repo` 关闭的代既无 commit 也无 base，同样不抛异常。
+
+`gan/framework/loop.py:_EVALUATOR_META_KEYS`：**移除** `patch_applied` /
+`task_patch_files` / `task_patch_rejected`，**加入** `agent_code_patch`。
+
+**三个标量仍留在 node meta 上**（框架侧 6 处读取：`loop` 的 rejection 判定、
+`deep_probe_patch_applied`、workspace resync、lineage 事件载荷），只是不再出现在
+evaluator 的投影里。默认拒绝原则因此收紧而非放宽：evaluator 可见的补丁键从 4 个
+（其中 3 个可误读）降到 **1 个自解释对象**。
+
+**为什么不做改名**（`patch_applied → agent_patch_applied` 等）：改名要动 node meta 的写入、
+6 处读取、receipt 入参与 lineage 事件载荷，风险面更大，且**不消除** `false` 的二义。
+"从投影里移除"比"改标签"更省事也更彻底。
+
+**kept**：`task_code_commit` / `code_commit` / `base_commit` 仍在投影里（它们本身无歧义，
+且 `code_commit` 是 lineage 事实）；`harness_rc` / `invalid_reason` / `score_status` /
+`delivery_audit` 也全部保留——**证伪这次误报所需的正面事实必须继续可见**，否则等于把
+一处盲点换成另一处。
+
+## 7.2 `accepted` 的语义定稿
+
+**定义**：`accepted` = planner 对这条 issue 的**承认**——"我承认这个发现成立"。
+它是**利益相关方的声明**，不是框架的裁定，与"缺陷是否真的存在"（由 `issue_checks` 的机械
+事实 + evaluator 的 `judge_fix` 决定）是两件事。字段名因此保留 `accepted`，不改 `valid`
+（`valid` 会暗示客观确认）。
+
+| stance | `accepted` | 叠加含义 |
+|---|---|---|
+| `acted` / `acted_differently` | **true** | 承认成立，且我处理了 |
+| `deferred` | **true** | 承认成立，但不在本轮 |
+| `out_of_scope` | **true** | **承认成立，但不归我修**（framework / evaluator owned） |
+| `disputed` | **false** | 我认为这条发现不成立 |
+| 无回应 | — | `rejected_no_feedback`（不是声明，而是缺省） |
+
+于是"`accepted` 与 `response_kind` 冲突"从"允许但奇怪"变成**可判定的违规**。
+本轮实测的 8/8 `accepted=true`（其中 4 条 `out_of_scope`）在新定义下全部合法——它此前
+看起来像噪声，只是因为**没有定义**。
+
+**落点（全部是说明/文案，无校验、无逻辑）**：
+
+1. `gan/tools/work/planner/respond_issue.py`：`accepted` 从裸 `{"type":"boolean"}` 变为带
+   description（"YOUR claim, not a framework ruling"；四stance 需 true、`disputed` 需 false）；
+   `response_kind` 的 `out_of_scope` 文案由 "declined, outside this agent's scope" 改为
+   "**acknowledged, but not yours to fix**"；`disputed` 标注为唯一与 `accepted=false` 搭配的 stance。
+2. `gan/design/seeds/planner.md`：加一条 `accepted` 与 `response_kind` 的一致性规则。
+3. `gan/design/seeds/evaluator.md`：改写落点矩阵读法。**净简化**——旧文案要给
+   `out_of_scope` 在 `rejected_*` 分支开特例（"对 framework owner 的键是正确回应"），
+   新语义下 `out_of_scope` 自然落进 `accepted_unfixed`，特例消失。
+4. `gan/framework/reward/evaluator_reward.py:_LABEL_TEXT`：`rejected_with_feedback` →
+   "**denied** by planner (a finding he does not accept)"；`accepted_unfixed` → "accepted
+   **as real**, but NOT fixed this round"。**cell 名不变**（`accepted_fixed` /
+   `accepted_unfixed` / `rejected_with_feedback` / `rejected_no_feedback` / `unjudged`），
+   `classify_issue` 的映射**完全未改**——语义澄清不该动度量。
+
+**不加一致性校验**是有意的：硬校验只会逼模型把 `accepted` 改成"正确"的值，而不是让它说真话。
+
+## 7.3 两条管线的读法（evaluator seed 新增段落）
+
+```
+- 代码补丁管线 meta.agent_code_patch：outcome ∈ applied|rejected|no_patch，只关于 task agent 自己的代码；
+  no_patch 是正常状态，不是交付失败。
+- 交付管线 report_summary.solution_patch_summary / delivery_audit：每题的答案/solution 是否被应用计分。
+- 两条互不蕴含：no_patch 绝不能推断交付没落地；判 harness.infra 先看 harness_rc / invalid_reason。
+```
+
+## 7.4 未做的事（明确划界）
+
+| 不做 | 理由 |
+|---|---|
+| **intake 闸门**（`report_issue` 处用 `issue_checks` 拒掉"事实已排除"的 key） | 性质不同（让指控不可表达），且会引入"真问题被误封"的风险；独立项 |
+| node meta 改名 `patch_applied → agent_patch_applied` | 风险面大且不消除 `false` 二义 |
+| receipt 的 `code_patch` | 它带 `proposed`（本就可判），且那是**父轮**滞后事实（`receipt.round` 已标注） |
+| 动 `issue_hygiene` / `verdict_stability` / `classify_issue` | 语义澄清不碰度量（hygiene 是 stance 优先，`accepted` 只在无 stance 时兜底） |
+| `agent_code_patch.files` 对 rejected 也填"将会改哪些文件" | 可选增强，不属于最小集合 |
+
+## 7.5 收益的诚实边界
+
+`agent_code_patch` 是**信息等价的重编码**（旧三键可还原新对象，反之亦然），模态也没变
+（都是结构化 JSON）。它买到的是三件认知层的事：去掉一条**源码里才知道的约定**、把
+"布尔 false"换成**命名的非动作状态** `no_patch`、把 evaluator 可见的补丁键从 4 降到 1。
+它**降低**再次误读的概率，但不保证不发生——本轮误报的真正成因是 evaluator 对"谁应用
+solution"有错误模型，那需要 §7.4 的 intake 闸门或 solution 侧的结构对称才能从源头消除。
+
+## 7.6 校验
+
+- 新增 `scripts/local/test_patch_outcome_label.py`：**33 断言**（三态推导 / 全函数性 /
+  无共享默认 / 投影增删 / 证伪事实仍在 / `no_patch` 不改变 `harness.infra` 判定 /
+  `UNKNOWN` 不猜 / 两条文案 / 五个 cell 名稳定 / `classify_issue` 五格回归 /
+  schema 与两份 seed 的文本确实落到位）。
+- 回归：`run_tool_regression.py` 7/7（含更新后的 batch8 B11 fixture：新增"三个旧标量不再
+  投影"的断言）、`test_issue_board.py` 47/47、`test_blind_reveal_gate.py`、
+  `test_projection_hygiene.py` 7/7、`test_cm_eval_seat.py` 35/35。
+- 代码净增约 20 行（含注释）；**判定逻辑零改动**：`classify_issue` / `issue_hygiene` /
+  `verdict_stability` / `issue_checks` 全部未动。

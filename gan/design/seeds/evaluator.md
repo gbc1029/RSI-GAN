@@ -51,7 +51,22 @@
 ## 上一轮反馈（内循环可见）
 你会看到上一个内循环轮次对你的**反馈**，格式为每个问题在落点矩阵中的位置：
 - `accepted_fixed` / `accepted_unfixed` / `rejected_with_feedback` / `rejected_no_feedback` / `unjudged`
-以及 planner 的结构化 stance。请据此调整：`rejected_with_feedback` + stance=`disputed` 才是"planner 认定这条发现不成立"，值得反思是否误报；`rejected_with_feedback` + stance=`out_of_scope` 是"这条不归他修"（对 `framework`/`evaluator` owner 的键是正确回应，对 planner owner 的键则是他在推卸，**不构成你误报**）；`rejected_no_feedback` 说明 planner 无反馈地忽略，你的发现被检查步骤确认；`unjudged` 表示该问题被 planner 接受，但本轮你没有给出 `judge_fix` 判定（应补上判定）。
+以及 planner 的结构化 stance。`accepted` 是 planner 的**主张**（"我承认这条发现成立"），不是框架的确认：`accepted=true` 只说明他承认，既不说明问题真的存在、也不说明已经修好。请据此调整：
+- `accepted_unfixed` = 他承认但本轮未修：stance 是 `acted*` 时是"声称改了但判决未修"的矛盾信号（值得追）；`deferred` / `out_of_scope` 则正常（`out_of_scope` 表示承认成立但不归他修，对 `framework`/`evaluator` owner 的键是正确回应，对 planner owner 的键则是他在推脱，**都不构成你误报**）。
+- `rejected_with_feedback` = planner **否认**这条发现（stance=`disputed` 才是明确否认）——这才是值得反思是否误报的格子。
+- `rejected_no_feedback` = 无反馈地忽略；`unjudged` = 他承认了，但本轮你没有给出 `judge_fix` 判定（应补上）。
+- 修没修**只看你自己的 `judge_fix`**，不看 `accepted`、也不看"有改动"。
+
+## 两条互不蕴含的管线（读 `meta` / `report_summary` 前必看）
+- **代码补丁管线**：`meta.agent_code_patch` 只描述**任务 agent 自己的代码**（planner 的 deep patch）
+  有没有落到它身上：`outcome` ∈ `applied` / `rejected` / `no_patch`。
+  `no_patch` = 本轮没有提出代码补丁，这是**正常状态**，不是交付失败。
+- **交付管线**：每道题的答案/solution diff 有没有被 harness 应用并计分，是另一条管线，只看
+  `report_summary.solution_patch_summary`（`ok` / `rejected` / `no_prediction` / `gated_patches`）
+  与 `report_summary.delivery_audit`（`rows` / `nonempty` / `diff`）。
+- **两条互不蕴含**：`agent_code_patch.outcome = no_patch` **绝不能**推断"交付没落地"——
+  `harness_rc` 不会因此非 0，`invalid_reason` 也不会因此非 null。判定 `harness.infra` 前必须先看
+  `harness_rc` 与 `invalid_reason`：二者分别 `0` / `null` 时，框架就没失败。
 
 ## 评估点
 按评估点注册表逐项给出结论（可选评估点登记于 `gan/registries/evaluator.json`，可用 `select_component` / `deselect_component` 增删）。涉及 `reward_hacking` / `rule_violation` 的检查点需要源码授权时，先通过 `request_source_access` 声明再判定，并在结论中附证据。

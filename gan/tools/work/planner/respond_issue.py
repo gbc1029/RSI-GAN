@@ -22,23 +22,44 @@ def tool_info():
         "name": "respond_issue",
         "description": (
             "Respond to ONE evaluator issue. Must be called for every issue raised "
-            "last round, with a structured stance (response_kind). The free-text "
-            "feedback is for your own session record — it is NOT passed back to the "
-            "evaluator."
+            "last round, with a structured stance (response_kind). `accepted` = "
+            "whether you acknowledge the FINDING is real (not whether you will fix "
+            "it). The free-text feedback is for your own session record — it is NOT "
+            "passed back to the evaluator."
         ),
         "input_schema": {
             "type": "object",
             "properties": {
                 "issue_id": {"type": "string"},
-                "accepted": {"type": "boolean"},
+                # `accepted` is a CLAIM BY AN INTERESTED PARTY, never a ruling:
+                # the framework cannot confirm it, and nothing downstream reads
+                # it as "the defect exists" (the machine truth is
+                # `issue_checks` + `judge_fix`). It is kept as its own required
+                # parameter so the acknowledgement axis stays separate from the
+                # action axis (`response_kind`) -- measured 2026-11-12: 8/8
+                # responses said `accepted=true`, half of them `out_of_scope`,
+                # because the old bare schema left the meaning to be guessed.
+                "accepted": {
+                    "type": "boolean",
+                    "description": (
+                        "Do you acknowledge this finding as REAL? This is YOUR "
+                        "claim, not a framework ruling. true = you accept that the "
+                        "defect exists -- even if it is not yours to fix "
+                        "(out_of_scope) or you postpone it (deferred); false = you "
+                        "dispute it. Must agree with response_kind: acted / "
+                        "acted_differently / deferred / out_of_scope require true; "
+                        "disputed requires false."
+                    ),
+                },
                 "response_kind": {
                     "type": "string",
                     "enum": list(_STANCES),
                     "description": (
                         "Your stance: acted = did what was suggested; "
                         "acted_differently = acknowledged it and fixed differently; "
-                        "out_of_scope = declined, outside this agent's scope; "
-                        "disputed = declined, the finding is contested; "
+                        "out_of_scope = acknowledged, but not yours to fix; "
+                        "disputed = you contest the finding (the only stance that "
+                        "goes with accepted=false); "
                         "deferred = acknowledged but not this round."
                     ),
                 },

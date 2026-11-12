@@ -67,10 +67,15 @@ from gan.framework.tree.store import Node, NodeValue, TreeStore
 # free text (its argumentation to the evaluator). Default-deny: a new meta key
 # is invisible to the evaluator until it is added here on purpose.
 _EVALUATOR_META_KEYS = (
-    "task_patch_files",        # which files this generation changed
-    "patch_applied",
+    # ONE object for the agent-code pipeline (docs/20 §7): named subject +
+    # named outcome state. It replaces `patch_applied` / `task_patch_files` /
+    # `task_patch_rejected`, which stay on the node (framework consumers) but
+    # are NOT projected -- `patch_applied: false` reads as "the delivered
+    # solution failed", and `false` could not separate "no patch proposed" from
+    # "proposed and rejected". `no_patch` is normal; delivery is a DIFFERENT
+    # fact (`report_summary.solution_patch_summary` / `delivery_audit`).
+    "agent_code_patch",
     "task_code_commit", "code_commit", "base_commit",
-    "task_patch_rejected",     # patch outcome
     "toolset_report",          # design-claims vs assembly
     "design_stripped",         # healing record
     "harness_rc", "invalid_reason", "score_status", "imputed",

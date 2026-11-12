@@ -326,15 +326,49 @@ def task_patch_rejection(patch_str: str, task_code_commit: Optional[str],
     """Classify the task-patch outcome: the rejection reason, or None.
 
     None covers BOTH success (a new commit landed) and "no patch was proposed";
-    the two are distinguishable downstream via ``patch_applied`` and the
-    receipt's ``code_patch.proposed`` -- never via this field. A proposed patch
-    whose diff turns out empty also lands here (acted, produced nothing).
+    the two are distinguishable downstream via ``agent_code_patch_facts`` (whose
+    named ``outcome`` is the supported reading) and the receipt's
+    ``code_patch.proposed`` -- never via this field. A proposed patch whose diff
+    turns out empty also lands here (acted, produced nothing).
     """
     if not (patch_str or "").strip():
         return None
     if task_code_commit and base_commit and task_code_commit == base_commit:
         return TASK_PATCH_REJECTED_NO_COMMIT
     return None
+
+
+def agent_code_patch_facts(patch_applied: bool,
+                           task_patch_rejected: Optional[str],
+                           files: Optional[List[str]] = None,
+                           commit: Optional[str] = None,
+                           base: Optional[str] = None) -> Dict[str, Any]:
+    """The evaluator-facing shape of the AGENT-CODE patch pipeline (docs/20 §7).
+
+    ``outcome`` is a NAMED state rather than a boolean, for two measured
+    reasons (smoke6 2026-11-12):
+
+    * **subject** -- ``patch_applied: false`` was read as "the per-question
+      solution never landed", while ``solution_patch_summary.ok=2`` and
+      ``delivery_audit.diff=2`` were in the SAME payload. This object only ever
+      describes the TASK AGENT'S OWN CODE (the planner's deep patch); the
+      delivery of solutions/predictions is a separate pipeline.
+    * **two-valued false** -- "no patch was proposed" (normal) and "a patch was
+      proposed and did not land" both read ``false``, and were separable only
+      through the ``commit == base`` convention, which is source-level
+      knowledge. ``no_patch`` / ``rejected`` / ``applied`` names them apart.
+
+    Pure and total: every argument may be absent (a code_repo-off generation
+    has no commit/base at all), so the shaper cannot break a round.
+    """
+    outcome = ("applied" if patch_applied
+               else ("rejected" if task_patch_rejected else "no_patch"))
+    return {
+        "outcome": outcome,
+        "files": list(files or []),
+        "commit": commit,
+        "base": base,
+    }
 
 
 class DomainTaskRunner:
@@ -1029,6 +1063,16 @@ class DomainTaskRunner:
                 "code_ref_mode": code_ref_mode,
                 "task_patch_files": task_patch_files,
                 "task_patch_rejected": task_patch_rejected,
+                # The evaluator-facing shape of THIS pipeline (docs/20 §7): the
+                # planner's deep patch, i.e. the TASK AGENT'S OWN CODE. The three
+                # scalars above stay on the node for framework consumers but are
+                # no longer projected (`loop._EVALUATOR_META_KEYS`), because
+                # `patch_applied: false` read as "the solution never landed" and
+                # `false` could not separate "no patch proposed" from "proposed
+                # and rejected". See `agent_code_patch_facts` for the rationale.
+                "agent_code_patch": agent_code_patch_facts(
+                    patch_applied, task_patch_rejected, task_patch_files,
+                    task_code_commit, base_commit),
                 "records": records,
                 "report_summary": report_summary,
                 "score_status": score_status,
