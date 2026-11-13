@@ -31,12 +31,75 @@ PROMPT_FACT_KEYS = (
 # report (``policy_report``/``assembly_report`` carry ``last_error`` text and
 # the module's file:line ``where`` -- the same class the receipt already
 # strips from ``code_patch.rejected_reason``).
-EVALUATOR_BUDGET_KEYS = ("exhausted", "kind", "attempts", "truncated",
+EVALUATOR_BUDGET_KEYS = ("exhausted", "kinds", "attempts", "truncated",
                          "token_budget_exhausted")
 EVALUATOR_CM_KEYS = ("mode", "turns", "blocks", "policy_failures",
                      "policy_disabled", "violations", "assembly_active",
                      "assembly_failures", "assembly_disabled",
                      "est_chars_saved")
+
+# ``budget.kinds`` -- every cause of a budget stop, in this DECLARED order.
+# A LIST, not a precedence pick: causes are independent facts that co-occur in
+# a real round (a rejected task patch in a session that ALSO hit the tool-call
+# cap; a repeated submission on the last allowed retry), and the old scalar
+# ``kind`` silently dropped every cause but the first one that matched.
+# Each cause is listed only when its OWN declared fact fired -- never
+# reconstructed here (or anywhere downstream) from ``attempts``, from
+# ``attempts >= patch_retry_k``, or from any other number: the retry loop that
+# observed the stop is the only party that knows WHY it stopped, so it declares
+# it and this module just collects the declarations.
+#
+# ``repeated_identical`` and ``retries_spent`` are the patch loop's two
+# DIFFERENT stories: "the same patch (or the same build refusal) came back and
+# was rejected again, so retrying it could not change the outcome" versus "the
+# retry budget itself is used up". Both can be true at once, and the role's
+# result dict carries them as two independent booleans
+# (``patch_repeated`` / ``patch_retries_spent``).
+#
+# CM degradation is deliberately NOT a kind: it is a degradation STATE, not a
+# spent budget (it never sets ``exhausted``), it is already carried by
+# ``budget.cm``, and the old ``kind="cm"`` branch was unreachable in the
+# renderer (which keyed on ``exhausted``) -- the planner's own CM state is
+# rendered from ``budget.cm`` instead.
+BUDGET_KINDS = ("repeated_identical", "retries_spent", "max_tool_calls",
+                "token_budget")
+
+
+def budget_kinds(*, repeated_identical: bool = False,
+                 retries_spent: bool = False,
+                 max_tool_calls: bool = False,
+                 token_budget: bool = False) -> List[str]:
+    """Every exhaustion cause that fired, in ``BUDGET_KINDS`` order.
+
+    Empty list means "nothing stopped the session early" (a normal round).
+    Ordering is declaration order, so two rounds with the same causes render
+    the same way regardless of the order the caller discovered them.
+    """
+    fired = {"repeated_identical": repeated_identical,
+             "retries_spent": retries_spent,
+             "max_tool_calls": max_tool_calls,
+             "token_budget": token_budget}
+    return [k for k in BUDGET_KINDS if fired[k]]
+
+
+# What each cause means, in the words the NEXT session needs (it must be able
+# to tell "I ran out of tries" from "I repeated myself", because only the second
+# one says the idea was exhausted rather than the budget). ``{attempts}`` is
+# formatted from ``budget.attempts`` by the renderer.
+_BUDGET_STOP_TEXT = {
+    "repeated_identical":
+        "your last submission repeated the one already rejected (identical "
+        "patch, or an identical build refusal), so the retry stopped instead "
+        "of asking again — a different change is required, not a retry",
+    "retries_spent":
+        "the patch retry budget was spent ({attempts} retries after the first "
+        "attempt) and validation still rejects the patch",
+    "max_tool_calls":
+        "the session hit its tool-call cap — the work may be incomplete "
+        "(incomplete is not the same as wrong)",
+    "token_budget":
+        "the session spent its token budget",
+}
 
 
 def project_budget_for_evaluator(budget: Optional[Dict[str, Any]]
@@ -324,12 +387,49 @@ def render_receipt(receipt: Optional[Dict[str, Any]], max_chars: int = 1500) -> 
             parts.append(f"tools removed: {design['tools_removed']}")
         if design.get("dynamic_keys_added"):
             parts.append(f"config keys added: {design['dynamic_keys_added']}")
-    if cp.get("applied"):
+    # Code-patch outcome: FOUR distinct states, each stated as itself. The
+    # session/round must never have to infer "nothing landed" from an absent
+    # line, and a committed patch must name its commit (the self receipt used
+    # to pass no commit at all, so a landed patch rendered "commit None").
+    applied = bool(cp.get("applied"))
+    reason = cp.get("rejected_reason")
+    if applied:
         parts.append(f"code patch applied (commit {str(cp.get('commit'))[:8]})")
-    elif cp.get("proposed") and not cp.get("applied"):
-        parts.append(f"code patch REJECTED: {cp.get('rejected_reason')}")
-    if budget.get("exhausted"):
-        parts.append(f"budget exhausted ({budget.get('kind')}, attempts={budget.get('attempts')})")
+    elif reason:
+        # A rejected patch is NOT a half-applied one: the tree was rolled back
+        # to the commit it started from, so saying so is a fact, not advice.
+        parts.append("code patch REJECTED (nothing was committed; the committed "
+                     f"tree is unchanged): {reason}")
+    elif receipt.get("patch_rejected"):
+        # The evaluator's projection carries the OUTCOME and withholds the
+        # planner's reason text (docs/19 §12.44) -- so render the outcome only.
+        parts.append("code patch REJECTED (the proposed task patch did not "
+                     "land; its rejection detail is the planner's own record)")
+    elif cp.get("proposed"):
+        # A patch was built and validated, and still no commit landed (apply
+        # refusal, or a run whose code repo cannot take commits). The old
+        # ``patch_applied=bool(patch)`` claim rendered this state as "applied".
+        parts.append("code patch NOT COMMITTED (nothing landed)")
+    else:
+        parts.append("no code patch was proposed")
+    # Budget stops: one line per DECLARED cause (``budget.kinds``), never a
+    # collapsed label. ``attempts`` is the retry count the role reports, so the
+    # retry-budget case can be read without re-deriving it.
+    attempts = budget.get("attempts", 0)
+    for kind in (budget.get("kinds") or []):
+        text = _BUDGET_STOP_TEXT.get(kind)
+        if text:
+            parts.append(f"budget stop ({kind}): {text.format(attempts=attempts)}")
+    cm = budget.get("cm") or {}
+    cm_why = [n for n in ("policy_disabled", "policy_failures",
+                          "assembly_disabled", "assembly_failures") if cm.get(n)]
+    if cm_why:
+        # The seam's own health (docs/10 §12 / docs/19 §B1): the old
+        # ``kind="cm"`` was the only channel for it and never rendered, so a
+        # role whose context-manager was disabled saw a healthy receipt.
+        parts.append("your session's context manager degraded ("
+                     + ", ".join(cm_why) + ") — the framework fell back to the "
+                     "baseline context assembly for that session")
     if budget.get("task_cm_degraded"):
         # Task-side CM fact (docs/19 §12.44 D3): the planner owns the task
         # agent's cm code/prompt, so the receipt is where this must show up.

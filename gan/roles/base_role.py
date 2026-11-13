@@ -534,7 +534,18 @@ class Role(AgentSystem):
         traj = self.session_trajectory(None)
         attempts = 0
         rejected = None
-        exhausted = False
+        # The retry loop's TWO stop facts, declared where they are observed and
+        # carried as two independent booleans. They are DIFFERENT stories, and
+        # both can be true at once (the last allowed attempt happened to repeat
+        # itself), so collapsing them into one "exhausted" flag forced every
+        # downstream consumer to reconstruct the cause from
+        # ``attempts >= patch_retry_k`` -- a guess about a loop it cannot see:
+        #   * patch_repeated     -- this rejection repeats the previous one
+        #     (identical patch bytes, or an identical build refusal), so another
+        #     retry could not change the outcome;
+        #   * patch_retries_spent-- the retry budget itself is used up.
+        patch_repeated = False
+        patch_retries_spent = False
         patch_str = ""
         # Receipt aggregation (§4.1): OR the flags across the session's runs
         # (main + rejection retries) instead of reading only the last one.
@@ -601,8 +612,13 @@ class Role(AgentSystem):
                     break
                 rejected = reason
                 h = hash(patch_str or reason)
-                if h == last_hash or attempt >= patch_retry_k:
-                    exhausted = True
+                # ONE observation, TWO independent facts (see the flags above);
+                # neither is derived later from `attempts`.
+                repeated = (h == last_hash)
+                retries_spent = (attempt >= patch_retry_k)
+                if repeated or retries_spent:
+                    patch_repeated = repeated
+                    patch_retries_spent = retries_spent
                     break
                 last_hash = h
                 hist = self.run(
@@ -618,11 +634,14 @@ class Role(AgentSystem):
                 reset_access_context(tok_access)
         warn_dropped_workspace_edits(broker, self.role, self.access_key("self"),
                                      dctx.records, self.output_dir, patch_str,
-                                     exhausted=exhausted, rejected=rejected)
+                                     exhausted=(patch_repeated
+                                                or patch_retries_spent),
+                                     rejected=rejected)
         self.save_self_config(cfg)
         return {"records": dctx.records, "self_design": self.self_design_path(),
                 "patch": "" if rejected else patch_str, "patch_proposed": patch_str,
                 "patch_rejection": rejected,
                 "attempts": attempts, "truncated": truncated_any,
-                "budget_exhausted": exhausted,
+                "patch_repeated": patch_repeated,
+                "patch_retries_spent": patch_retries_spent,
                 "token_budget_exhausted": tb_exhausted_any}

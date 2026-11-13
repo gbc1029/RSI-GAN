@@ -208,7 +208,8 @@ def _validated_result(method: str, value: Any) -> Any:
     if method == "plan":
         fields = {
             "records", "responses", "config", "patch", "patch_proposed",
-            "patch_rejection", "attempts", "truncated", "budget_exhausted",
+            "patch_rejection", "attempts", "truncated", "patch_repeated",
+            "patch_retries_spent",
             "token_budget_exhausted", "deep_probe_required",
             "deep_probe_patch_proposed",
         }
@@ -220,7 +221,8 @@ def _validated_result(method: str, value: Any) -> Any:
     else:
         fields = {
             "records", "self_design", "patch", "patch_proposed",
-            "patch_rejection", "attempts", "truncated", "budget_exhausted",
+            "patch_rejection", "attempts", "truncated", "patch_repeated",
+            "patch_retries_spent",
             "token_budget_exhausted",
         }
         _exact_keys(value, fields, "self_improve result")
@@ -235,7 +237,8 @@ def _validated_result(method: str, value: Any) -> Any:
         raise RoleProcessError(f"{method} patch_rejection must be a string or null")
     if type(value["attempts"]) is not int:
         raise RoleProcessError(f"{method} attempts must be an integer")
-    bool_fields = ("truncated", "budget_exhausted", "token_budget_exhausted")
+    bool_fields = ("truncated", "patch_repeated", "patch_retries_spent",
+                   "token_budget_exhausted")
     if method == "plan":
         bool_fields += ("deep_probe_required", "deep_probe_patch_proposed")
     for field in bool_fields:

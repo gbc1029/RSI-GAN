@@ -691,7 +691,8 @@ class GanLoop:
             "patch_rejection": None,
             "attempts": 0,
             "truncated": False,
-            "budget_exhausted": False,
+            "patch_repeated": False,
+            "patch_retries_spent": False,
             "token_budget_exhausted": False,
         }
 
@@ -3381,7 +3382,7 @@ class GanLoop:
                       event_path=paths.events_path(self.output_dir),
                       event_type="scores_append_failed", genid=str(child.genid))
 
-    def _apply_self_patch(self, role: str, outer: int, res: Any) -> None:
+    def _apply_self_patch(self, role: str, outer: int, res: Any) -> Dict[str, Any]:
         """Apply a role self-edit patch directly to the code tree (option B).
 
         The durable record is the code commit; no separate patch file is kept.
@@ -3392,26 +3393,67 @@ class GanLoop:
         at session end, before the loop learns the outcome), so an exit that
         leaves it un-healed keeps a design that disagrees with the committed
         tree -- forward dangling names after a rejected patch, and silently
-        dropped selections when a scheduled removal never landed. The heal's
-        ``stage`` names the exit.
+        dropped selections when a scheduled removal never landed.
+
+        Returns the exit as a DECLARED record ``{stage, outcome, applied,
+        commit}``, which the self receipt consumes verbatim. Four exits, four
+        different stories -- the ``stage`` names WHICH exit, the ``outcome``
+        what it means, and neither is inferred downstream:
+
+        * ``self_improve_success`` / ``applied``   -- a deep change landed
+          (``commit`` is its sha);
+        * ``self_improve_exhausted`` / ``exhausted`` -- a deep change was
+          ATTEMPTED and the patch loop stopped without a commit (the loop's own
+          declared stop facts say whether it repeated itself or ran out of
+          retries);
+        * ``self_improve_no_patch`` / ``no_code_patch`` -- nothing was proposed
+          (no deep write, an empty diff, or no code root): NOT a failure of the
+          retry loop, and the old code called this "exhausted" too;
+        * ``self_improve_apply_failed`` / ``apply_failed`` -- validation passed
+          and the COMMIT still failed (the tree is back at the entry commit).
         """
-        patch = (res or {}).get("patch") if isinstance(res, dict) else None
+        outcome: Dict[str, Any] = {"stage": None, "outcome": None,
+                                   "applied": False, "commit": None}
+        res = res if isinstance(res, dict) else {}
+        patch = res.get("patch")
         if not patch:
-            rejected = (res or {}).get("patch_rejection") if isinstance(res, dict) else None
+            rejected = res.get("patch_rejection")
+            # The two stop facts the patch loop DECLARED (it is the only party
+            # that knows why it stopped). Never re-derived from `attempts`.
+            exhausted = bool(res.get("patch_repeated")
+                             or res.get("patch_retries_spent"))
+            if rejected and not exhausted:
+                # Contract breach: a rejection the loop did not classify. Loud,
+                # and still classified as a failed deep change (never as
+                # "no patch was proposed", which would be a false statement).
+                soft_fail(f"self-improve patch rejection without a declared stop "
+                          f"reason ({role}, outer {outer})",
+                          event_path=paths.events_path(self.output_dir),
+                          event_type="self_improve_stop_unclassified",
+                          role=role, outer=outer)
+                exhausted = True
             if rejected:
                 self.log_event({"type": "self_improve_rejected", "role": role,
-                                "outer": outer, "reason": str(rejected)[:300]})
+                                "outer": outer, "reason": str(rejected)[:300],
+                                "patch_repeated": bool(res.get("patch_repeated")),
+                                "patch_retries_spent": bool(
+                                    res.get("patch_retries_spent"))})
             # No commit landed: the outer's entry commit is the authority for
             # what this role can assemble, and the draft on disk may already
             # disagree with it. Align it (a rejected or abandoned patch must not
             # leave the design claiming a state the tree never reached).
-            self._heal_self_design(role, outer, res,
-                                   stage="self_improve_exhausted",
-                                   outcome=("exhausted" if rejected else "no_code_patch"))
-            return
+            stage = ("self_improve_exhausted" if exhausted
+                     else "self_improve_no_patch")
+            self._heal_self_design(role, outer, res, stage=stage,
+                                   outcome=("exhausted" if exhausted
+                                            else "no_code_patch"))
+            return {"stage": stage, "outcome": ("exhausted" if exhausted
+                                                else "no_code_patch"),
+                    "applied": False, "commit": None}
         roles_root = self._roles_root()
         if not roles_root:
-            return
+            return {"stage": "self_improve_no_repo", "outcome": "no_code_patch",
+                    "applied": False, "commit": None}
         from gan.framework import code_repo
         prev = code_repo.current_commit(roles_root)
         try:
@@ -3429,6 +3471,8 @@ class GanLoop:
             self._heal_self_design(role, outer, res,
                                    stage="self_improve_success", outcome="applied")
             self._rebuild_composed_view()
+            return {"stage": "self_improve_success", "outcome": "applied",
+                    "applied": True, "commit": sha}
         except code_repo.PatchRejected as e:
             # agent-attributable rejection: recover to the previous commit and
             # keep the run going (B-level; the receipt carries the reason).
@@ -3437,8 +3481,10 @@ class GanLoop:
             self.log_event({"type": "self_improve_apply_failed", "role": role,
                             "outer": outer, "error": str(e)[:300]})
             self._heal_self_design(role, outer, res,
-                                   stage="self_improve_exhausted",
+                                   stage="self_improve_apply_failed",
                                    outcome="apply_failed")
+            return {"stage": "self_improve_apply_failed", "outcome": "apply_failed",
+                    "applied": False, "commit": None}
         # RepoIntegrityError (git-layer failure during apply/rollback) and any
         # other unexpected error propagate: the outer worker exits non-zero and
         # the driver aborts the run — continuing on an undefined code tree would
@@ -3470,6 +3516,12 @@ class GanLoop:
         worst case the draft stays, i.e. the pre-change behaviour. The facts ride
         the self receipt: ``design_stripped`` / ``design_restored`` /
         ``design_heal`` (stage, outcome, converged, draft path, final ckpt path).
+
+        ``stage`` is the EXIT (``self_improve_success`` / ``_exhausted`` /
+        ``_no_patch`` / ``_apply_failed``) and ``outcome`` its meaning
+        (applied / exhausted / no_code_patch / apply_failed); the caller
+        (``_apply_self_patch``) declares both, so "cleaned up after a landed
+        commit" and "aligned after a failed attempt" never share a label.
 
         **Convergence (nested / chained heal safety).** Both directions share ONE
         predicate -- "does the committed tree resolve this name" -- so the
@@ -3719,30 +3771,27 @@ class GanLoop:
                       plan_cost: Optional[Dict[str, Any]] = None,
                       cm_summary: Optional[Dict[str, Any]] = None
                       ) -> Dict[str, Any]:
-        from gan.framework.receipt import build_receipt
+        from gan.framework.receipt import build_receipt, budget_kinds
         rejected = plan_result.get("patch_rejection") or child.meta.get("task_patch_rejected")
-        exhausted = bool(plan_result.get("budget_exhausted"))
         truncated = bool(plan_result.get("truncated"))
         tb_exhausted = bool(plan_result.get("token_budget_exhausted"))
-        # Context management: a degraded CM session (policy disabled /
-        # failures) is a budget-state fact of its own kind. Assembly
-        # degradation degrades the seam the same way — the receipt must say
-        # so too (the summary only carries the
+        # EVERY exhaustion cause that fired, as a LIST (``budget.kinds``): the
+        # old single ``kind`` was a precedence pick, so a rejected patch in a
+        # session that also hit the tool-call cap reported only "retries" and
+        # the other fact was lost. Each element comes from a DECLARED fact --
+        # nothing here is reconstructed from ``attempts``.
+        kinds = budget_kinds(
+            repeated_identical=plan_result.get("patch_repeated"),
+            retries_spent=plan_result.get("patch_retries_spent"),
+            max_tool_calls=truncated, token_budget=tb_exhausted)
+        # CM degradation is NOT an exhaustion kind (a STATE, not a spent
+        # budget): it never sets ``exhausted`` and it rides ``budget.cm``,
+        # which the renderer gives its own line. The summary only carries the
         # assembly fields when an assembly was configured, so a baseline
-        # session is unaffected).
-        cm_degraded = bool(cm_summary and (
-            cm_summary.get("policy_disabled")
-            or cm_summary.get("policy_failures")
-            or cm_summary.get("assembly_disabled")
-            or cm_summary.get("assembly_failures")))
+        # session is unaffected.
         budget = {
-            "exhausted": exhausted or truncated or tb_exhausted,
-            # Reserved cost keys (docs/10 §10): a token soft stop is a budget
-            # outcome of its own kind (distinct from the tool-call cap).
-            "kind": ("retries" if exhausted
-                     else ("max_tool_calls" if truncated
-                           else ("token_budget" if tb_exhausted
-                                 else ("cm" if cm_degraded else None)))),
+            "exhausted": bool(kinds),
+            "kinds": kinds,
             "attempts": plan_result.get("attempts", 0),
             "truncated": truncated,
             "token_budget_exhausted": tb_exhausted,
@@ -3860,32 +3909,41 @@ class GanLoop:
                         "paths": mw})
         return rec
 
-    def _make_self_receipt(self, role: str, outer: int, res: Any) -> Dict[str, Any]:
-        from gan.framework.receipt import build_receipt
+    def _make_self_receipt(self, role: str, outer: int, res: Any,
+                           outcome: Optional[Dict[str, Any]] = None
+                           ) -> Dict[str, Any]:
+        """The self-improve receipt; ``outcome`` is the exit ``_apply_self_patch``
+        declared (``{stage, outcome, applied, commit}``).
+
+        The commit status is READ from that record, never inferred from the
+        session's bytes: ``patch_applied=bool(r["patch"])`` used to mean "the
+        session produced a patch", so an apply that failed rendered as an
+        applied patch (and no receipt ever carried the commit sha).
+        """
+        from gan.framework.receipt import build_receipt, budget_kinds
         r = res or {}
+        exit_rec = outcome or {}
         rejected = r.get("patch_rejection")
         tb_exhausted = bool(r.get("token_budget_exhausted"))
         cm_summary = r.get("cm_summary") if isinstance(r, dict) else None
-        cm_degraded = bool(cm_summary and (
-            cm_summary.get("policy_disabled")
-            or cm_summary.get("policy_failures")
-            or cm_summary.get("assembly_disabled")
-            or cm_summary.get("assembly_failures")))
+        kinds = budget_kinds(
+            repeated_identical=r.get("patch_repeated"),
+            retries_spent=r.get("patch_retries_spent"),
+            max_tool_calls=bool(r.get("truncated")), token_budget=tb_exhausted)
         budget = {
-            "exhausted": bool(r.get("budget_exhausted")) or bool(r.get("truncated")) or tb_exhausted,
-            "kind": ("retries" if r.get("budget_exhausted")
-                     else ("max_tool_calls" if r.get("truncated")
-                           else ("token_budget" if tb_exhausted
-                                 else ("cm" if cm_degraded else None)))),
+            "exhausted": bool(kinds),
+            "kinds": kinds,
             "attempts": r.get("attempts", 0), "truncated": bool(r.get("truncated")),
             "token_budget_exhausted": tb_exhausted,
         }
         if cm_summary:
             budget["cm"] = cm_summary
+        applied = bool(exit_rec.get("applied"))
         rec = build_receipt(
             genid=f"outer_{outer}", role=role, stage="self_improve",
             records=r.get("records"), patch=r.get("patch_proposed", ""),
-            patch_applied=bool(r.get("patch")), rejected_reason=rejected, budget=budget,
+            patch_applied=applied, commit=exit_rec.get("commit"),
+            rejected_reason=rejected, budget=budget,
             # The exit heal (ANY exit -- see _heal_self_design) strips dangling
             # names from the self design and restores selections dropped for a
             # removal that never landed; the role sees its own heal at the next
@@ -3896,7 +3954,7 @@ class GanLoop:
             design_restored=r.get("design_restored"),
             design_heal=r.get("design_heal"),
             component_drift=self._component_drift(r.get("patch_proposed", ""),
-                                                  bool(r.get("patch"))),
+                                                  applied),
             catalog_stale=self._catalog_stale(role),
             # This outer's own instance assembly — carried into the NEXT
             # outer's self-improve receipt (this outer already injects it via
@@ -5062,8 +5120,8 @@ class GanLoop:
             for role in ("evaluator", "planner"):
                 res = session_results.get(role)
                 if res is not None:
-                    self._apply_self_patch(role, outer, res)
-                    self._make_self_receipt(role, outer, res)
+                    outcome = self._apply_self_patch(role, outer, res)
+                    self._make_self_receipt(role, outer, res, outcome=outcome)
 
             # Acceptance: none. Single chain — the self-improved design is kept and
             # becomes the active design for the next outer's fresh instances.

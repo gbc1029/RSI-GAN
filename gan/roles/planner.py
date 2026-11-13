@@ -204,7 +204,12 @@ class Planner(Role):
         traj = self.session_trajectory(node_id)
         attempts = 0
         rejected = None
-        exhausted = False
+        # TWO stop facts, declared where they are observed (identical to
+        # ``BaseRole._self_improve_session``: one vocabulary for both patch
+        # loops, and neither fact is ever reconstructed from ``attempts``):
+        # repeats-itself versus retry-budget-spent. Both can hold at once.
+        patch_repeated = False
+        patch_retries_spent = False
         # Receipt aggregation (§4.1): a session spans SEVERAL chat runs (main
         # + rejection retries); last_run_info only remembers the LAST one, so
         # a token stop / tool-cap stop in an early run was masked by a
@@ -304,8 +309,12 @@ class Planner(Role):
                     break
                 rejected = reason
                 h = hash(patch_str or reason)
-                if h == last_hash or attempt >= patch_retry_k:
-                    exhausted = True
+                # ONE observation, TWO independent facts (see the flags above).
+                repeated = (h == last_hash)
+                retries_spent = (attempt >= patch_retry_k)
+                if repeated or retries_spent:
+                    patch_repeated = repeated
+                    patch_retries_spent = retries_spent
                     break
                 last_hash = h
                 hist = self.run(
@@ -324,7 +333,9 @@ class Planner(Role):
         records = design_ctx.records + plan_ctx.records
         warn_dropped_workspace_edits(broker, "planner", akey, records,
                                      self.output_dir, patch_str,
-                                     exhausted=exhausted, rejected=rejected)
+                                     exhausted=(patch_repeated
+                                                or patch_retries_spent),
+                                     rejected=rejected)
         return {
             "records": records,
             "responses": plan_ctx.responses,
@@ -336,11 +347,12 @@ class Planner(Role):
             "deep_probe_patch_proposed": bool((patch_str or "").strip()),
             "attempts": attempts,
             "truncated": truncated_any,
-            "budget_exhausted": exhausted,
+            "patch_repeated": patch_repeated,
+            "patch_retries_spent": patch_retries_spent,
             # Reserved cost keys (docs/10 §10): the per-session token soft stop
             # fired in THIS session (ANY of its runs — evidence: the session
-            # trajectory's token_budget_stop rows). The receipt's budget.kind
-            # rides this.
+            # trajectory's token_budget_stop rows). The receipt's
+            # ``budget.kinds`` list rides this.
             "token_budget_exhausted": tb_exhausted_any,
         }
 

@@ -298,26 +298,25 @@ with a GAN-native data layer.
 - After a `modify` grant, planner/evaluator edit their granted copies with `edit_source`, confined to the instance workspace `src/`. Roles are never given raw `bash` (it cannot be confined). A repeated `request_source_access` on an already-granted path does NOT re-copy from `code_root` — in-scope edits survive; pass `refresh=true` to discard them and re-sync.
 - **Deep-write recovery (6 layers, so a deep modification can actually land):**
   1. *copy* — `AccessBroker._safe_copy` writes a temp sibling + `os.replace` and only tries `copystat` best-effort, so a refresh can never fail with `Operation not permitted` just because the workspace copy belongs to another uid (the old `shutil.copy2` did).
-  2. *backup* — every overwrite (`refresh=true`, session reset, `clear_workspace` at an outer boundary) copies the actually-EDITED files to `workspaces/_backup/<role>/<instance>/<seq>/` **outside** the purged tree, logs `workspace_backup{files,count,reason}`, and names the discarded files in the tool's answer. Nothing a session wrote is deleted silently any more.
+  2. *backup* — every overwrite (`refresh=true`, session reset (parent-owned: `begin_session`+`end_session` of EVERY role call, so a new call's child never sees the previous copy), `clear_workspace` at an outer boundary) copies the actually-EDITED files to `workspaces/_backup/<role>/<instance>__<seat>/<seq>/` **outside** the purged tree, logs `workspace_backup{files,count,reason}`, and names the discarded files in the tool's answer. Nothing a session wrote is deleted silently any more; guard `scripts/local/test_workspace_cleanup.py` (21 checks: node key, both ends, quarantine).
   3. *merge* — each grant snapshots the baseline it copied FROM into `workspace/.gan_base/<rel>`. When the baseline has moved by commit time, `build_patch_from_workspace` runs `git merge-file -p <workspace> <grant-time base> <current repo>`: clean → the merged text becomes the b-side (the edit lands on top of the moved baseline); an unedited stale copy emits **no** diff (it used to emit a silent REVERT); a true same-line conflict REFUSES the patch and is reported (`patch_baseline_drift` event + `broker.last_patch_report`), and the session receives the refusal as a retryable reason ("refresh=true and redo") on BOTH seats instead of a silent empty patch.
   4. *visibility* — one unified diff per file means a registry JSON written by both `update_component` and `edit_source` lands only ONE write. `gan/patch.py:multi_writer_paths` derives that from the existing op records (no new IPC surface) and both receipts gain `multi_writer{path: [tools]}` + a `same_field_overwrite` event, so a lossy session is auditable.
-  5. *EOL* — `_read_lines` reads in TEXT mode (universal newlines), so every diff line ends with LF while the working-tree file may hold CRLF bytes; `git apply` compares context BYTE-WISE and refuses each hunk with "patch does not apply". 168 of 253 tracked text files here are CRLF — including every `gan/registries/*.json` and `gan/design/schema_ext/*.json`, i.e. exactly what `register_component` / `unregister_component` / `add_config_key` must write (2026-11-01 `verify_deep_v2`: task-side patches to LF files landed 4/4, both planner self-improve registry patches were refused 0/2). `_file_eol` reads the terminator back from the BYTES and `_align_eol` re-terminates both diff sides with it (deletion hunks included), so the patch is byte-faithful without normalising the tree; guard `scripts/local/test_crlf_patch.py` (18 checks, asserts the pre-fix diff is refused and the aligned one applies against real `git apply`).
-  6. *ACL mask* — the workspace root carries a DEFAULT ACL for the role, but a default ACL is MASKED by the creating process's umask, and the driver's private umask is 0o077: `copyfile`'s 0666 then lands as 0600, the inherited `u:<role>:rwx` entry becomes `#effective:---`, and the role cannot even READ its own granted copy (measured 2026-11-02 `verify_deep_v3`: `_read_lines(b_file)` `PermissionError` killed BOTH planner self-improve seats before the patch was ever built — `sudo -u rsi_gan_planner head` on the live copy = Permission denied). `_safe_copy` re-asserts `0o660` AFTER `copystat` (chmod rewrites the ACL mask, never the ownership), so the inherited role entry stays effective; guard `scripts/local/test_ws_acl_mask.py` (11 checks: a mask-zeroed control is unreadable, the granted copy is readable AND writable, refresh over a role-owned file still works).
+  5. *EOL* — `_read_lines` reads in TEXT mode (universal newlines), so every diff line ends with LF while the working-tree file may hold CRLF bytes; `git apply` compares context BYTE-WISE and refuses each hunk with "patch does not apply". 168 of 253 tracked text files here are CRLF — including every `gan/registries/*.json` and `gan/design/schema_ext/*.json`, i.e. exactly what `register_component` / `unregister_component` / `add_config_key` must write (2026-11-01 `verify_deep_v2`: task-side patches to LF files landed 4/4, both planner self-improve registry patches were refused 0/2). `_file_eol` reads the terminator back from the BYTES and `_align_eol` re-terminates both diff sides with it (deletion hunks included), so the patch is byte-faithful without normalising the tree; guard `scripts/local/test_crlf_patch.py` (18 checks: the pre-fix diff is REFUSED, the aligned one applies).
+  6. *ACL mask* — the workspace root carries a DEFAULT ACL for the role, but a default ACL is MASKED by the creating process's umask, and the driver's private umask is 0o077: `copyfile`'s 0666 then lands as 0600, the inherited `u:<role>:rwx` entry becomes `#effective:---`, and the role cannot even READ its own granted copy (measured 2026-11-02 `verify_deep_v3`: `_read_lines(b_file)` `PermissionError` killed BOTH planner self-improve seats before the patch was ever built — `sudo -u rsi_gan_planner head` on the live copy = Permission denied). `_safe_copy` re-asserts `0o660` AFTER `copystat` (chmod rewrites the ACL mask, never the ownership), so the inherited role entry stays effective; guard `scripts/local/test_ws_acl_mask.py` (11 checks).
 - The task agent has **no always-on tools**; its capabilities are all opt-in tools.
 
 ### Ablation switches (`docs/11_消融实验设计.md` is the authority)
 
 - Keys live in `gan/framework/loop.yaml`: the `ablation.*` block (A/B/C/D/E groups) plus `source_access.deny_deep` (B1). CLI: `--ablation KEY=VALUE` (repeatable; `deny_deep` is aliased to `source_access.deny_deep`). The driver forwards the merged section to `gan.outer_worker` as an explicit `--cfg-overrides` JSON argv arg (never env).
 - Enforcement is **split across the process boundary** under the fix3 sandbox (see "Sandboxing & activation"): A1–A6 / C1–C4 / D / E are projections computed in `loop.py` before the role call and cross as plain args; B1 / B2 / B3(deep) are enforced by the root-side `AccessBroker` the child reaches via RPC; B3(shallow) / B4 are enforced by the design tools' `shallow_op_error()` **inside the child**, reading the flags mirrored onto `_RemoteBroker`. Moving a check from one side to the other without a cross-process test silently voids that arm.
-- Guards: `scripts/local/verify_deny_deep.py` (B1 in-process, 19 assertions) and `scripts/local/test_b1_cross_process.py` (B-group over real IPC, 14 assertions).
+- Guards: `scripts/local/verify_deny_deep.py` (19 assertions) and `scripts/local/test_b1_cross_process.py` (14, real IPC).
 
 ### Design healing (self-improve exit) — batch 35, B26 phase 2
 
 - The role design file is written by the SESSION (`Role.save_self_config`, at
   session end, BEFORE the loop learns the patch outcome), so EVERY self-improve
   exit heals it against the **committed** tree: `loop._heal_self_design` runs on
-  the success commit, on the exhausted/rejected exit, on the empty-patch exit and
-  after a failed apply. Both directions are legality-only (never an effect
+  all four exits. Both directions are legality-only (never an effect
   review, so a deliberate shallow edit is never touched):
   - **forward** — `heal_design_keys` + `heal_design_slots` strip names/keys the
     committed tree cannot deliver (`design_dangling_stripped`,
@@ -326,15 +325,15 @@ with a GAN-native data layer.
     scheduled a deep removal (`unregister_component`), dropped the name, and the
     component is *still* committed (the removal never landed:
     `design_selection_restored`, receipt `design_restored`). A forward-only heal
-    can never see this state — nothing is *dangling* when the design merely stops
-    declaring a live component.
+    cannot see this: nothing is *dangling* when only the DECLARATION stops.
   - Evidence is structured only: the session `records` + the role design as it
     was BEFORE the sessions ran (`loop._self_design_pre`; without it a this-session
     `deselect_component` record is the only admissible evidence — absence alone
     never licenses adding a name back).
-- The stage makes the two stories distinguishable: `design_dangling_stripped`
-  carries `stage` = `self_improve_success` / `self_improve_exhausted` plus
-  `outcome` = applied / exhausted / rejected / no_code_patch / apply_failed.
+- `stage` names the EXIT (`self_improve_success` / `_exhausted` / `_no_patch` /
+  `_apply_failed`), `outcome` its meaning; the patch loop DECLARES its stop as
+  two booleans (`patch_repeated` / `patch_retries_spent`) → receipt
+  `budget.kinds` (a LIST, never a precedence pick).
 - **Convergent & idempotent** (nested / chained heal): both directions share ONE
   predicate ("does the committed tree resolve this name"), so forward pruning
   leaves `tools subset-of resolvable` and the reverse direction may only re-add a
