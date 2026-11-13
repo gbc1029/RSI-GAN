@@ -92,13 +92,24 @@ _SPECS: Dict[str, Dict[str, Dict[str, Any]]] = {
         },
         # Blind/reveal phases stay SEPARATE (docs/10 §6: never starve the
         # mandatory eval-points; the reveal phase is a finalization pass).
+        # Neither key carries a value here and neither falls back to a derived
+        # number: UNSET means "use loop.yaml's same-named key", and the cap in
+        # force is logged (``cost_keys_applied.evaluate_caps``) so it is never
+        # inferred from a formula (docs/20 §9).
         "evaluate_blind_max_tool_calls": {
             "type": "int", "min": 4, "max": 200, "default": None,
-            "consumer": "loop -> evaluator.evaluate(max_tool_calls) (fallback: loop.evaluate_max_tool_calls)",
+            "consumer": "loop -> evaluator.evaluate(max_tool_calls) (unset -> "
+                        "loop.evaluate_max_tool_calls)",
         },
         "evaluate_reveal_max_tool_calls": {
             "type": "int", "min": 2, "max": 100, "default": None,
-            "consumer": "loop -> evaluator.evaluate(reveal_max_tool_calls) (fallback: max(6, blind//3))",
+            "consumer": "loop -> evaluator.evaluate(reveal_max_tool_calls) (unset -> "
+                        "loop.evaluate_reveal_max_tool_calls)",
+        },
+        "evaluate_blind_retry_max_tool_calls": {
+            "type": "int", "min": 1, "max": 50, "default": None,
+            "consumer": "loop -> evaluator.evaluate(blind_retry_max_tool_calls) "
+                        "(unset -> loop.evaluate_blind_retry_max_tool_calls)",
         },
     },
 }

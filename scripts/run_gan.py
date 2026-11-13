@@ -168,8 +168,13 @@ def main():
                    help="Planner plan-seat tool-call budget (loop.yaml "
                         "loop.plan_max_tool_calls).")
     p.add_argument("--evaluate-max-tool-calls", type=int, default=None, metavar="N",
-                   help="Evaluator blind-phase tool-call budget (loop.yaml "
+                   help="Evaluator BLIND-phase tool-call budget (loop.yaml "
                         "loop.evaluate_max_tool_calls).")
+    p.add_argument("--evaluate-reveal-max-tool-calls", type=int, default=None,
+                   metavar="N",
+                   help="Evaluator REVEAL-phase tool-call budget (loop.yaml "
+                        "loop.evaluate_reveal_max_tool_calls). Independent of the "
+                        "blind cap -- neither value is derived from the other.")
     p.add_argument("--self-improve-max-tool-calls", type=int, default=None,
                    metavar="N",
                    help="Both roles' self-improve tool-call budget (loop.yaml "
@@ -298,6 +303,8 @@ def main():
         ("eval.eval_samples", args.eval_samples),
         ("loop.plan_max_tool_calls", args.plan_max_tool_calls),
         ("loop.evaluate_max_tool_calls", args.evaluate_max_tool_calls),
+        ("loop.evaluate_reveal_max_tool_calls",
+         args.evaluate_reveal_max_tool_calls),
         ("loop.self_improve_max_tool_calls", args.self_improve_max_tool_calls),
         ("loop.task_llm_max_calls_per_question",
          args.task_max_calls_per_question),

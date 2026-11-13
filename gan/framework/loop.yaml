@@ -32,15 +32,28 @@ loop:
   keep_workdirs: false          # false: delete work/<genid> after each generation (space)
   # 座位工具调用预算（2026-10-28 调整：原 5/6/8 对 polyglot 实测过紧——
   # smoke_1022_222630 在 6 即 1/6 会话截断；提到 16/20/12 后 verify_1028_1633 仍有
-  # 5/16≈31% plan 会话顶满。现取代码回退值 40/30/30 的一半（20/15/15），保留
-  # "缺键放大"回退方向的安全性余量；evaluate blind 15 → reveal 回退 max(6,15//3)=6 不变。
+  # 5/16≈31% plan 会话顶满。现取代码回退值 40/30/30 的一半（20/15/15）。
   self_improve_max_tool_calls: 15  # tool-call budget for role self-improvement
   plan_max_tool_calls: 20          # tool-call budget for the PLAN seat (planner only;
-                                   # the evaluate seat has its own key below -- it must
+                                   # the evaluate seat has its own keys below -- it must
                                    # at minimum complete its mandatory eval-points)
-  evaluate_max_tool_calls: 15      # tool-call budget for the EVALUATE seat (blind phase;
-                                   # the reveal phase gets a third of it, min 6). Must
-                                   # cover: eval-points sweep + record/report/judge_fix.
+  # EVALUATE seat: THREE declared numbers, no derivations. None of them is
+  # computed from another and none has a code default (a missing key refuses the
+  # run). Declared == effective, so a truncated phase always traces back to one
+  # operator number instead of a hidden formula (docs/20 §9).
+  evaluate_max_tool_calls: 15      # BLIND phase: eval-points sweep + record prediction
+                                   # + report/amend issues. 15 keeps a saturated
+                                   # smoke budget (measured: 10 was hit 5/6 sessions).
+  evaluate_reveal_max_tool_calls: 8  # REVEAL phase (finalization): judge the parent's
+                                     # issues + amend/retract this round's + calibrate.
+                                     # 8 covers the measured worst case (4 pending
+                                     # verdicts took 7 calls); it is NOT blind's cap,
+                                     # so this phase cannot reopen exploration.
+  evaluate_blind_retry_max_tool_calls: 3  # the bounded rescue turn after a blind phase
+                                     # that ended without a prediction (one retry, then
+                                     # the honest None). Declared because it is a
+                                     # tool-call cap too: it used to be a module
+                                     # constant inside the role.
   tool_repeat_limit: 3             # anti-thrash: >= this many CONSECUTIVE identical
                                    # (tool, input, output) calls ends the session (event
                                    # tool_repeat_break). Each tool's first call is exempt,

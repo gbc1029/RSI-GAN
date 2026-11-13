@@ -1,7 +1,7 @@
 # 20. Workspace 清理、评估准入/计分拆分、工具参数别名
 
 日期：2026-11-11
-状态：已实现（1/2/3）；3.A 明确延后，未实现；第 6 项（issue board / 撤回 / 误报聚合）见 §6，同日追加；§7（patch 字段主语/二义、`accepted` 语义）随后追加；§8 为 split layout 两批：§8.1-§8.6 修「权威根 vs 派生视图」（第一批），§8.7 落地 P0-A（角色运行时投影按 owner 装配）、**默认布局切 split**、启动参数与 manifest 守卫、outer-select 的 design–code 对齐、离线分析器适配（第二批）。split 的端到端冒烟仍是未验证项（§8.7.8）。
+状态：已实现（1/2/3）；§9 evaluate 席位工具调用预算统一（一处声明、零派生）；3.A 明确延后，未实现；第 6 项（issue board / 撤回 / 误报聚合）见 §6，同日追加；§7（patch 字段主语/二义、`accepted` 语义）随后追加；§8 为 split layout 两批：§8.1-§8.6 修「权威根 vs 派生视图」（第一批），§8.7 落地 P0-A（角色运行时投影按 owner 装配）、**默认布局切 split**、启动参数与 manifest 守卫、outer-select 的 design–code 对齐、离线分析器适配（第二批）。split 的端到端冒烟仍是未验证项（§8.7.8）。
 范围：本文件是新开的第 20 号文档，不修改既有文档正文。第 6 项按约定追加在本文件（不另开 21 号）。
 
 ---
@@ -1020,3 +1020,71 @@ split → `ckpt/code/task`，单布局 → `ckpt/code`；两处不再是"写死 
 
 断言（`test_outer_roles_restore.py` E 段，6 条）：无字段→no-op；已一致→no-op；不一致→恢复且
 HEAD 落到该提交；恢复后 composed 视图存在；未知提交→`failed` 且带 error；失败时 HEAD 不变。
+
+---
+
+## 9. evaluate 席位工具调用预算：一处声明、零派生
+
+### 9.1 病灶（实测）
+
+同一个预算散落在 5 个文件 / 8 个位置，其中 **3 个数字默认 + 2 个隐藏派生**：
+
+| 位置 | 内容 | 问题 |
+|---|---|---|
+| `gan/framework/loop.yaml` | `evaluate_max_tool_calls: 15`（注释里写着 reveal 回退 `max(6, blind//3)`） | 公式被写进注释，成为事实规范 |
+| `gan/framework/loop.py` | `int(cfg.get(..., 30))` | 代码默认 30 ≠ yaml 15 |
+| `gan/framework/loop.py` | 合成 `"evaluate_reveal_max_tool_calls": None` | 把决定权悄悄交给角色 |
+| `gan/framework/loop.py` | `max_tool_calls=(blind or self.evaluate_max_tool_calls)` | 二次 `or` 兜底（传 0 会被吞） |
+| `gan/framework/cost_keys.py` | 两个保留键，consumer 文案写 `max(6, blind//3)` | 规范存在于字符串 |
+| `gan/roles/evaluator.py` | `blind_cap = ... else 30` | 第三个数字默认 |
+| `gan/roles/evaluator.py` | `reveal_cap = ... else max(6, blind_cap // 3)` | 隐藏派生：改 blind 会连带改 reveal |
+| `gan/roles/evaluator.py` | `+ len(unjudged_parent_issues(...))` | 隐藏加额：生效值 ≠ 声明值 |
+| `gan/roles/evaluator.py` | 模块常量 `BLIND_RETRY_MAX_TOOL_CALLS = 3` | 第三类预算完全未声明 |
+
+后果（run `split9_1113_0004`）：`evaluate` 席每届 1.2–2.0M prompt tokens，5/6 会话把
+`--evaluate-max-tool-calls 10` 顶满；reveal 在旧上限 6 下实测用量 0–7，且 13 条可判 issue
+只判了 8 条、两轮**零判决**（`verdict_stability = None`）。也就是说"压 reveal 省小钱、
+毁反馈回路"，而生效上限是多少，事件里看不出来。
+
+### 9.2 决策
+
+1. **数字只许存在于 `gan/framework/loop.yaml`**，且三个阶段的预算各自独立声明，互不派生：
+   - `loop.evaluate_max_tool_calls: 15`（盲评：调研 + 提 issue + 记录盲预测）
+   - `loop.evaluate_reveal_max_tool_calls: 8`（结算：判上一轮 issue / 修撤本轮 / 校准）
+   - `loop.evaluate_blind_retry_max_tool_calls: 3`（无预测时的有界救援轮，原为模块常量）
+2. **角色不持有任何默认值**。`Evaluator.evaluate` 三个 cap 全部必传；缺任一个直接
+   `ValueError`（不是静默 30、不是 `blind//3`、不是 `max(6, …)`）。
+3. **`_evaluate_caps(cfg)` 是唯一的读取点**：cfg 缺键时**继承 loop.yaml 的声明值**（而不是在
+   代码里另立一个数），因此手工构造的部分 cfg（测试、嵌入方）仍然工作；只有**loop.yaml 本身
+   缺键**才拒绝运行——声明即是契约。
+4. **删除隐藏加额**：`+ len(unjudged_parent_issues(...))` 移除，reveal 只用声明值。
+   `unjudged_parent_issues()` 保留，但只用于 reveal 看板**点名**未判项，不再参与预算算术。
+5. **截断可见**：`cost_keys_applied` 事件新增 `evaluate_caps{blind, reveal, blind_retry,
+   declared{...}}`（纯数据，无计算），最终值与声明值并排出现；其他席位事件形状不变。
+6. **角色覆盖通道保留**：`cost.evaluate_blind_max_tool_calls` /
+   `evaluate_reveal_max_tool_calls` / `evaluate_blind_retry_max_tool_calls` 仍是保留键，
+   但"未设"的语义明确为"用 loop.yaml 同名键"，`cost_keys.py` 不再出现任何公式文本。
+7. CLI 补一个对称旋钮 `--evaluate-reveal-max-tool-calls`（第三个 cap 可用
+   `--set loop.evaluate_blind_retry_max_tool_calls=N` 调，不新增 CLI 面）。
+
+数值依据：blind 15（10 在 5/6 会话顶满）；reveal 8（实测最坏 4 条待判用 7 次，8 覆盖）；
+retry 3（强制记录一次 + 一次重读余量，刻意不等于 blind，避免变成第二个盲评阶段）。
+
+### 9.3 已知边界
+
+`role_process` 的子进程侧会按真实方法签名过滤 kwargs（为兼容被 resume 的旧代码树）。
+因此**旧代码树的 run 被新 driver resume 时**，新增的 `blind_retry_max_tool_calls`/
+`reveal_max_tool_calls` 会被过滤掉，旧角色仍用它自己的旧规则。这是"旧代码树"的兼容路径，
+不是新代码的隐藏默认；新 run 的角色代码与本 driver 同源。
+
+### 9.4 校验
+
+新增 `scripts/local/test_eval_caps_declared.py`（28 条，离线、无 LLM）：声明存在且互不派生；
+空 cfg 继承声明值、显式值优先、0/负值拒绝；角色缺任一 cap 抛 `ValueError`；三段实际收到的
+数字与声明一致（盲评 15 / 结算 8 / 救援 3）；静态扫描四处源码不得再出现 `else 30`、`// 3`、
+`max(6,`、`+ len(unjudged_parent_issues`、`or self.evaluate_max_tool_calls`；`cost_keys_applied`
+携带 `evaluate_caps` 且 effective == declared，其他席位不带该字段。
+
+回归：`test_blind_reveal_gate`（改为显式传三个 cap）、`test_cost_keys`（保留键集合新增一项）、
+`run_tool_regression`（7 套，含 batch8 的"空 cfg 构造 GanLoop"用例）、`test_cm_eval_seat` 35、
+`test_budget_timeout` 27、`test_projection_hygiene` 7、`test_frozen`、`test_issue_board` 全绿。

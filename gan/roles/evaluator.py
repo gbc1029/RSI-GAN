@@ -10,21 +10,23 @@ from gan.framework.context import EvalContext, reset_eval_context, set_eval_cont
 from gan.framework.receipt import render_receipt
 from gan.roles.base_role import Role
 
-# Blind-phase retry budget (docs/17 §16): ONE bounded retry when the blind
-# phase ended without a recorded prediction. 3 calls = the mandatory record
-# plus margin for a single re-read; deliberately NOT the blind cap, so the
-# retry cannot become a second full blind phase.
-BLIND_RETRY_MAX_TOOL_CALLS = 3
+# Blind-phase retry budget (docs/17 §16): ONE bounded retry when the blind phase
+# ended without a recorded prediction. Its size is DECLARED in loop.yaml
+# (``loop.evaluate_blind_retry_max_tool_calls``, default 3 = the mandatory record
+# plus margin for a single re-read) and arrives as the
+# ``blind_retry_max_tool_calls`` argument; the role keeps no constant of its own,
+# so every evaluate-seat tool-call cap is declared in exactly one file
+# (docs/20 §9).
 
 
 def unjudged_parent_issues(parent_feedback: Optional[Dict[str, Any]],
                            ctx: Any) -> List[str]:
     """Previous-round issue ids that still lack a fix verdict (docs/20 §6).
 
-    Used twice: the reveal board names them, and ``evaluate()`` adds ONE tool
-    call of budget per missing verdict -- measured 2026-11-12: the reveal run hit
-    its cap (6) on self-inspection + one amend and left two verdicts unjudged
-    even though the board had just told it they were missing.
+    Used by the reveal board to NAME what is still unjudged. It does NOT size
+    the budget any more: the reveal cap is declared once in loop.yaml
+    (``evaluate_reveal_max_tool_calls``) and used as-is, so a pending verdict
+    count can never silently raise the effective cap (docs/20 §9).
     """
     judged = {str(v.get("issue_id")) for v in
               (getattr(ctx, "fix_verdicts", None) or [])
@@ -281,23 +283,36 @@ class Evaluator(Role):
         trajectory_genids: Optional[List[Any]] = None,
         max_tool_calls: Optional[int] = None,
         reveal_max_tool_calls: Optional[int] = None,
+        blind_retry_max_tool_calls: Optional[int] = None,
         tool_repeat_limit: Optional[int] = None,
         cost_statement: str = "",
         carried_over: Optional[List[Dict[str, Any]]] = None,
     ) -> EvalContext:
         """Two-phase evaluation: blind first, then reveal benchmark (if provided).
 
-        Budget: the blind phase gets ``max_tool_calls`` (the seat's own
-        ``evaluate_max_tool_calls`` or this role design's reserved
-        ``cost.evaluate_blind_max_tool_calls`` -- NOT the planner's budget); the
-        reveal phase is a finalization pass and gets ``reveal_max_tool_calls``
-        (the design's reserved key) or, when absent, a third of the blind cap
-        (min 6) as before. Both phases share ``tool_repeat_limit`` so a
-        no-change re-sweep of the same eval-points (observed: fixed=False
-        throughout, byte-identical outputs) cannot burn the budget. The
-        authority stays loop-side: the loop derives both caps from this role's
-        own design through the frozen cost-key table and passes them here.
+        Budget: BOTH phase caps are REQUIRED arguments (docs/20 §9). The blind
+        phase gets ``max_tool_calls`` (loop.yaml ``evaluate_max_tool_calls`` or
+        this role design's ``cost.evaluate_blind_max_tool_calls`` -- never the
+        planner's budget); the reveal finalization pass gets
+        ``reveal_max_tool_calls`` (loop.yaml ``evaluate_reveal_max_tool_calls``
+        or the design's reserved key). This role keeps NO default and derives
+        neither cap from the other -- a missing value raises instead of silently
+        substituting one, so the number in force is always the declared number.
+        Both phases share ``tool_repeat_limit`` so a no-change re-sweep of the
+        same eval-points (observed: fixed=False throughout, byte-identical
+        outputs) cannot burn the budget.
         """
+        _caps = (("max_tool_calls", max_tool_calls),
+                 ("reveal_max_tool_calls", reveal_max_tool_calls),
+                 ("blind_retry_max_tool_calls", blind_retry_max_tool_calls))
+        _missing = [n for n, v in _caps if v is None]
+        if _missing:
+            raise ValueError(
+                "evaluator.evaluate requires ALL tool-call caps from the loop "
+                f"(missing: {', '.join(_missing)}); they are declared in loop.yaml "
+                "(evaluate_max_tool_calls / evaluate_reveal_max_tool_calls / "
+                "evaluate_blind_retry_max_tool_calls) and this role holds no "
+                "default for any of them")
         ctx = EvalContext()
         # Blind-discipline phase flags (docs/17 §16): instance-private (NOT
         # dataclass fields -- `asdict` keeps them out of the IPC result and
@@ -324,11 +339,11 @@ class Evaluator(Role):
                                          seat="evaluate",
                                          session_cm_mode=getattr(self, "session_cm_mode", None))
                       if broker is not None else None)
-        blind_cap = max_tool_calls if max_tool_calls is not None else 30
-        reveal_cap = (reveal_max_tool_calls if reveal_max_tool_calls is not None
-                      else max(6, blind_cap // 3))
-        # (the verdict-completion headroom is added AT the reveal call, once the
-        # blind phase's verdicts are known -- see below).
+        # Declared == effective: all three caps are used exactly as the loop
+        # passed them (validated above), with no derivation and no in-flight
+        # top-up.
+        blind_cap = max_tool_calls
+        reveal_cap = reveal_max_tool_calls
         try:
             hist = self.run(self._blind_instruction(run_summary or {}, parent_feedback, blind_enabled, task_brief,
                                                     cost_statement=cost_statement,
@@ -350,7 +365,7 @@ class Evaluator(Role):
                 hist = self.run(
                     self._blind_retry_instruction(),
                     msg_history=hist,
-                    max_tool_calls=BLIND_RETRY_MAX_TOOL_CALLS,
+                    max_tool_calls=blind_retry_max_tool_calls,
                     tool_repeat_limit=tool_repeat_limit,
                     trajectory_file=self.session_trajectory(node_id),
                 )
@@ -362,14 +377,14 @@ class Evaluator(Role):
                                              parent_feedback=parent_feedback,
                                              ctx=ctx),
                     msg_history=hist,
-                    # Verdict completion is a MANDATORY act of this phase, not
-                    # exploration: give ONE call per still-unjudged parent issue
-                    # on top of the normal cap, so self-inspection cannot consume
-                    # the budget and leave the judging set half-finished
-                    # (measured 2026-11-12: 5x read_session_trajectory + 1 amend
-                    # exhausted the cap; 2 verdicts stayed unjudged).
-                    max_tool_calls=(reveal_cap
-                                    + len(unjudged_parent_issues(parent_feedback, ctx))),
+                    # The reveal cap is used EXACTLY as declared: no per-item
+                    # top-up. Verdict completion is the phase's mandatory work,
+                    # so its size is a BUDGET decision made once (loop.yaml
+                    # evaluate_reveal_max_tool_calls), never a silent in-flight
+                    # increase the operator cannot see (docs/20 §9; the old
+                    # "+1 per unjudged issue" made the effective cap depend on
+                    # the parent's issue count).
+                    max_tool_calls=reveal_cap,
                     tool_repeat_limit=tool_repeat_limit,
                     trajectory_file=self.session_trajectory(node_id),
                 )

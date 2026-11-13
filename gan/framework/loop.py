@@ -294,6 +294,44 @@ def should_require_deep_probe(
     )
 
 
+def _evaluate_caps(cfg: Any) -> Tuple[int, int, int]:
+    """The evaluate seat's three tool-call caps: DECLARED in loop.yaml only.
+
+    Returns ``(blind, reveal, blind_retry)``. The three numbers exist in exactly
+    one place -- ``gan/framework/loop.yaml`` -- and a caller whose cfg omits them
+    (a hand-built test cfg, an embedder) INHERITS that declaration instead of
+    getting a code default. What was removed here is the second and third
+    definition (a ``30`` in the loop, an ``else 30`` + a blind-derived
+    ``reveal`` rule inside the role), because those made the number in force
+    differ from the declared one with nothing in the record saying which
+    (docs/20 §9).
+
+    A key missing FROM loop.yaml itself still refuses the run: the declaration
+    is the contract, so nothing may quietly substitute a value.
+    """
+    keys = ("loop.evaluate_max_tool_calls",
+            "loop.evaluate_reveal_max_tool_calls",
+            "loop.evaluate_blind_retry_max_tool_calls")
+    declared: Optional[Dict[str, Any]] = None
+    out: List[int] = []
+    for key in keys:
+        raw = cfg.get(key)
+        if raw is None:
+            if declared is None:
+                from gan.framework.loader import load_gan_loop_config
+                declared = load_gan_loop_config({})
+            raw = declared.get(key)
+        if raw is None:
+            raise ValueError(
+                f"{key!r} must be declared in gan/framework/loop.yaml: the evaluate "
+                f"seat's tool-call caps are declared once, never defaulted in code")
+        value = int(raw)
+        if value <= 0:
+            raise ValueError(f"{key!r} must be a positive int (got {value})")
+        out.append(value)
+    return out[0], out[1], out[2]
+
+
 def _delivered_issues(ctx: Any) -> List[Dict[str, Any]]:
     """This round's issues MINUS the ones the evaluator retracted (docs/20 §6).
 
@@ -404,9 +442,15 @@ class GanLoop:
         self.plan_max_tool_calls = int(cfg.get("loop.plan_max_tool_calls", 40))
         # The evaluate seat has its OWN budget: it must at minimum complete the
         # seat's mandatory eval-points, so reusing the planner's (smaller) plan
-        # budget starves it. Counted per phase (blind / reveal-thirds), with the
-        # identical-call breaker (``tool_repeat_limit``) as the anti-waste net.
-        self.evaluate_max_tool_calls = int(cfg.get("loop.evaluate_max_tool_calls", 30))
+        # budget starves it. Its phases are DECLARED, not derived: the blind
+        # phase explores and files issues, the reveal phase only finalizes
+        # verdicts, and the three caps live in ONE file (loop.yaml) -- a partial
+        # cfg inherits them, nothing invents one -- and ride the session's
+        # audit event (``cost_keys_applied.evaluate_caps``), so a truncated
+        # phase always traces to a value + its origin (docs/20 §9).
+        (self.evaluate_max_tool_calls,
+         self.evaluate_reveal_max_tool_calls,
+         self.evaluate_blind_retry_max_tool_calls) = _evaluate_caps(cfg)
         self.tool_repeat_limit = int(cfg.get("loop.tool_repeat_limit", 3))
         self.patch_retry_k = int(cfg.get("loop.patch_retry_k", 2))
         # C batch: per-CALL tool budget stamped onto every refreshed role
@@ -1244,12 +1288,22 @@ class GanLoop:
 
     def _emit_cost_keys_applied(self, role: str, seat: str, genid: Any,
                                 keys: Dict[str, Any],
-                                clamps: List[Dict[str, Any]]) -> None:
+                                clamps: List[Dict[str, Any]],
+                                caps: Optional[Dict[str, Any]] = None) -> None:
         """C-phase audit fact (docs/10 §10.3 判据 1): which reserved keys are
-        IN FORCE for this session, and which design requests were clamped."""
-        self.log_event({"type": "cost_keys_applied", "role": role, "seat": seat,
-                        "genid": str(genid), "keys": dict(keys or {}),
-                        "clamped": list(clamps or [])})
+        IN FORCE for this session, and which design requests were clamped.
+
+        ``caps`` (evaluate seat only) carries the phase tool-call caps actually
+        passed to the role next to the numbers they were declared with, so a
+        truncated phase always traces to one value + its origin (docs/20 §9).
+        """
+        event: Dict[str, Any] = {"type": "cost_keys_applied", "role": role,
+                                 "seat": seat, "genid": str(genid),
+                                 "keys": dict(keys or {}),
+                                 "clamped": list(clamps or [])}
+        if caps is not None:
+            event["evaluate_caps"] = dict(caps)
+        self.log_event(event)
 
     def _cm_workspace_root(self, role: str, seat: Optional[str] = None,
                            instance: Optional[str] = None,
@@ -4510,12 +4564,15 @@ class GanLoop:
                 task_cost_pair = ((child.value.cost_tokens, child.value.cost_wallclock_s)
                                   if child.value.cost_tokens is not None else None)
                 # Reserved cost keys for the EVALUATE seat (docs/10 §10, C):
-                # the evaluator's own design (blind/reveal stay SEPARATE — the
-                # mandatory eval-points must never be starved), fallbacks =
-                # the loop.yaml seat budget / the pre-C reveal rule.
+                # the evaluator's own design may override EITHER phase cap; the
+                # fallbacks are the two loop.yaml keys, never a derived value and
+                # never None (docs/20 §9: declared == effective).
                 eval_ck, eval_clamps = self._effective_cost_keys("evaluator", {
                     "evaluate_blind_max_tool_calls": self.evaluate_max_tool_calls,
-                    "evaluate_reveal_max_tool_calls": None,
+                    "evaluate_reveal_max_tool_calls":
+                        self.evaluate_reveal_max_tool_calls,
+                    "evaluate_blind_retry_max_tool_calls":
+                        self.evaluate_blind_retry_max_tool_calls,
                     "evaluate_token_budget": None,
                 })
                 try:
@@ -4528,8 +4585,22 @@ class GanLoop:
                 except Exception as e:  # noqa: BLE001 -- advisory stamp
                     soft_fail(f"session cost stamp failed (evaluator: token "
                               f"budget / cm_mode): {e}")
-                self._emit_cost_keys_applied("evaluator", "evaluate", genid,
-                                             eval_ck, eval_clamps)
+                self._emit_cost_keys_applied(
+                    "evaluator", "evaluate", genid, eval_ck, eval_clamps,
+                    # The two phase caps actually in force, next to the numbers
+                    # they were declared with: the only place a truncation can be
+                    # traced to a value + its origin (docs/20 §9).
+                    caps={
+                        "blind": eval_ck.get("evaluate_blind_max_tool_calls"),
+                        "reveal": eval_ck.get("evaluate_reveal_max_tool_calls"),
+                        "blind_retry": eval_ck.get(
+                            "evaluate_blind_retry_max_tool_calls"),
+                        "declared": {
+                            "blind": self.evaluate_max_tool_calls,
+                            "reveal": self.evaluate_reveal_max_tool_calls,
+                            "blind_retry": self.evaluate_blind_retry_max_tool_calls,
+                        },
+                    })
                 # Context-management session for THIS evaluate call (§11 D11).
                 self._seat_cm_install(self.evaluator, "evaluator", eval_ck,
                                       seat="evaluate", outer=outer,
@@ -4546,13 +4617,14 @@ class GanLoop:
                     self.log_event({"type": "cost_statement_skipped", "seat": "evaluate",
                                     "genid": str(genid),
                                     "reason": "role signature lacks cost_statement"})
-                if eval_ck.get("evaluate_reveal_max_tool_calls") is not None \
-                        and self._accepts_kwarg(self.evaluator.evaluate,
-                                                "reveal_max_tool_calls"):
-                    # Only passed when the design set it (an older code tree
-                    # without the kwarg keeps the pre-C reveal rule — audited).
-                    eval_cost_kwargs["reveal_max_tool_calls"] = \
-                        eval_ck["evaluate_reveal_max_tool_calls"]
+                # BOTH caps are passed, always, as declared numbers: the role
+                # keeps no default of its own and derives neither value, so an
+                # unexpected signature is a loud TypeError rather than a silent
+                # fallback (docs/20 §9).
+                eval_cost_kwargs["reveal_max_tool_calls"] = \
+                    eval_ck["evaluate_reveal_max_tool_calls"]
+                eval_cost_kwargs["blind_retry_max_tool_calls"] = \
+                    eval_ck["evaluate_blind_retry_max_tool_calls"]
                 try:
                     if disable_eval:
                         # A2: skip the evaluator — the planner's only signal
@@ -4593,8 +4665,7 @@ class GanLoop:
                             task_brief=self.task_brief,
                             trajectory_genids=traj_eval,
                             blind_enabled=not self._ab("disable_blind"),
-                            max_tool_calls=(eval_ck.get("evaluate_blind_max_tool_calls")
-                                            or self.evaluate_max_tool_calls),
+                            max_tool_calls=eval_ck["evaluate_blind_max_tool_calls"],
                             tool_repeat_limit=self.tool_repeat_limit,
                             carried_over=([] if (text_feedback_off
                                                 or (parent_feedback or {}).get("issues"))
