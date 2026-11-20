@@ -9,6 +9,13 @@ Everything a run writes lives under ONE of the main buckets:
                                    of the same outer archives outer_<N>_<ms>.json)
         issues/ledger.json         cross-outer issue ledger keyed by the closed
                                    issue_key vocabulary (see issue_ledger)
+        issues/observations.jsonl  per-observation AUDIT TRAIL behind that ledger:
+                                   one row per folded observation (key, kind,
+                                   genid, issue_id, claimed, truth, the checker's
+                                   before/after state, unsupported) -- the
+                                   ledger.json file carries only counters, so
+                                   without this row a verdict's mechanical truth
+                                   is unrecoverable after the round
         code/                      per-run git working tree holding the evolvable code
         code.json                  code-tree manifest (see code_repo)
         design/                    role designs (the evolvable *state*)
@@ -116,6 +123,17 @@ def issues_dir(output_dir: str) -> str:
 
 def issues_ledger_path(output_dir: str) -> str:
     return os.path.join(issues_dir(output_dir), "ledger.json")
+
+
+def issues_observations_path(output_dir: str) -> str:
+    """Per-observation audit trail of the issue ledger (JSONL, see issue_ledger).
+
+    ``ledger.json`` is a DERIVED aggregate (counters per key + per outer); it
+    cannot answer "WHICH issue was judged fabricated, and on what facts". This
+    file is that evidence: one row per folded observation, written by
+    ``issue_ledger.apply_round`` under the same ``WriterToken`` as the ledger.
+    """
+    return os.path.join(issues_dir(output_dir), "observations.jsonl")
 
 
 def checkpoint_latest(output_dir: str) -> str:

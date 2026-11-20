@@ -1074,6 +1074,13 @@ def chat_with_agent(
                 # final turn (no tools) to summarise what it learned.
                 logging("Error: Maximum number of tool calls reached; requesting final summary.")
                 truncated = True
+                # The stop RECORD, mirroring token_budget_stop / tool_repeat_break.
+                # Without it the fact "a cap ended this session" existed only in
+                # this process (and task_agent drops last_run_info), so
+                # `cost.truncation` had nothing to read and used delivery
+                # coverage instead (docs/20 §6.16).
+                _emit(logging, trajectory_file, "tool_budget_stop",
+                      tool_calls=num_tool_calls, cap=max_tool_calls)
                 try:
                     response, new_msg_history, info = _counting_llm(
                         msg=(system_msg + "\n\n# Tool budget exhausted\n"

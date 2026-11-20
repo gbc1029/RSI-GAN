@@ -218,9 +218,8 @@ issues:
                                 # "每个样本同一个标签"对已记录的行是精确的，但"策略恒定"
                                 # 仍是推断 —— n=2 全同有 25% 是巧合，n=6 降到 ~1.6%。
                                 # 0 = 关闭该门槛。
-    acc_tol: 0.05               # policy.overcorrection: 子代准确率比父代"明显更差"的容差
-                                # （判据 = 决策规则反转[acc_C <= 少数类占比 - acc_tol]
-                                #  且 acc_C < acc_P - acc_tol；见 issue_checks.py）
+    # 注：曾有的 `acc_tol`（policy.overcorrection 的配对判据容差）已随判据一并删除，
+    # 见 docs/20 §6.15 —— 那个键现在没有 checker，只由 evaluator 判断。
 
 eval:
   eval_base: eval_base          # 固定 root ref（初始 = initial task commit）

@@ -35,6 +35,7 @@ accept/reject and no parent selection for roles; ``outer_improved`` is logged on
 """
 from __future__ import annotations
 
+import glob
 import inspect
 import hashlib
 import json
@@ -53,6 +54,7 @@ from gan.design import initial_config
 from gan.framework import checkpoint as ckpt
 from gan.framework import cost_ledger
 from gan.framework import cost_keys
+from gan.framework import issue_keys
 from gan.framework import paths, scores, trajectory
 from gan.framework import ledger as ledger_mod
 from gan.framework.loader import load_registry, resolve_domain
@@ -333,16 +335,33 @@ def _evaluate_caps(cfg: Any) -> Tuple[int, int, int]:
 
 
 def _delivered_issues(ctx: Any) -> List[Dict[str, Any]]:
-    """This round's issues MINUS the ones the evaluator retracted (docs/20 §6).
+    """This round's issues MINUS retracted ones and RETIRED-key ones (docs/20 §6).
 
     The ONE seam every downstream consumer reads from: the planner injection, the
     next round's judging set, the ledger's ``raised`` counter, the feedback digest
     and the supernode's issue counts. ``eval.json`` deliberately keeps the FULL
     list (written earlier from ``ctx.issues``) as the audit trail, so a withdrawal
     is never erased -- only withheld from delivery.
+
+    A RETIRED key (``issue_keys.RETIRED_KEYS``: the category was removed from the
+    closed set because its claim is measured by the framework itself, e.g.
+    ``calibration.*`` -> ``evaluator_stats.bias`` + the digest) is withheld for
+    the same reason a retraction is: it cannot be acted on by anyone, so
+    delivering it only buys a mandatory ``respond_issue`` and a ``declined``
+    stance. Reachable on a RESUME of a run whose evaluator still spoke the old
+    vocabulary -- the live path can no longer produce such a key.
     """
-    return [it for it in (getattr(ctx, "issues", None) or [])
-            if not (isinstance(it, dict) and it.get("retracted"))]
+    from gan.framework.issue_keys import is_retired
+    out: List[Dict[str, Any]] = []
+    for it in (getattr(ctx, "issues", None) or []):
+        if not isinstance(it, dict):
+            continue
+        if it.get("retracted"):
+            continue
+        if is_retired(it.get("issue_key")):
+            continue
+        out.append(it)
+    return out
 
 
 class GanLoop:
@@ -534,7 +553,6 @@ class GanLoop:
             "constant_share": float(cfg.get("issues.check.constant_share", 0.99)),
             "min_samples": int(cfg.get("issues.check.min_samples", 10)),
             "constant_min_samples": int(cfg.get("issues.check.constant_min_samples", 6)),
-            "acc_tol": float(cfg.get("issues.check.acc_tol", 0.05)),
         }
         self.eval_samples = int(cfg.get("eval.eval_samples", 3))
         self.eval_base_ref = str(cfg.get("eval.eval_base", "eval_base"))
@@ -607,6 +625,38 @@ class GanLoop:
                 ) from e
             if not self.task_brief:
                 self.log_event({"type": "task_brief_missing", "domain": self.domains[0]})
+
+        # -- per-domain issue-key scope (gan/framework/issue_keys.py) --------
+        # The vocabulary is partitioned by DOMAIN NAME (universal keys + the
+        # keys specific to this domain), and the evaluator is handed the
+        # filtered list WITH meanings -- the flat tool enum says nothing about
+        # applicability, which is how a label-less domain accumulated 22
+        # `policy.accept-bias` + 29 `design.contract-format` raises that no
+        # checker could ever settle. Resolution needs only the name; the
+        # contract is resolved for the instruction TEXT (it explains why the
+        # list looks like this). A domain with no key of its own is supported:
+        # the list is then exactly the universal set.
+        self.issue_domain: Optional[str] = self.domains[0] if self.domains else None
+        self.output_contract: Dict[str, Any] = {}
+        if self.issue_domain:
+            try:
+                self.output_contract = resolve_domain(
+                    load_registry(), self.issue_domain).get("output_contract") or {}
+            except Exception as e:  # noqa: BLE001 -- scope only, never the run
+                self.output_contract = {}
+                self.log_event({"type": "issue_scope_unresolved",
+                                "domain": self.issue_domain, "error": str(e)[:200]})
+        self.issue_keys_for_domain: tuple = issue_keys.keys_for_domain(
+            self.issue_domain, self.output_contract)
+        self.issue_glossary: str = issue_keys.prompt_block(
+            self.issue_domain, self.output_contract)
+        self.log_event({"type": "issue_scope",
+                        "domain": self.issue_domain,
+                        "kind": (self.output_contract or {}).get("kind"),
+                        "keys": len(self.issue_keys_for_domain),
+                        "universal": len(issue_keys.universal_keys()),
+                        "specific": list(issue_keys.domain_specific_keys(
+                            self.issue_domain))})
 
     # -- helpers -----------------------------------------------------------
     def _max_int_genid(self) -> int:
@@ -2866,6 +2916,65 @@ class GanLoop:
         cache[key] = verdict
         return verdict
 
+    def _generation_stop_facts(self, genid: Any) -> Optional[Dict[str, Any]]:
+        """What ENDED this generation's task session (``cost.truncation`` input).
+
+        The fact lives in the TASK CHILD's own trajectory (``agent/
+        llm_withtools._emit`` writes a ``<kind>`` record when the framework ends
+        the session early), archived by ``trajectory.collect`` as
+        ``trajectory/outer_<O>/<genid>/task.jsonl``. Reading it here -- in the
+        owning process, at the outer boundary -- is what lets ``cost.truncation``
+        ask about the BUDGET instead of about delivery coverage (docs/20 §6.16).
+
+        Returns ``{scanned, kinds, tool_calls, path}`` or ``None`` when no
+        archive exists for the generation (old runs, a failed collect): a
+        missing archive is UNDECIDABLE, never "the session ended on its own".
+
+        Advisory: unreadable/torn rows are skipped, never raised. One file per
+        generation, so the scan is bounded (a few hundred lines).
+        """
+        cache = getattr(self, "_stop_facts_by_genid", None)
+        if cache is None:
+            cache = {}
+            self._stop_facts_by_genid = cache
+        k = str(genid)
+        if k in cache:
+            return cache[k]
+        from gan.framework import issue_checks
+        info: Optional[Dict[str, Any]] = None
+        try:
+            pattern = os.path.join(paths.trajectory_root(self.output_dir),
+                                   "outer_*", k, "task.jsonl")
+            for path in sorted(glob.glob(pattern)):
+                kinds: List[str] = []
+                tool_calls: Optional[int] = None
+                try:
+                    with open(path, "r", encoding="utf-8", errors="replace") as f:
+                        for line in f:
+                            line = line.strip()
+                            if not line:
+                                continue
+                            try:
+                                rec = json.loads(line)
+                            except Exception:  # noqa: BLE001 -- torn row
+                                continue
+                            if not isinstance(rec, dict):
+                                continue
+                            kind = rec.get("kind")
+                            if kind == "tool_call":
+                                tool_calls = (tool_calls or 0) + 1
+                            elif kind in issue_checks.ALL_STOPS:
+                                kinds.append(str(kind))
+                except Exception:  # noqa: BLE001 -- unreadable archive
+                    continue
+                info = {"scanned": True, "kinds": kinds,
+                        "tool_calls": tool_calls, "path": path}
+                break
+        except Exception:  # noqa: BLE001 -- advisory input
+            info = None
+        cache[k] = info
+        return info
+
     def _issue_facts_cached(self, genid: Any) -> Optional[Dict[str, Any]]:
         """Measurable facts of one generation, cached for this outer boundary."""
         cache = getattr(self, "_issue_facts_by_genid", None)
@@ -2884,8 +2993,10 @@ class GanLoop:
         facts = issue_checks.generation_facts(node) if node is not None else None
         if facts is not None:
             # Loop-level facts (not node facts): the budget reference the
-            # cost.tokens checker divides by, and the outer's grant health.
+            # cost.tokens checker divides by, the outer's grant health, and the
+            # child trajectory's stop records (cost.truncation).
             facts["token_budget_per_gen"] = getattr(self, "token_budget_per_gen", None)
+            facts["stop"] = self._generation_stop_facts(genid)
             outer = None
             try:
                 outer = (node.meta or {}).get("outer_id")
@@ -2924,7 +3035,8 @@ class GanLoop:
                 for it in ((meta.get("feedback") or {}).get("issues") or []):
                     if isinstance(it, dict) and it.get("issue_key"):
                         obs.append({"key": str(it["issue_key"]), "kind": "raised",
-                                    "genid": str(g)})
+                                    "genid": str(g),
+                                    "issue_id": it.get("issue_id")})
                 # Self-admitted false reports (docs/20 §6). Read from eval.json,
                 # NOT from meta["feedback"]: a retracted issue was filtered out of
                 # the delivered list on purpose, and its withdrawal is exactly the
@@ -2932,7 +3044,8 @@ class GanLoop:
                 for it in self._read_eval_issues(g):
                     if it.get("retracted") and it.get("issue_key"):
                         obs.append({"key": str(it["issue_key"]),
-                                    "kind": "retracted", "genid": str(g)})
+                                    "kind": "retracted", "genid": str(g),
+                                    "issue_id": it.get("issue_id")})
                 pmap: Dict[str, str] = {}
                 parent = None
                 if node.parent_genid not in (None, ""):
@@ -2973,14 +3086,19 @@ class GanLoop:
                                 "claimed": claimed, "truth": truth,
                                 "unsupported": unsupported,
                                 "state_before": before, "state_after": after,
-                                "genid": str(g)})
+                                "genid": str(g),
+                                # The QUALIFIED per-round handle (g<genid>/i-N):
+                                # the audit trail can join a row back to eval.json
+                                # / the delivered issue without re-deriving it.
+                                "issue_id": v.get("issue_id")})
                 for rec in (meta.get("records") or []):
                     if isinstance(rec, dict) and rec.get("op") == "respond_issue":
                         key = pmap.get(str(rec.get("issue_id") or ""))
                         if key:
                             obs.append({"key": key, "kind": "stance",
                                         "stance": rec.get("response_kind"),
-                                        "genid": str(g)})
+                                        "genid": str(g),
+                                        "issue_id": rec.get("issue_id")})
             if not obs and not os.path.isfile(paths.issues_ledger_path(self.output_dir)):
                 # Nothing observed yet and no ledger to update: do not create an
                 # empty artifact (the ledger appears with the first real issue).
@@ -4728,6 +4846,11 @@ class GanLoop:
                             carried_over=([] if (text_feedback_off
                                                 or (parent_feedback or {}).get("issues"))
                                           else self._carried_over("evaluator")),
+                            # Per-domain key scope + the ONLY place a key's
+                            # meaning is delivered (gan/framework/issue_keys.py).
+                            issue_glossary=self.issue_glossary,
+                            issue_domain=self.issue_domain,
+                            issue_contract=self.output_contract,
                             **eval_cost_kwargs,
                         )
                 except code_repo.RepoIntegrityError:

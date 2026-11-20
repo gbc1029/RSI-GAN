@@ -32,9 +32,14 @@
 调用 `report_issue(issue_id, issue_key, description, severity, evidence, suggested_fix)` 记录。
 
 - `issue_id` 只是**本轮**的局部位次（框架会加上代际前缀），同一个缺陷换一轮就要换新位次。
-- `issue_key` 是**跨轮身份**，取自固定词表（见工具 schema 的 enum，如 `cost.tokens`、
-  `policy.accept-bias`、`access.grant-broken`）。**同一个缺陷重复上报时必须复用同一个
+- `issue_key` 是**跨轮身份**，取自固定词表。**同一个缺陷重复上报时必须复用同一个
   key**，否则跨 outer 的记忆会断掉；词表外的真实缺陷用 `other.new`。
+- **词表按域裁剪**：工具 schema 的 enum 是**全量封闭集**，并不都适用于本轮。本轮指令里
+  `## Issue keys` 一节列出**本域适用**的键及其含义（owner / 一句话语义 / 本域专属了哪些
+  键），**以那一节为准**。一个缺陷只挂一个 key（挑最具体的），不要同一件事挂多个；
+  填一个本域没有的 key 会被记成 `other.new` 并回告可用键，可用 `amend_issue` 当轮改回。
+  若该节说本域没有专属键，说明本域只有通用键（cost / process / harness / access / 设计面），
+  域形态类的缺陷如实写进 `other.new` 并说明是什么——不要硬套一个不存在的键。
 - 本轮内这条 issue 仍可修改：`amend_issue` 改 description/severity/evidence/suggested_fix
   （`issue_key` 仅当还是 `other.new` 时可改），`retract_issue` 在**交付给 planner 前**撤回
   一条你自己确认错误的发现（必须给理由，留审计）。上一轮的 issue 已冻结，只能 `judge_fix`；

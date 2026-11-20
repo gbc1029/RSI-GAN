@@ -52,15 +52,44 @@ counters and into ``outer_stats[<outer>]``, which is what
 raised about a defect that was ALREADY absent in the parent (the finding was not
 real); they are excluded from the ratio so a fabricated issue cannot buy a free
 "correct: not fixed" hit.
+
+Per-observation audit trail
+---------------------------
+``ledger.json`` is a DERIVED aggregate: it answers "how many verdicts hit" and
+nothing else. Before this trail existed, the per-issue evidence behind those
+counters -- which issue, what it claimed, what the checker saw on each side of
+the pair, and whether the raise was ``unsupported`` -- was computed in
+``loop._update_issue_ledger`` and then DISCARDED, so a run could report
+``verdict_unsupported=4`` with no way to say which four, or on what facts.
+
+``ckpt/issues/observations.jsonl`` (``paths.issues_observations_path``) is that
+evidence: one JSONL row per FOLDED observation, written under the same
+``WriterToken`` as the ledger. Rules:
+
+* **one row per observation actually folded** -- the trail is emitted from the
+  same validated list ``apply_round`` accumulates, so the two can never disagree
+  about what was folded;
+* **stable field set** (``_OBS_FIELDS``; absent value = ``null``) so an offline
+  reader never has to guess: ``seq`` / ``ts`` / ``outer`` / ``genid`` /
+  ``issue_id`` / ``key`` / ``kind`` / ``claimed`` / ``truth`` / ``unsupported``
+  / ``state_before`` / ``state_after`` / ``stance``;
+* **resume-safe by block replacement**: a re-folded outer replaces its OWN rows
+  (never appends a second copy) while other outers' rows are preserved;
+* **an empty fold never erases history**: ``apply_round`` with no valid
+  observation leaves the file untouched -- a resumed outer that found nothing
+  must not wipe the evidence it wrote before;
+* **no free text** -- structured facts only, exactly like the ledger.
 """
 from __future__ import annotations
 
 import json
 import os
+import time
 from typing import Any, Dict, Iterable, List, Optional
 
 from gan.framework import paths
-from gan.framework.issue_keys import (OWNER_FRAMEWORK, OTHER_KEY, owner_of)
+from gan.framework.issue_keys import (OWNER_FRAMEWORK, OTHER_KEY, is_retired,
+                                      owner_of)
 from gan.framework.ledger import guard_writer
 
 LEDGER_VERSION = 1
@@ -75,6 +104,13 @@ _KINDS = (_KIND_RAISED, _KIND_FIXED, _KIND_UNFIXED, _KIND_STANCE, _KIND_RETRACTE
 STATUS_OPEN = "open"
 STATUS_FIXED = "fixed"
 STATUS_NOT_ACTIONABLE = "not_actionable"
+
+#: Stable field set of one observation row (JSONL). Every row carries ALL of
+#: these keys (absent evidence is ``null``) so an offline reader never has to
+#: tell "field missing" from "field not applicable".
+_OBS_FIELDS = ("seq", "ts", "outer", "genid", "issue_id", "key", "kind",
+               "claimed", "truth", "unsupported", "state_before",
+               "state_after", "stance")
 
 _EMPTY: Dict[str, Any] = {"version": LEDGER_VERSION, "keys": {}}
 
@@ -104,6 +140,109 @@ def _save(output_dir: str, data: Dict[str, Any], writer: Any) -> None:
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
     os.replace(tmp, p)
+
+
+# -- per-observation audit trail ---------------------------------------------
+def _read_observation_rows(path: str) -> List[Dict[str, Any]]:
+    """Rows of the audit trail (a torn/foreign line is skipped, never fatal)."""
+    rows: List[Dict[str, Any]] = []
+    if not os.path.isfile(path):
+        return rows
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except Exception:  # noqa: BLE001 -- audit sink, skip the line
+                    continue
+                if isinstance(row, dict):
+                    rows.append(row)
+    except OSError:  # noqa: BLE001 -- an unreadable trail is an empty trail
+        return []
+    return rows
+
+
+def _obs_row(seq: int, ts: float, outer: Any, obs: Dict[str, Any]) -> Dict[str, Any]:
+    """One audit row: the folded observation, normalised to ``_OBS_FIELDS``."""
+    truth = obs.get("truth")
+    row = {
+        "seq": int(seq),
+        "ts": round(float(ts), 3),
+        "outer": outer,
+        "genid": (str(obs["genid"]) if obs.get("genid") is not None else None),
+        "issue_id": (str(obs["issue_id"]) if obs.get("issue_id") else None),
+        "key": str(obs.get("key") or ""),
+        "kind": str(obs.get("kind") or ""),
+        # ``claimed`` / ``truth`` exist only on judged observations; a verdict
+        # that the checker could NOT decide keeps ``truth: null`` and is still
+        # written -- "unverifiable" is evidence too, and dropping it would make
+        # the trail disagree with ``judged``.
+        "claimed": (bool(obs["claimed"]) if "claimed" in obs
+                    and obs.get("claimed") is not None else None),
+        "truth": (bool(truth) if isinstance(truth, bool) else None),
+        "unsupported": bool(obs.get("unsupported")),
+        "state_before": obs.get("state_before"),
+        "state_after": obs.get("state_after"),
+        "stance": (str(obs["stance"]) if obs.get("stance") else None),
+    }
+    return {k: row.get(k) for k in _OBS_FIELDS}
+
+
+def _log_observations(output_dir: str, *, outer: Any,
+                      observations: List[Dict[str, Any]], writer: Any) -> int:
+    """Append this outer's observations to the trail (block-replace per outer).
+
+    The outer's OWN rows are replaced rather than appended: a resumed/retried
+    outer folds its observations again, and a duplicate block would double-count
+    every audit query. Other outers' rows are preserved untouched, so ``seq``
+    stays monotonic across the run (it is the WRITE order; a replaced block moves
+    to the tail).
+
+    Returns the number of rows the file holds afterwards (0 when nothing was
+    written and no trail existed).
+    """
+    guard_writer(writer, "issue observations")
+    p = paths.issues_observations_path(output_dir)
+    if not observations:
+        # Nothing folded -> nothing to say. NEVER rewrite: an empty fold on a
+        # resumed outer must not erase the evidence written by the first pass.
+        return len(_read_observation_rows(p))
+    rows = [r for r in _read_observation_rows(p)
+            if str(r.get("outer")) != str(outer)]
+    seq = max((int(r.get("seq") or 0) for r in rows), default=0)
+    ts = time.time()
+    for obs in observations:
+        seq += 1
+        rows.append(_obs_row(seq, ts, outer, obs))
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    tmp = p + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        for row in rows:
+            f.write(json.dumps(row, ensure_ascii=False, sort_keys=False) + "\n")
+    os.replace(tmp, p)
+    return len(rows)
+
+
+def read_observations(output_dir: str, *, outer: Any = None, genid: Any = None,
+                      kind: Any = None) -> List[Dict[str, Any]]:
+    """Read the audit trail, optionally filtered (offline analysis / guards).
+
+    Filters are equality on the stringified values, so ``outer=1`` and
+    ``genid="g1/i-2"`` both work without the caller having to know the stored
+    type. An absent/foreign/torn file reads as an empty list -- this is evidence
+    recovery, never a hard gate.
+    """
+    rows = _read_observation_rows(paths.issues_observations_path(output_dir))
+    if outer is not None:
+        rows = [r for r in rows if str(r.get("outer")) == str(outer)]
+    if genid is not None:
+        rows = [r for r in rows if str(r.get("genid")) == str(genid)]
+    if kind is not None:
+        rows = [r for r in rows if str(r.get("kind")) == str(kind)]
+    return rows
 
 
 # -- accumulation ------------------------------------------------------------
@@ -211,6 +350,10 @@ def apply_round(output_dir: str, *, outer: Any, observations: Iterable[Dict[str,
     data = load(output_dir)
     keys = data.setdefault("keys", {})
     touched: List[str] = []
+    # The VALIDATED observations, in fold order: the audit trail is emitted from
+    # this very list (not from the caller's input), so "what the trail says" and
+    # "what the counters counted" are the same set by construction.
+    folded: List[Dict[str, Any]] = []
     # Per-outer truth accounting. Kept in the ledger (not in memory) so a
     # resumed run and an offline audit read the SAME numbers the supernode got.
     stats = {"verified": 0, "hits": 0, "unsupported": 0,
@@ -221,6 +364,7 @@ def apply_round(output_dir: str, *, outer: Any, observations: Iterable[Dict[str,
         key = str(obs.get("key") or "").strip()
         if not key or str(obs.get("kind") or "") not in _KINDS:
             continue
+        folded.append({**obs, "key": key})
         rec = keys.get(key)
         if not isinstance(rec, dict):
             rec = _blank(key)
@@ -253,6 +397,9 @@ def apply_round(output_dir: str, *, outer: Any, observations: Iterable[Dict[str,
         for f in ("verified", "hits", "unsupported", "judged"):
             stats[f] = max(int(stats[f]), int(prev.get(f) or 0))
     outer_stats[str(outer)] = stats
+    # Evidence BEFORE the aggregate: if the ledger write fails, the raw rows are
+    # already durable and the next fold reproduces the same counters.
+    _log_observations(output_dir, outer=outer, observations=folded, writer=writer)
     _save(output_dir, data, writer)
     return data
 
@@ -285,6 +432,12 @@ def carried_over(output_dir: str, *, limit: int = 6,
         # was never actually raised: carrying it would resurrect a withdrawn
         # finding as "still open" (docs/20 §6).
         if int(rec.get("raised") or 0) <= 0:
+            continue
+        # A RETIRED key is no longer reportable: it stays in the ledger as
+        # history, but carrying it would hand either role a defect whose route
+        # is gone (``calibration.*`` -- the framework measures it; the planner
+        # had no operator, the evaluator gets the numbers in its digest).
+        if is_retired(key):
             continue
         owner = owner_of(key)
         if audience == "planner" and owner == OWNER_FRAMEWORK:
@@ -326,7 +479,11 @@ def summary(output_dir: str) -> Dict[str, Any]:
         owner = owner_of(key)
         by_owner[owner] = by_owner.get(owner, 0) + 1
     return {"keys": len(keys), "by_status": by_status, "by_owner": by_owner,
-            "retracted": retracted}
+            "retracted": retracted,
+            # Rows in the per-observation audit trail (evidence behind the
+            # counters above); 0 for a run that predates the trail.
+            "observations": len(_read_observation_rows(
+                paths.issues_observations_path(output_dir)))}
 
 
 def not_actionable_keys(output_dir: str) -> List[str]:
@@ -360,5 +517,6 @@ def outer_verdict_stats(output_dir: str, outer: Any) -> Dict[str, Any]:
 __all__ = [
     "LEDGER_VERSION", "STATUS_OPEN", "STATUS_FIXED", "STATUS_NOT_ACTIONABLE",
     "apply_round", "carried_over", "load", "not_actionable_keys",
-    "outer_verdict_stats", "status_of", "summary", "OTHER_KEY",
+    "outer_verdict_stats", "read_observations", "status_of", "summary",
+    "OTHER_KEY",
 ]

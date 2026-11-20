@@ -14,6 +14,7 @@ from gan.design import load_seed
 from gan.framework.context import DesignContext, reset_design_context, set_design_context
 from gan.framework.context import PlanContext, reset_plan_context, set_plan_context
 from gan.framework import code_repo
+from gan.framework import issue_keys
 from gan.framework.receipt import render_receipt
 from gan.patch import build_patch_from_workspace, has_deep_write
 from gan.roles.base_role import Role, warn_dropped_workspace_edits
@@ -118,10 +119,29 @@ class Planner(Role):
                 f"{json.dumps(parent_summary, ensure_ascii=False, indent=2)[:4000]}\n```"
             )
         if evaluator_issues:
+            # `issue_key` is the cross-round identity; the planner must be able
+            # to READ what it means to answer it (owner + meaning), otherwise
+            # the stance is a guess. Meanings only -- no prescriptions: the
+            # delivered list may not carry a prescription, and neither may this.
+            seen_keys: List[str] = []
+            for it in evaluator_issues:
+                k = str((it or {}).get("issue_key") or "") if isinstance(it, dict) else ""
+                if k and k not in seen_keys:
+                    seen_keys.append(k)
+            meaning_block = ""
+            if seen_keys:
+                meaning_block = (
+                    "\nKeys in play (what each `issue_key` means; `owner` decides "
+                    "whether `out_of_scope` is legitimate -- a planner-owned key is "
+                    "yours to fix, a framework-owned one is not):\n"
+                    + "\n".join(
+                        f"- `{k}` ({issue_keys.owner_of(k)}): {issue_keys.meaning_of(k)}"
+                        for k in seen_keys))
             parts.append(
                 "\n## Evaluator issues to respond to\n"
                 "You MUST call `respond_issue(issue_id, accepted, response_kind, feedback)` with a structured `response_kind` (acted / acted_differently / out_of_scope / disputed / deferred) for EACH issue below."
-                "\n```json\n"
+                + meaning_block
+                + "\n```json\n"
                 f"{json.dumps(evaluator_issues, ensure_ascii=False, indent=2)[:4000]}\n```"
             )
         if parent_feedback and parent_feedback.get("diff_summary") is not None:
@@ -135,14 +155,18 @@ class Planner(Role):
             # collide), no description/suggested_fix (the old prescription was
             # written against an older design+code; the incumbent evaluator
             # re-detects the defect and re-prescribes it).
+            co_meanings = issue_keys.glossary_lines(
+                [it.get("issue_key") for it in carried_over if isinstance(it, dict)])
             parts.append(
                 "\n## Carried-over open issues from earlier outer generations "
                 "(context only -- NOT issues to respond to)\n"
                 "These defects were raised in a previous outer and are still open. "
                 "Do NOT call `respond_issue` for them and do not copy their older "
                 "prescriptions; use them to avoid re-trying a fix that already "
-                "failed. The evaluator re-detects and re-prescribes them itself.\n"
-                f"```json\n{json.dumps(carried_over, ensure_ascii=False, indent=2)[:1200]}\n```"
+                "failed. The evaluator re-detects and re-prescribes them itself."
+                + ("\nWhat those `issue_key`s mean:\n" + "\n".join(co_meanings)
+                   if co_meanings else "")
+                + f"\n```json\n{json.dumps(carried_over, ensure_ascii=False, indent=2)[:1200]}\n```"
             )
         if parent_predicted_score is not None or parent_benchmark_score is not None:
             parts.append(

@@ -83,6 +83,14 @@ class EvalContext:
     token_budget_exhausted: bool = False
     truncated: bool = False
 
+    # NOTE (instance-private, deliberately NOT dataclass fields):
+    # ``issue_domain`` / ``issue_contract`` are stamped by
+    # ``Evaluator.evaluate`` so the issue tools can apply the per-domain key
+    # scope (gan/framework/issue_keys.py). They stay OUT of the dataclass so
+    # ``dataclasses.asdict`` keeps them out of the IPC result and the
+    # ``role_process._validated_result`` exact-field-set check is untouched --
+    # the same ruling the blind-phase flags follow.
+
     def add_issue(self, issue: Dict[str, Any]) -> None:
         self.issues.append(issue)
 
@@ -151,7 +159,9 @@ class EvalContext:
                     applied[k] = v
                 continue
             if k == "issue_key":
-                from gan.framework.issue_keys import (normalize_issue_key,
+                from gan.framework.issue_keys import (is_applicable,
+                                                     keys_for_domain,
+                                                     normalize_issue_key,
                                                      validate_issue_key)
                 if str(it.get("issue_key")) != "other.new":
                     skipped.append(f"issue_key (only re-settable from 'other.new', "
@@ -160,6 +170,20 @@ class EvalContext:
                 err = validate_issue_key(v)
                 if err:
                     skipped.append(f"issue_key ({err})")
+                    continue
+                # Domain scope (gan/framework/issue_keys.py): re-keying is a
+                # DELIBERATE act, so a key that does not exist in this domain is
+                # REFUSED with a reason (the tool result names the applicable
+                # ones) rather than silently coerced back to the escape hatch.
+                # An UNSTAMPED context (no resolved domain) applies no gate, so
+                # a legacy/in-process session behaves exactly as before.
+                _domain = getattr(self, "issue_domain", None)
+                _contract = getattr(self, "issue_contract", None)
+                if _domain and not is_applicable(v, _domain, _contract):
+                    skipped.append(
+                        f"issue_key ('{str(v).strip()}' cannot be decided in "
+                        f"domain '{_domain}'; applicable: "
+                        f"{', '.join(keys_for_domain(_domain, _contract))})")
                     continue
                 applied["issue_key"] = normalize_issue_key(v)
                 continue

@@ -16,8 +16,8 @@ consequences, both measured on the 2026-10 pilot:
 The replacement asks one question PER ISSUE: was the defect the evaluator named
 actually gone in the child, and actually present in the parent? That truth comes
 from here -- a pure function of data the framework already records on the node
-(``report_summary``, ``toolset_report``, ``harness_rc``, ``cost_tokens``), never
-from a model's opinion.
+(``report_summary``, ``toolset_report``, ``harness_rc``, ``cost_tokens``) or in
+the archived task trajectory (its stop records), never from a model's opinion.
 
 The binding is by ``issue_key`` (the closed vocabulary in
 ``gan/framework/issue_keys.py``), NOT by a predicate the evaluator writes. That
@@ -63,7 +63,6 @@ DEFAULT_PARAMS: Dict[str, float] = {
     # about the POLICY (a balanced 2-sample run is all-accept by chance 25% of the
     # time, 1.6% at n=6). Set to 0 to disable.
     "constant_min_samples": 6,
-    "acc_tol": 0.05,          # overcorrection: "clearly worse than the parent"
 }
 
 _INFRA_REASONS = frozenset({
@@ -115,6 +114,11 @@ def generation_facts(node: Any) -> Dict[str, Any]:
         # the workspace, False = every grant verified readable, None = no grant
         # happened (or the audit predates the self-check) -> undecidable.
         "grant_unreadable": None,
+        # Stop records the TASK CHILD wrote into its own trajectory (stamped by
+        # the loop, which is the only owner of the archive): ``{scanned, kinds,
+        # tool_calls, path}``. ``None`` = no archive for this generation ->
+        # undecidable, never "the session ended normally".
+        "stop": None,
     }
 
 
@@ -150,12 +154,65 @@ def _chk_cost_tokens(facts: Dict[str, Any], p: Dict[str, float]) -> Check:
                  f"(limit {limit})")
 
 
+# Stop records the TASK child writes into its own trajectory when the framework
+# ends the session before the model was done (``agent/llm_withtools._emit``,
+# archived by ``trajectory.collect`` under ``outer_<O>/<genid>/task.jsonl``).
+# Only the CAP family decides ``cost.truncation``: both records name a budget
+# being exhausted, which is what the key says. ``tool_repeat_break`` is
+# deliberately NOT here -- it is a REPETITION breaker, i.e. the mechanical
+# definition of ``process.dead-end``, and counting it as truncation would alias
+# one key onto another key's fact (and it is the common one: 65 events across
+# 33 of 79 measured generations, while ``token_budget_stop`` fired 0 times).
+CAP_STOPS = ("token_budget_stop", "tool_budget_stop")
+ALL_STOPS = CAP_STOPS + ("tool_repeat_break",)
+
+
 def _chk_cost_truncation(facts: Dict[str, Any], p: Dict[str, float]) -> Check:
-    cov = facts["report_summary"].get("evaluated_coverage")
+    """Did a budget / tool-call CAP end this generation's task session?
+
+    The fact is the child trajectory's own stop record -- NOT the delivery
+    coverage, which the old criterion used and which measures something else
+    entirely (``evaluated_coverage < 1`` is now ``delivery.incomplete``,
+    docs/20 §6.16: the old rule called a fully-delivered-but-ungradeable run
+    "budget exhausted" and missed every real cap that still answered).
+
+    ``UNKNOWN`` when no trajectory was archived for the generation: a missing
+    archive is undecidable, never "the run ended on its own".
+    """
+    stop = facts.get("stop")
+    if not isinstance(stop, dict) or not stop.get("scanned"):
+        return _unknown("no archived task trajectory for this generation")
+    kinds = tuple(str(k) for k in (stop.get("kinds") or []))
+    hits = tuple(k for k in kinds if k in CAP_STOPS)
+    metric = {"stops": list(kinds), "tool_calls": stop.get("tool_calls")}
+    if hits:
+        return Check(STATE_PRESENT, metric,
+                     f"task session ended by a framework cap: {', '.join(hits)} "
+                     f"(tool_calls={stop.get('tool_calls')})")
+    return Check(STATE_ABSENT, metric,
+                 "task session ended on its own (no budget/tool-call cap record)")
+
+
+def _chk_delivery_incomplete(facts: Dict[str, Any], p: Dict[str, float]) -> Check:
+    """Did every question produce a GRADEABLE answer?
+
+    Reads ``evaluated_coverage`` (graded / questions_total) and reports the
+    explicit counts alongside it. ``sample_n_completed`` is a different caliber
+    (rows that came back at all) and is never compared against
+    ``sample_n_requested`` (the requested SAMPLE COUNT), so neither is used as
+    the denominator here -- the ratio is the only cross-caliber statement.
+    ``UNKNOWN`` when the report recorded neither.
+    """
+    rs = facts["report_summary"]
+    cov = rs.get("evaluated_coverage")
+    metric = {"requested": rs.get("questions_total"),
+              "completed": rs.get("sample_n_completed"),
+              "evaluated": rs.get("sample_n_evaluated")}
     if not isinstance(cov, (int, float)):
         return _unknown("no evaluated_coverage")
-    return _flag(float(cov) < 1.0, round(float(cov), 3),
-                 f"evaluated_coverage={cov} (some samples produced no usable prediction)")
+    return _flag(float(cov) < 1.0, metric,
+                 f"evaluated_coverage={cov} (some questions produced no "
+                 f"usable prediction)")
 
 
 def _chk_harness_infra(facts: Dict[str, Any], p: Dict[str, float]) -> Check:
@@ -249,68 +306,26 @@ def _chk_grant_broken(facts: Dict[str, Any], p: Dict[str, float]) -> Check:
                  else "every granted path was readable")
 
 
-# Pair checkers: the defect is only DEFINED for a (parent, child) pair, so a
-# single generation cannot decide it. ``policy.overcorrection`` is the first --
-# "the fix overshot and the decision rule inverted" is a statement about the
-# CHANGE plus the resulting state, not about either state alone.
-def _pair_overcorrection(parent: Dict[str, Any], child: Dict[str, Any],
-                         p: Dict[str, float]) -> Check:
-    """A fix that overshot: the decision rule inverted AND the step made it worse.
-
-    Measured case (the evaluator's own words, 2026-10 pilot): "the round-0 fix
-    added one-sided 'default to reject' heuristics ... on n=2 the outcome degraded
-    from 0.5 to 0.0, consistent with both decisions being inverted".
-
-    Two conditions, both required:
-
-    (a) **INVERTED** -- the child's accuracy dropped BELOW the accuracy of always
-        predicting the minority label: ``acc_C <= (1 - majority_share_C) - acc_tol``.
-        This is the signature of a decision rule that is anti-correlated with the
-        truth (an over-rejecting reviewer on an accept-heavy set, or the 0.5 ->
-        0.0 collapse above where every single decision was wrong). A merely
-        biased rule that still beats chance does NOT qualify -- that is
-        `policy.accept-bias`, a different key.
-    (b) **WORSE** -- ``acc_C < acc_P - acc_tol``: this transition, not some
-        earlier one, is what broke it.
-
-    Ground truth is read from EACH side's own `label_distribution.ground_truth`
-    (the question draw may differ), and both sides need ``min_samples`` -- at
-    n=2 the label shares are {0, 0.5, 1}, i.e. noise.
-    """
-    for side, f in (("parent", parent), ("child", child)):
-        too_few = _too_few(f, p)
-        if too_few is not None:
-            return _unknown(f"{side}: {too_few.detail}")
-    acc_tol = float(p.get("acc_tol", DEFAULT_PARAMS["acc_tol"]))
-
-    def _acc(f):
-        v = f["report_summary"].get("overall_accuracy")
-        return float(v) if isinstance(v, (int, float)) else None
-
-    def _majority(f):
-        gt = ((f["report_summary"].get("label_distribution") or {})
-              .get("ground_truth") or {})
-        vals = [float(v) for v in gt.values() if isinstance(v, (int, float))]
-        return max(vals) if vals else None
-
-    acc_p, acc_c = _acc(parent), _acc(child)
-    maj_c = _majority(child)
-    if acc_p is None or acc_c is None or maj_c is None:
-        return _unknown("no overall_accuracy / ground_truth distribution")
-    inverted_limit = (1.0 - maj_c) - acc_tol
-    inverted = acc_c < inverted_limit
-    worse = acc_c < acc_p - acc_tol
-    detail = (f"acc {acc_p:.3f} -> {acc_c:.3f} (tol {acc_tol}); "
-              f"inverted needs < {inverted_limit:.3f} given majority_share "
-              f"{maj_c:.2f}")
-    return Check(STATE_PRESENT if (inverted and worse) else STATE_ABSENT,
-                 {"inverted": inverted, "worse": worse}, detail)
-
-
+# Pair checkers: a defect that is only DEFINED for a (parent, child) pair, so a
+# single generation cannot decide it.
+#
+# NO key uses this today. ``policy.overcorrection`` was the only one and its
+# criterion was DELETED (docs/20 §6.15): it required a binary decision rule
+# (hence the old paper_review-only scope), it needed n>=10 on BOTH sides so the
+# measured n=2 runs never got a verdict, and ``pair_truth`` hard-codes the
+# parent state to PRESENT -- so ``unsupported`` could never fire and a
+# fabricated claim paid out a free "not fixed" hit.
+#
+# The branch is KEPT on purpose: a transition-defined defect cannot be
+# expressed by a single-generation checker, and it is pinned by a synthetic
+# entry in ``test_issue_vocabulary`` (K1-K4). BEFORE adding a real entry here,
+# fix those two defects: the parent state must be MEASURED, and a decidable
+# criterion needs paired question ids + ``accuracy_by_ground_truth`` projected
+# into ``report_summary`` (both blind-protocol sensitive -> they must also join
+# ``trajectory._SENSITIVE``).
 _PAIR_CHECKERS: Dict[str, Callable[[Dict[str, Any], Dict[str, Any],
-                                    Dict[str, float]], Check]] = {
-    "policy.overcorrection": _pair_overcorrection,
-}
+                                    Dict[str, float]], Check]] = {}
+
 
 _CHECKERS = {
     "cost.tokens": _chk_cost_tokens,
@@ -321,6 +336,7 @@ _CHECKERS = {
     "policy.accept-bias": lambda f, p: _bias(f, p, "accept"),
     "policy.reject-bias": lambda f, p: _bias(f, p, "reject"),
     "policy.constant-output": _chk_constant_output,
+    "delivery.incomplete": _chk_delivery_incomplete,
 }
 
 

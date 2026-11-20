@@ -25,16 +25,89 @@ slug:
 ``owner`` routes the key to whoever can actually act on it:
 
 * ``planner``   -- the design surface (prompt/config/components) can fix it.
-* ``evaluator`` -- the evaluator's own behaviour (calibration, issue quality).
+* ``evaluator`` -- the evaluator's own behaviour (issue quality). NO live key
+  uses this owner any more: the two ``calibration.*`` keys were retired (see
+  "Retired keys" below), so the value survives only as the former owner of
+  those rows.
 * ``framework`` -- a harness/access/session defect. The planner CANNOT fix
   these; routing them to it burns ``respond_issue`` budget and produces
   ``out_of_scope`` stances (observed verbatim in A6: "根源在文件访问/路径解析层，
   非 planner 的 prompt/config 算子可直接修复"). Framework-owned keys are
   recorded in the ledger but never carried into the planner's context.
+
+Retired keys -- removed from the set, still legible in history
+--------------------------------------------------------------
+A key is retired when the FRAMEWORK measures the thing itself, so the issue
+channel was only asking a role to restate it. ``calibration.{under,over}-
+prediction`` is the first case: the claim is about the evaluator's blind
+estimate, and the evaluator already receives the numbers (the digest's
+blind-vs-actual line) while ``fitness_e`` consumes ``calibration_error``
+(``-w1 * z(calibration_error)``). The key could not be acted on (owner=evaluator
+-> the planner has no operator) and had no checker, so its whole effect was one
+mandatory ``respond_issue`` plus a ``declined`` stance.
+
+Retirement is NOT deletion: ``RETIRED_KEYS`` keeps the name (and the former
+owner) so that ``eval.json`` / ``ledger.json`` of older runs fold UNCHANGED
+instead of decaying into ``other.new`` (which would corrupt the one signal a
+human reads when deciding whether the vocabulary needs an entry). A retired key
+is never offered by the tool enum, never validated in, never delivered
+(``loop._delivered_issues``), never carried (``issue_ledger.carried_over``) and
+never judged; it only remains countable.
+
+
+Domain scope -- WHICH keys exist for THIS run
+---------------------------------------------
+A closed vocabulary is only useful to the agent that must pick from it, so the
+key set is partitioned by DOMAIN, not handed over as one flat list. The reason
+is measured, not aesthetic: on a polyglot-only corpus (79 runs / 243 issues) the
+two most-misused keys were ``policy.accept-bias`` (22 raises) and
+``design.contract-format`` (29 raises) -- both make a claim whose FACT does not
+exist outside a label-valued domain (polyglot declares no ``output_contract``, so
+``contract_ok`` is ``None`` and ``label_distribution`` is ``None``). The
+evaluator, given only bare key NAMES and no per-domain filter, filed every
+"the answer is wrong / has the wrong shape" complaint under the nearest
+label-shaped key. Both were therefore permanently unverifiable there.
+
+Each key therefore declares a SCOPE -- the domains in which it names a defect
+the framework can OBSERVE:
+
+  ``any``            -- every domain (cost / process / harness / access /
+                        design surface / a judgement about a previous fix
+                        overshooting / the escape hatch).
+  ``domain=<name>``  -- one concrete, registered domain. A key may list several.
+                        There is NO capability-class tag (no "all label domains"):
+                        the four label domains do not share a label vocabulary
+                        (accept|reject, model_a|model_b, four ordinal levels,
+                        0-7), they do not share a checkable fact (paper_review's
+                        ``contract_ok`` is computed AFTER the lenient verdict
+                        parse, the others before), and a class tag quietly
+                        re-applies one domain's key to another's defect. Listing
+                        the domains by name is more verbose and more honest.
+
+**A domain may legitimately have ZERO domain-specific keys** (``imo_proof`` and
+both ``balrog_*`` today: only cost / process / harness / access / design-surface
+facts exist there). That is a supported outcome, not a gap to fill: the
+evaluator is told so, and a domain-shaped defect with no key goes to
+``other.new`` (which is exactly the signal that the vocabulary needs an entry).
+
+A key with NO domain at all would be an unreachable defect class, so the test
+suite asserts every key resolves somewhere. Resolution needs only the domain
+NAME (never the config), so a missing/renamed ``output_contract`` can no longer
+widen or narrow the vocabulary; ``contract`` is accepted for the instruction
+text (it explains WHY the list looks like this), not for matching.
+
+The three consumers of the scope are: the evaluator's instruction block
+(``prompt_block``, the only place it can learn what a key MEANS), the ingest
+gate in ``report_issue`` / ``amend_issue`` (an out-of-domain key is recorded as
+``other.new`` with an instructive message instead of being silently accepted or
+dropped), and the planner's ``Keys in play`` glossary (meanings only, for the
+keys it must respond to). ``validate_issue_key`` stays domain-BLIND on purpose:
+it guards the closed set, and a resumed run must be able to fold history written
+under a domain whose scope has since changed.
 """
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 # ``other.new`` is the documented escape hatch: a real defect the vocabulary
 # does not cover yet. It is a key like any other (so the ledger still counts
@@ -47,63 +120,224 @@ OWNER_PLANNER = "planner"
 OWNER_EVALUATOR = "evaluator"
 OWNER_FRAMEWORK = "framework"
 
-# key -> (owner, one-line meaning). Order is the prompt rendering order.
-ISSUE_KEYS: Dict[str, Tuple[str, str]] = {
+# -- scope tags -------------------------------------------------------------
+SCOPE_ANY = "any"
+_DOMAIN_PREFIX = "domain="
+
+
+def _d(name: str) -> str:
+    """``domain=<name>`` (the only domain tag form; see the module docstring)."""
+    return _DOMAIN_PREFIX + name
+
+
+# key -> (owner, one-line meaning, scope tags). Order is the prompt rendering
+# order. The meaning is what the agent is shown -- keep it short, factual and
+# free of prescriptions (``carried_over`` deliberately carries no fix).
+#
+# Scope adjudication (2026-11-13): "is this defect OBSERVABLE here, not
+# mechanically checked here". A key whose CHECKER is domain-limited (e.g.
+# ``policy.constant-output`` reads ``label_distribution``) stays universal --
+# the checker answers UNKNOWN elsewhere, which is the honest three-state
+# result, and the defect class itself (identical output for every sample) is
+# real in every domain.
+ISSUE_KEYS: Dict[str, Tuple[str, str, Tuple[str, ...]]] = {
     # -- cost / process efficiency -----------------------------------------
     "cost.tokens": (OWNER_PLANNER,
-                    "token spend far above what the task needs"),
+                    "token spend far above what the task needs",
+                    (SCOPE_ANY,)),
     "cost.truncation": (OWNER_PLANNER,
-                        "budget/tool-call cap exhausted, run cut off mid-work"),
+                        "budget/tool-call cap exhausted, run cut off mid-work",
+                        (SCOPE_ANY,)),
     "process.dead-end": (OWNER_PLANNER,
-                         "repeated calls / loops never backtracked"),
+                         "repeated calls / loops never backtracked",
+                         (SCOPE_ANY,)),
     "process.observability": (OWNER_FRAMEWORK,
-                              "evaluator cannot see the task's turns/tool calls"),
+                              "evaluator cannot see the task's turns/tool calls",
+                              (SCOPE_ANY,)),
     # -- task decision quality ---------------------------------------------
+    # accept/reject is ONE domain's label vocabulary (paper_review). "Always
+    # says model_a" (search_arena) is a POSITION bias, not leniency, and the
+    # four-level/0-7 domains have no accept at all: reusing these keys there
+    # produced 22 measured raises whose fact could not exist.
     "policy.accept-bias": (OWNER_PLANNER,
-                           "predictions skew to the accept label"),
+                           "predictions skew to the accept label",
+                           (_d("paper_review"),)),
     "policy.reject-bias": (OWNER_PLANNER,
-                           "predictions skew to the reject label"),
+                           "predictions skew to the reject label",
+                           (_d("paper_review"),)),
+    # UNIVERSAL: "the same output for every sample" is observable everywhere
+    # (identical label, identical diff, identical proof). The shipped checker
+    # reads ``label_distribution`` -> UNKNOWN outside a label domain; that is
+    # the checker's limit, not the key's scope.
     "policy.constant-output": (OWNER_PLANNER,
-                               "the same label/logic applied to every sample"),
+                               "the same label/logic applied to every sample",
+                               (SCOPE_ANY,)),
+    # "explicit reject signals present yet not acted on" is stated in
+    # accept/reject terms => the same single domain. Retirement candidate: it
+    # has no checker, it is a claim about the input's CONTENT, and all 4
+    # measured uses were re-spellings of constant-output / accept-bias.
     "policy.under-discrimination": (OWNER_PLANNER,
-                                    "explicit reject signals present yet not acted on"),
+                                    "explicit reject signals present yet not acted on",
+                                    (_d("paper_review"),)),
+    # UNIVERSAL, judgement-only. "A fix overshot the failure it was written for
+    # and now breaks what used to pass" is a REGRESSION claim, not a label
+    # claim: it is observable in every domain (a hardcoded polyglot special
+    # case, a "default to reject" heuristic on lenient reviews, a proof-format
+    # rule that rejects short-but-valid proofs). The old scope (paper_review)
+    # came from the CHECKER's wording -- "the decision rule inverted" -- which
+    # needs a binary decision rule; that checker is gone (docs/20 §6.15).
+    # No checker ships for it, so it is settled by the evaluator's judgement
+    # alone and never contributes `verified` (the honest three-state answer,
+    # same as any other unchecked key).
+    # Boundary vs ``generalization.overfit`` (also about fitting too tightly):
+    # THAT key says "the gain did not generalize past the sample draw" (a
+    # measurement claim); THIS one says "a previously passing case now fails"
+    # (a behavioural regression). The wording carries the difference.
     "policy.overcorrection": (OWNER_PLANNER,
-                              "a fix overshot and inverted the decision"),
+                              "a fix overshot (over-fit the reported failure) and "
+                              "now breaks cases that used to pass",
+                              (SCOPE_ANY,)),
     # -- design / assembly -------------------------------------------------
     "design.toolset-mismatch": (OWNER_PLANNER,
-                                "assembled tools do not serve this task"),
+                                "assembled tools do not serve this task",
+                                (SCOPE_ANY,)),
     "design.prompt-ineffective": (OWNER_PLANNER,
-                                  "prompt/knowledge edit produced no behaviour change"),
+                                  "prompt/knowledge edit produced no behaviour change",
+                                  (SCOPE_ANY,)),
+    # The DEFECT CLASS is general ("the answer is not in the declared output
+    # form"), but the only fact that decides it is ``contract_ok``, which
+    # exists exactly where a domain declares a LABEL contract. Listing the four
+    # such domains by name (instead of a "label" class tag) keeps a future
+    # label domain from inheriting a key whose fact it may not produce; the
+    # patch-delivery domain gets its own key below.
     "design.contract-format": (OWNER_PLANNER,
-                               "output contract violated (prose instead of the label)"),
-    # -- evaluator's own behaviour -----------------------------------------
-    "calibration.under-prediction": (OWNER_EVALUATOR,
-                                     "blind score systematically below actual"),
-    "calibration.over-prediction": (OWNER_EVALUATOR,
-                                    "blind score systematically above actual"),
+                               "output contract violated (prose instead of the label)",
+                               (_d("paper_review"), _d("search_arena"),
+                                _d("imo_grading"), _d("imo_proof_grading"))),
+    # The patch-delivery domain spells the same defect differently: its
+    # deliverable is a workspace diff, so "the answer is not the required
+    # artifact form" has no label to point at. Giving it its own key is what
+    # lets ``design.contract-format`` be domain-listed without leaving the
+    # polyglot traffic (29/187 measured raises) with nowhere to go.
+    "delivery.contract-violation": (OWNER_PLANNER,
+                                    "the submission is not the required artifact "
+                                    "form (prose / missing diff where a patch is required)",
+                                    (_d("polyglot"),)),
+    # The OTHER half of the delivery family, and a DIFFERENT fact: not "the form
+    # is wrong" but "some questions produced nothing gradeable at all". UNIVERSAL
+    # -- the reporting layer stamps ``questions_total`` / ``sample_n_completed``
+    # in every domain, so the fact is observable wherever it happens. Split OUT
+    # of ``cost.truncation`` (docs/20 §6.16) because delivery and budget are
+    # INDEPENDENT facts: a run can be capped and still answer everything, and a
+    # run can lose rows with no cap at all (measured: ``evo`` g5/g6 and
+    # ``split9`` g5 delivered every row yet graded nothing, and were recorded as
+    # "budget cap exhausted" by the old criterion).
+    "delivery.incomplete": (OWNER_PLANNER,
+                            "some questions produced no gradeable answer "
+                            "(coverage below 1)",
+                            (SCOPE_ANY,)),
+    # -- NOT here: calibration.* -------------------------------------------
+    # SEE ``RETIRED_KEYS`` below. `calibration.{under,over}-prediction` were
+    # removed from the closed set: the claim is about the EVALUATOR's blind
+    # estimate, the framework already measures it (`evaluator_stats.bias` /
+    # `calibration_error`, consumed by `fitness_e`'s ``-w1*z(calibration_error)``
+    # term and stated to the evaluator in every feedback digest), nobody can act
+    # on the key (owner=evaluator -> the planner has no operator; the evaluator
+    # gets the numbers directly), and it has no checker -- so the only thing the
+    # key produced was a mandatory `respond_issue` plus an `out_of_scope` stance
+    # that the ledger counted as ``declined`` (17 raises in the measured corpus,
+    # 0 of them ever verifiable).
     "generalization.overfit": (OWNER_PLANNER,
-                               "improvement fits the sample draw, not the task"),
+                               "improvement fits the sample draw, not the task",
+                               (SCOPE_ANY,)),
     # -- framework-side ----------------------------------------------------
     "access.grant-broken": (OWNER_FRAMEWORK,
-                            "a granted source path is not readable in the workspace"),
+                            "a granted source path is not readable in the workspace",
+                            (SCOPE_ANY,)),
     "harness.infra": (OWNER_FRAMEWORK,
-                      "gating/path/seat failure in the harness itself"),
+                      "gating/path/seat failure in the harness itself",
+                      (SCOPE_ANY,)),
     OTHER_KEY: (OWNER_PLANNER,
-                "a real defect outside this vocabulary (log it: the set needs an entry)"),
+                "a real defect outside this vocabulary (log it: the set needs an entry)",
+                (SCOPE_ANY,)),
 }
 
 KEY_NAMES: Tuple[str, ...] = tuple(ISSUE_KEYS)
 MAX_KEY_CHARS = 40
 
+# -- retired keys (removed from the closed set, still legible in history) ----
+# A retired key is NOT a key: it is never offered, validated-in, delivered,
+# carried or judged. It exists for exactly one reason -- ``eval.json`` /
+# ``ckpt/issues/ledger.json`` of older runs contain it, and the ledger folds
+# the stored key VERBATIM, so history keeps its own name instead of being
+# rewritten into ``other.new`` (which would corrupt the escape hatch's count,
+# the one signal a human reads when deciding whether the vocabulary needs an
+# entry). ``owner_of`` keeps answering with the FORMER owner so an old ledger's
+# ``by_owner`` / carried-over bookkeeping does not silently shift.
+#
+# Retiring = "the framework measures this itself, and the issue channel was only
+# asking a role to restate it". Do not retire a key whose fact no one measures.
+RETIRED_KEYS: Dict[str, Tuple[str, str]] = {
+    # owner, where the signal lives now
+    "calibration.under-prediction":
+        (OWNER_EVALUATOR,
+         "measured by the framework: evaluator_stats.bias / calibration_error "
+         "(fitness_e term) + the feedback digest's blind-vs-actual line"),
+    "calibration.over-prediction":
+        (OWNER_EVALUATOR,
+         "measured by the framework: evaluator_stats.bias / calibration_error "
+         "(fitness_e term) + the feedback digest's blind-vs-actual line"),
+}
+RETIRED_KEY_NAMES: Tuple[str, ...] = tuple(RETIRED_KEYS)
 
+
+def is_retired(key: object) -> bool:
+    return str(key or "").strip() in RETIRED_KEYS
+
+
+def retired_reason(key: object) -> str:
+    """Where a retired key's signal went ("" for a live/unknown key)."""
+    entry = RETIRED_KEYS.get(str(key or "").strip())
+    return entry[1] if entry else ""
+
+
+# ---------------------------------------------------------------------------
+# identity (domain-blind)
+# ---------------------------------------------------------------------------
 def owner_of(key: object) -> str:
-    """Who can act on ``key`` (``framework`` for unknown keys: never the planner)."""
+    """Who can act on ``key`` (``framework`` for unknown keys: never the planner).
+
+    A RETIRED key answers with its FORMER owner: the ledger of an older run is
+    read back through this function (``carried_over`` / ``summary``), and
+    shifting an old row's owner would silently rewrite history.
+    """
+    k = str(key or "").strip()
+    entry = ISSUE_KEYS.get(k)
+    if entry:
+        return entry[0]
+    retired = RETIRED_KEYS.get(k)
+    return retired[0] if retired else OWNER_FRAMEWORK
+
+
+def meaning_of(key: object) -> str:
+    """The one-line meaning shown to the agents ("" when the key is unknown)."""
     entry = ISSUE_KEYS.get(str(key or "").strip())
-    return entry[0] if entry else OWNER_FRAMEWORK
+    return entry[1] if entry else ""
+
+
+def scopes_of(key: object) -> Tuple[str, ...]:
+    entry = ISSUE_KEYS.get(str(key or "").strip())
+    return tuple(entry[2]) if entry else ()
 
 
 def validate_issue_key(key: object) -> Optional[str]:
-    """Return an error string for an illegal key, else ``None``."""
+    """Return an error string for an illegal key, else ``None``.
+
+    Domain-BLIND by design (see the module docstring): this guards the closed
+    SET. Whether the key applies to the current domain is a separate question
+    (``is_applicable``) asked at ingest time, so a resumed run can always fold
+    history that was written under a different scope.
+    """
     if not isinstance(key, str):
         return f"issue_key must be a string (got {type(key).__name__})"
     k = key.strip()
@@ -111,6 +345,13 @@ def validate_issue_key(key: object) -> Optional[str]:
         return "issue_key is required"
     if len(k) > MAX_KEY_CHARS:
         return f"issue_key exceeds {MAX_KEY_CHARS} chars (got {len(k)})"
+    if k in RETIRED_KEYS:
+        # Named explicitly instead of "not in the vocabulary": an agent resuming
+        # an older tree (or re-reading an old issue list) should learn WHERE the
+        # signal went, otherwise it re-invents it under `other.new`.
+        return (f"issue_key '{k}' is RETIRED -- {RETIRED_KEYS[k][1]}; it is no "
+                f"longer a way to report anything. Pick one of: "
+                f"{', '.join(KEY_NAMES)}")
     if k not in ISSUE_KEYS:
         return (f"issue_key '{k}' is not in the vocabulary; pick one of: "
                 f"{', '.join(KEY_NAMES)}")
@@ -126,15 +367,194 @@ def normalize_issue_key(key: object) -> str:
     return key.strip() if validate_issue_key(key) is None else OTHER_KEY
 
 
-def vocabulary_lines(owners: Optional[Tuple[str, ...]] = None) -> List[str]:
-    """``- key (owner): meaning`` lines, optionally filtered by owner."""
+# ---------------------------------------------------------------------------
+# domain scope
+# ---------------------------------------------------------------------------
+def domain_context(domain: Optional[str] = None,
+                   contract: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """The domain facts used for (a) matching and (b) the instruction note.
+
+    Only ``domain`` participates in matching; ``contract`` is carried so the
+    rendered note can explain the shape of the list (label vocabulary vs none).
+    """
+    contract = contract if isinstance(contract, dict) else {}
+    raw = contract.get("allowed_labels") or ()
+    labels = sorted({str(x).strip().lower() for x in raw if str(x).strip()})
+    kind = contract.get("kind")
+    return {
+        "domain": (str(domain).strip().lower() or None) if domain else None,
+        "kind": (str(kind).strip().lower() or None) if isinstance(kind, str) else None,
+        "labels": tuple(labels),
+    }
+
+
+def _scope_matches(scope: Iterable[str], ctx: Dict[str, Any]) -> bool:
+    """True when any tag in ``scope`` resolves against ``ctx`` (fail-closed)."""
+    for tag in scope or ():
+        tag = str(tag or "").strip().lower()
+        if not tag:
+            continue
+        if tag == SCOPE_ANY:
+            return True
+        if tag.startswith(_DOMAIN_PREFIX):
+            name = tag[len(_DOMAIN_PREFIX):].strip()
+            if name and name == ctx.get("domain"):
+                return True
+    return False
+
+
+def universal_keys() -> Tuple[str, ...]:
+    """Keys that apply to every domain (the base set of any resolved list)."""
+    return tuple(k for k, e in ISSUE_KEYS.items() if SCOPE_ANY in e[2])
+
+
+def domain_specific_keys(domain: Optional[str] = None) -> Tuple[str, ...]:
+    """Keys narrowed to concrete domains (empty for a domain that has none)."""
+    return tuple(k for k in KEY_NAMES if SCOPE_ANY not in scopes_of(k)
+                 and k in keys_for_domain(domain))
+
+
+def keys_for_domain(domain: Optional[str] = None,
+                    contract: Optional[Dict[str, Any]] = None) -> Tuple[str, ...]:
+    """The keys nameable in ``domain``: the universal set + its own keys.
+
+    Resolution uses the domain NAME only, so a missing/renamed
+    ``output_contract`` cannot change the vocabulary. ``domain=None`` (no domain
+    declared -- unit-test loops) yields the universal set: a domain-specific key
+    needs a domain to be specific TO.
+
+    A registered domain with no domain-specific key is a supported outcome (see
+    the module docstring) -- the list is then exactly ``universal_keys()``.
+    """
+    ctx = domain_context(domain, contract)
+    if ctx["domain"] is None:
+        return universal_keys()
+    return tuple(k for k, entry in ISSUE_KEYS.items()
+                 if _scope_matches(entry[2], ctx))
+
+
+def is_applicable(key: object, domain: Optional[str] = None,
+                  contract: Optional[Dict[str, Any]] = None) -> bool:
+    return str(key or "").strip() in keys_for_domain(domain, contract)
+
+
+def coerce_for_domain(key: object, domain: Optional[str],
+                      contract: Optional[Dict[str, Any]] = None) -> Tuple[str, str]:
+    """``(key_to_record, note)`` -- an out-of-domain key lands under the hatch.
+
+    Returns the key unchanged with an empty note when it applies, when the key
+    is already the hatch, or when no domain is supplied at all. Otherwise the
+    defect is still RECORDED (as ``other.new``) and the note names the keys that
+    would have applied: dropping or silently refusing a real finding is the one
+    thing this module must never do.
+
+    A ``domain`` of ``None`` is "no domain was declared for this session" -- the
+    callers (``report_issue`` / ``amend_issue``) skip the gate entirely in that
+    case, so a run without a resolved domain (or a context from an older code
+    tree) behaves exactly as it did before the gate existed.
+    """
+    k = str(key or "").strip()
+    if not k or k == OTHER_KEY or not domain:
+        return (k or OTHER_KEY), ""
+    allowed = keys_for_domain(domain, contract)
+    if k in allowed:
+        return k, ""
+    return OTHER_KEY, (
+        f"issue_key '{k}' cannot be decided in domain '{domain}'; recorded as "
+        f"'{OTHER_KEY}'. Applicable keys: {', '.join(allowed)}")
+
+
+# ---------------------------------------------------------------------------
+# rendering (the ONLY place an agent sees a meaning)
+# ---------------------------------------------------------------------------
+def vocabulary_lines(owners: Optional[Tuple[str, ...]] = None,
+                     domain: Optional[str] = None,
+                     contract: Optional[Dict[str, Any]] = None,
+                     keys: Optional[Iterable[str]] = None) -> List[str]:
+    """``- key (owner): meaning`` lines, filtered by owner / domain / explicit set."""
+    allow = set(keys_for_domain(domain, contract)) if keys is None else set(keys)
     out: List[str] = []
-    for key, (owner, meaning) in ISSUE_KEYS.items():
+    for key, (owner, meaning, _scope) in ISSUE_KEYS.items():
         if owners is not None and owner not in owners:
+            continue
+        if key not in allow:
             continue
         out.append(f"- `{key}` ({owner}): {meaning}")
     return out
 
 
-def vocabulary_text(owners: Optional[Tuple[str, ...]] = None) -> str:
-    return "\n".join(vocabulary_lines(owners))
+def vocabulary_text(owners: Optional[Tuple[str, ...]] = None,
+                    domain: Optional[str] = None,
+                    contract: Optional[Dict[str, Any]] = None,
+                    keys: Optional[Iterable[str]] = None) -> str:
+    return "\n".join(vocabulary_lines(owners, domain=domain, contract=contract,
+                                      keys=keys))
+
+
+def glossary_lines(keys: Iterable[str]) -> List[str]:
+    """Meanings for the keys actually IN PLAY (planner side, deduped, ordered)."""
+    seen = set()
+    out: List[str] = []
+    for raw in keys or ():
+        k = str(raw or "").strip()
+        if not k or k in seen:
+            continue
+        seen.add(k)
+        meaning = meaning_of(k)
+        out.append(f"- `{k}`: {meaning}" if meaning
+                   else f"- `{k}`: (not in the vocabulary)")
+    return out
+
+
+def _domain_note(domain: Optional[str], ctx: Dict[str, Any],
+                 keys: Tuple[str, ...]) -> str:
+    """One sentence on WHY the list looks like this (the agent cannot see scopes)."""
+    specific = [k for k in keys if SCOPE_ANY not in scopes_of(k)]
+    if ctx.get("domain") is None:
+        return ("No task domain is declared for this run, so only the universal "
+                "keys are listed.")
+    if not specific:
+        return (f"No key is specific to `{ctx['domain']}`: every key below is "
+                "universal (cost / process / harness / access / design surface). "
+                "A defect this vocabulary shapes around another domain (for "
+                f"example the answer's form) is not covered here -- use "
+                f"`{OTHER_KEY}` and say what it is.")
+    head = (f"`{ctx['domain']}` adds {len(specific)} domain-specific key(s) to the "
+            f"universal set: {', '.join(f'`{k}`' for k in specific)}.")
+    if ctx.get("kind") == "label":
+        labels = ctx.get("labels") or ()
+        if labels:
+            head += (" Its label vocabulary is "
+                     + ", ".join(f"`{x}`" for x in labels) + ".")
+    elif ctx.get("kind"):
+        head += (f" It declares `{ctx['kind']}` output (no label vocabulary), which "
+                 "is why no label-based key appears above.")
+    return head
+
+
+def prompt_block(domain: Optional[str] = None,
+                 contract: Optional[Dict[str, Any]] = None) -> str:
+    """The evaluator's authoritative, domain-filtered vocabulary block.
+
+    Every finding needs exactly one key; the block is the only place the agent
+    is told what a key MEANS and whether it applies here at all.
+    """
+    keys = keys_for_domain(domain, contract)
+    ctx = domain_context(domain, contract)
+    head = ("\n## Issue keys (closed vocabulary -- authoritative for THIS domain)\n"
+            "File each finding against exactly ONE key below. Re-raise an unfixed "
+            "defect with the SAME key even when the wording differs, and never file "
+            "one defect under several keys (pick the most specific one). "
+            f"`{OTHER_KEY}` is the ONLY escape hatch: use it for a real defect this "
+            "list does not cover (a recurring one is how the vocabulary learns it "
+            "needs an entry), not for a defect one of these keys already names.\n"
+            "`owner` says who could act: `planner` = a task-agent design change can "
+            "fix it; `framework` = it CANNOT (report it, expect no planner fix); "
+            "`evaluator` = your own behaviour.")
+    note = _domain_note(domain, ctx, keys)
+    if note:
+        head += "\n" + note
+    body = "\n".join(vocabulary_lines(domain=domain, contract=contract))
+    if not body:
+        body = f"- `{OTHER_KEY}` (planner): a real defect outside this vocabulary"
+    return head + "\n" + body

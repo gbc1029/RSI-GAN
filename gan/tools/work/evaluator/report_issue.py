@@ -5,7 +5,8 @@ revises its reporting fields, `retract_issue` withdraws it before delivery. Both
 refuse a previous round's issue, which is frozen and only supports `judge_fix`.
 """
 from gan.framework.context import get_eval_context
-from gan.framework.issue_keys import KEY_NAMES, normalize_issue_key, validate_issue_key
+from gan.framework.issue_keys import (KEY_NAMES, coerce_for_domain,
+                                      normalize_issue_key, validate_issue_key)
 
 # Soft constraint by design: evidence is a POINTER,
 # not an argument -- the issue list rides json-sums directly into the planner's
@@ -47,7 +48,11 @@ def tool_info():
                     "enum": list(KEY_NAMES),
                     "description": "Which DEFECT this is, from the fixed vocabulary. "
                                    "Reuse the same key when re-raising a defect that "
-                                   "is still unfixed, even if the wording differs.",
+                                   "is still unfixed, even if the wording differs. "
+                                   "This enum is the WHOLE closed set; the subset that "
+                                   "applies to the current domain (with each key's "
+                                   "meaning) is listed in your instruction -- only "
+                                   "those are decidable here.",
                 },
                 "description": {"type": "string"},
                 "severity": {"type": "string", "enum": ["low", "medium", "high"]},
@@ -73,6 +78,17 @@ def tool_function(issue_id, description, severity="medium", evidence="",
         # Recorded under the escape hatch instead of dropping the finding: a
         # mistyped key must not lose the defect, and the loop logs other.new.
         issue_key = normalize_issue_key(issue_key)
+        note = f" (key normalized to '{issue_key}': {err})"
+    else:
+        # Domain gate (gan/framework/issue_keys.py): a key whose FACT does not
+        # exist in this domain is not decidable, but the finding is still REAL,
+        # so it is recorded under `other.new` with the applicable keys named --
+        # `amend_issue` can then move it onto the right key in the same round.
+        issue_key, note = coerce_for_domain(
+            issue_key,
+            getattr(ctx, "issue_domain", None),
+            getattr(ctx, "issue_contract", None))
+        note = f" ({note})" if note else ""
     ctx.add_issue({
         "issue_id": issue_id,
         "issue_key": issue_key,
@@ -81,7 +97,6 @@ def tool_function(issue_id, description, severity="medium", evidence="",
         "evidence": clip_evidence(evidence),
         "suggested_fix": suggested_fix,
     })
-    note = f" (key normalized to '{issue_key}': {err})" if err else ""
     return f"issue '{issue_id}' recorded{note}"
 
 

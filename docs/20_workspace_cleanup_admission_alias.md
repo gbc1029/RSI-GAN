@@ -513,7 +513,7 @@ scripts/local/test_frozen.py              PASSED
    | key | 需要的事实 | 判据方向 | 优先级 |
    |---|---|---|---|
    | `design.contract-format`（polyglot） | 已有 `report_summary.delivery_audit`（`rows/nonempty/diff/blank`） | `diff_rows < rows` 或 `evaluated_coverage==0` → PRESENT | 低（只改 checker 的域分派：label 域仍用 `contract_ok`） |
-   | `calibration.under/over-prediction` | 已有 supernode `bias` | 配对：`predicted-actual` 的符号与幅度 | 低 |
+   | ~~`calibration.under/over-prediction`~~ | 已有 supernode `bias` | —— | **已退役（§6.14）**：不进 checker、也不再是 issue 键；信号由 `evaluator_stats` + digest 承载 |
    | `process.dead-end` | **缺**：每样本最大连续相同工具调用次数 / repeat-break 计数 | 超阈值 → PRESENT | 中（要加任务侧统计） |
    | `design.prompt-ineffective` | **缺**：prompt 变更事实挂到节点 + 行为分布 | 配对：prompt 变了但行为签名不变 | 中高 |
    | `generalization.overfit` | anchor / 非 anchor 拆分 + 足够样本 | 需要 `min_samples` 级 | 高，暂缓 |
@@ -625,6 +625,279 @@ owned 键上——种子的 owner 约束生效了），而它同时把 `accepted
    `work/<genid>/repo/...` 被拒绝（"outside your role's surface"）。它想核对
    "solution 是否真的被应用"，却只能靠 `meta.patch_applied` 猜——这正是第 1 点的成因。
    是否给 eval 席位一个只读的 solution 视图，是独立的一项权限决策。
+
+### 6.12 逐条留痕：`ckpt/issues/observations.jsonl`（追加，同批）
+
+**问题**：`ledger.json` 是**派生聚合**（每 key 计数 + 每 outer 的
+`verified/hits/unsupported`），而 `pair_truth` 算出的逐条证据
+（`claimed / truth / state_before / state_after / unsupported`）在
+`loop._update_issue_ledger` 里构造完就被丢弃。实测后果：`smoke6_1112_0145`
+两届 `outer_stats.unsupported` 各为 1（§6.10 结果五正是靠它才识破
+`patch_applied` 误报），但**无法回答"是哪一条 issue、在什么事实上被判编造"**——
+一次复核的可信度无法被审计。
+
+**做法**（`gan/framework/issue_ledger.py` + `paths.issues_observations_path`）：
+
+- 新增 `ckpt/issues/observations.jsonl`，由 `apply_round` 用**同一份已校验观测列表**
+  写出（不是调用方入参），因此"账本数的"与"留痕记的"集合恒等；
+- 行字段固定为 `_OBS_FIELDS`：`seq / ts / outer / genid / issue_id / key / kind /
+  claimed / truth / unsupported / state_before / state_after / stance`，**缺失即 `null`**
+  （"没有"与"不适用"不混），**不含任何自由文本**（与账本同一条纪律）；
+- `truth: null`（checker 判不了）**也写**——"不可核验"本身是证据，丢掉会让留痕
+  与 `judged` 计数不一致；
+- **恢复幂等**：重折同一个 outer 时替换它自己的行块（不追加、不重复），其他 outer
+  的行原样保留；`seq` 唯一且跨写入递增（替换块会留下空号，绝不复用）；
+- **空折永不擦除**：`observations` 为空（或全部非法）时不重写文件——恢复重跑
+  什么都没找到，不能把上一遍的证据抹掉；
+- 写入顺序是**证据先、聚合后**（先写 trail 再 `_save` 账本）：账本写失败时原始行
+  已落盘，下次折叠能复现同样的计数；
+- `WriterToken` 同一把门（B46）；读取 API `read_observations(output_dir,
+  outer=/genid=/kind=)`，`summary()` 增 `observations` 行数；
+- 同时 `loop._update_issue_ledger` 给每条观测补 `issue_id`（已限定的 `g<genid>/i-N`），
+  使 trail 行可与 `eval.json` / 投递列表 join。
+
+**验证**：`scripts/local/test_issue_observations.py` 40 条断言（字段集稳定 / UNKNOWN
+仍留痕 / 非法观测不入账 / 重折不重复且块替换 / 空折不擦除 / 写入门 / 过滤读 /
+坏行容错 / `ledger.json` 格式不变 / loop 接线带上限定 id 与父子状态）。
+回归：`test_issue_board.py` 43、`regress_ledger_gate.py` 21、
+`run_tool_regression.py` 七套件全绿、`test_coverage_accounting.py` 15、
+`test_patch_outcome_label.py`、`test_frozen.py` 全通过。
+
+**已知边界（不改）**：`ledger.json` 的 per-key 计数是**累加式折叠**，同一 outer 被
+重折会重复计数（既有行为，`outer_stats` 用 max 兜住自己的半边）。这正是留痕存在的
+理由：只有 trail 能说出"实际折了几次、每次看到什么"。
+
+### 6.13 词表按域裁剪 + 语义交付（issue_keys v2）
+
+日期：2026-11-13
+范围：`gan/framework/issue_keys.py`（每条 key 加 `scope`）、`report_issue` /
+`context.amend_issue`（按域准入）、`roles/{evaluator,planner}.py`（注入）、
+`loop.py`（构建期解析 domain + `output_contract`）。**零 checker 判定改动。**
+
+**动机（实测）**：79 个 run / 243 条 issue 的 polyglot 语料里，被误用最多的两个键是
+`policy.accept-bias`（22 次）与 `design.contract-format`（29 次）——两者的**事实**都只
+存在于 label 域（`label_distribution` / `contract_ok`），而 polyglot 落到 `default`
+的 `kind: freeform`，这两个事实恒为 `None`。于是 51/187 次上报**结构上不可能被验证**
+（全语料只有 `cost.tokens` 产出过 2 条 verified）。根因不是模型"乱报"，而是它手上只有
+18 个**裸键名**：`issue_keys.vocabulary_text()` 是**零调用的死代码**，`report_issue` 的
+enum 是 import 时烘死的全量列表，**没有一个字告诉它这些键分别是什么意思、本域能不能判**。
+
+**做法**：一条 key 不再是裸名字，而是 `(owner, meaning, scope)`。scope **只有两种标签**：
+
+| scope | 含义 | 现状用户 |
+|---|---|---|
+| `any` | 通用（cost / process / harness / access / 设计面 / 逃生口） | 大部分 |
+| `domain=<name>` | 一个**具体已注册域**（可列多个） | 见下 |
+
+**没有"label 类"标签**（v2 修正）。四个 label 域既**不共享标签词表**（`accept|reject` /
+`model_a|model_b` / 4 级序数 / 0–7），也**不共享可判事实**（`paper_review` 的
+`contract_ok` 是**宽松解析之后**算的，其余是之前算的），而类别标签会把一个域的键悄悄
+套到另一个域的缺陷上。逐键裁定如下（`test_issue_vocabulary` B 组逐条钉住）：
+
+| key | scope | 理由 |
+|---|---|---|
+| `policy.accept-bias` / `policy.reject-bias` | `paper_review` | accept/reject 是**一个域**的标签词表；`search_arena` 的"总说 model_a"是**位置偏置**，不是宽严偏置；4 级/0–7 域根本没有 accept |
+| `policy.under-discrimination` | `paper_review` | 语义即写在 accept/reject 上（且 4 次实测全是别的键的重复上报，退役候选） |
+| `policy.overcorrection` | **`any`（通用）** | 现象是"修复过头/过拟合 → 本来过的现在不过了"，**不是**"决策反转"——后者只是旧 checker 的判据措辞，却把键钉在了一个域。该 checker 已删除，此键只由 evaluator 判断（§6.15） |
+| `policy.constant-output` | **`any`（通用）** | "每个样本给同一输出"在所有域都成立（同一标签 / 同一 diff / 同一证明）。**checker 只在 label 域可判（读 `label_distribution`）是 checker 的局限，不是键的 scope**——别处答 `UNKNOWN` 才是三态该有的诚实结果 |
+| `design.contract-format` | 四个 label 契约域**逐个列名** | 缺陷类别通用，但唯一能判它的事实是 `contract_ok`，只有声明 label 契约的域才有 |
+| `delivery.contract-violation` | `polyglot` | 补丁交付域用另一套说法（交付物是 diff，不是标签） |
+| `delivery.incomplete` | **`any`（通用）** | 另一件交付事实："有题没产出可评答案"（`evaluated_coverage<1`）。报表层在每个域都盖这三个计数，所以到处可观测；从 `cost.truncation` 里拆出来，因为**交付与预算互不蕴含**（§6.16） |
+
+- **"可空置"是受支持的结果**：`imo_proof` / `balrog_babyai` / `balrog_babaisai` 今天
+  **没有任何域专属键**，解析结果就是通用集；evaluator 的指令里会**明说**这一点
+  （"No key is specific to `X`… 这类缺陷用 `other.new`"），而不是留空让人猜。
+- **解析只看域名，不看配置**：`keys_for_domain(domain)` = 通用集 ∪ 该域专属集；
+  `None` / 未注册域 → 通用集。因此 `output_contract` 缺失或改名**再也不能**改变词表；
+  `contract` 参数只用于指令里那句解释（本域是什么输出形态、词表长什么样）。
+- **准入闸在"没有域"时是惰性的**：`coerce_for_domain(key, None)` 原样返回，
+  `report_issue` / `amend_issue` 在未盖域戳的会话上完全不设闸——旧的 / 无域会话行为不变。
+- `validate_issue_key` **保持域盲**，只守封闭集——resume 旧 run 必须能折叠在别的 scope
+  下写下的历史。
+- **语义交付**（唯一出口）：`issue_keys.prompt_block(...)` 生成"通用集 + 本域专属键 +
+  每个键的含义与 owner + 本域为什么长这样"一节，注入 evaluator 的**盲评与结算两个阶段**
+  （结算阶段正是 `amend_issue` 改键的地方）；planner 侧只给**在场键**的 `Keys in play`
+  小抄（`glossary_lines`，含 owner，不含处方）。
+- **准入强制**：`report_issue` 把本域不存在的键记成 `other.new`，并回告可用键清单
+  （**发现永不丢弃**；`amend_issue` 当轮可改回）。`amend_issue` 的改键是**主动行为**，
+  因此不是静默降级而是**拒绝 + 给出可用键**。
+- **补一个键而非留洞**：`design.contract-format` 从 polyglot 撤出后，那 29 次
+  "交付形态不对"必须有个家，于是新增 `delivery.contract-violation`（owner=planner，
+  只属于 polyglot）。
+- 两个 scope 字段是 `EvalContext` 的**实例私有属性**（不是 dataclass 字段），
+  `asdict` / `role_process._validated_result` 的精确字段集校验**零改动**；
+  构建期选择留事件 `issue_scope{domain,kind,keys,universal,specific}`（`specific`
+  就是"这个域比通用集多了什么"，空列表 = 可空置）。
+
+**收益的诚实边界**：这只改"能不能正确命名与是否可判"，**不改**任何 checker 的真值；
+`process.dead-end`（35 次，仍无 checker）与 `policy.*` 的判据缺陷（`_share` 把
+"标签不在分布里"判成 UNKNOWN、`bias_share` 不看真值分布）留待下一批；
+`cost.truncation` 的判据（旧用 `evaluated_coverage`）**已修** —— 判据换成任务子轨迹的停因
+记录，交付那一半拆成 `delivery.incomplete`，见 §6.16。
+
+**校验**：新增 `scripts/local/test_issue_vocabulary.py`（168 条：词表完整性 / scope 标签
+只有 `any` 与 `domain=` / 每个 `domain=` 都是已注册域 / 每键至少在一个域可达 / **逐键
+反向覆盖表**（哪个键属于哪些域，精确集合相等）/ 可空置 / 准入与改键 / 惰性闸 / 两种渲染 /
+两阶段注入 / IPC 安全 / loop 接线）。回归：`test_issue_board` 43、
+`test_issue_observations` 40、`run_tool_regression` 七套件、`test_frozen`、
+`test_coverage_accounting` 15、`test_projection_hygiene` 7、`test_blind_reveal_gate`、
+`test_eval_caps_declared` 28、`test_task_env_mirror` 全绿。
+
+### 6.14 退役 `calibration.{under,over}-prediction`（改键表 + 通道归属）
+
+日期：2026-11-13（紧接 §6.13）
+范围：`issue_keys.py`（两个键移入 `RETIRED_KEYS`）、`loop._delivered_issues`、
+`issue_ledger.carried_over`、种子文案。**fitness 与 digest 零改动。**
+
+**判定**：这两个键不在 issue 讨论范围内，**退役**（不是删名）。四条依据：
+
+1. **主语是 evaluator 自己**，`owner=evaluator` ⇒ `carried_over` 不会给 planner 干活；
+   而 planner 又必须 `respond_issue`，种子明说对这种键 `out_of_scope` 是正确回应 ⇒
+   `_classify` 把它计入 `declined` ⇒ 两次后 `not_actionable`。**投递成本 100%，行动收益 0。**
+2. **框架已经自己测量**：`evaluator_stats.bias{predicted,actual}` +
+   `calibration_error`（= mean |p−a|），后者是 `fitness_e` 的 `-w1*z(calibration_error)`
+   项（w1=0.6）；每一轮 digest 还直接写给 evaluator "you predicted p, actual a (delta ±d)"。
+   再加一条 issue 通道 = 同一个标量第三次消费。
+3. **不可判且不可行动**：无 checker；"修好"的含义是 evaluator 改自己的盲评方式，那是它的
+   self-improve 变异，不是框架可验证的状态转移。
+4. **实测形状**：79 run / 243 issue 里 `over-prediction` 17 次、`under-prediction` **0 次**
+   ——方向由当轮噪声符号决定，两个键只是同一个有符号量的两个符号。
+
+**不做的事（明确划界）**：
+
+- **fitness 不动。** 不加"方向项"：①与 `calibration_error` 是同一个量的两种写法，会双计；
+  ②一旦方向成为 fitness 目标，evaluator 只要"预测往均值靠"就能刷分，而这个项的本意是
+  衡量盲评质量；③`F_e` 只是 `outer_select` 在 `F_p` 之后的 tie-break，不值得为它引入一次
+  新的校准实验。
+- **digest 不动。** 现有文本已给当轮 `delta` + "Reflect on the direction/magnitude"，
+  而 self-improve 视图拿的是**最近 3 份 digest**，所以"连续三届低估"是可读出的，不需要
+  再喂一条派生结论（那是 prescription，不是 fact）。若将来要做 `calibration_drift`
+  事件 + `eval_degraded`，消费点应在 loop，不在 issue 词表。
+- **planner 不收任何东西**：它本来就没有可用的算子（§1）。
+
+**行为变化（唯一一张表）**：
+
+| 通道 | 变化 |
+|---|---|
+| evaluator 的工具 enum / 指令块 | **-2 个键**（不可再报；`validate_issue_key` 给"RETIRED + 信号在哪"的明确原因） |
+| evaluator 的 digest / `evaluator_stats` | **不变** |
+| planner 的必答清单 | **-17 次强制 `respond_issue`**（实测语料），`carried_over` 与投递都过滤退役键 |
+| `fitness_e` / `verdict_stability` | **不变**（这两个键从来没有 checker，本来就不产生 verified） |
+| `ledger.json` / 观测留痕 | 历史折叠**原样**（键名保留，`owner_of` 仍答 evaluator），但不再被携带 |
+
+**退役 ≠ 删名**：`RETIRED_KEYS` 保留键名与**原 owner**，因为
+`_update_issue_ledger` 是**逐字**折叠 `eval.json` 里的 key，删名会让旧 run 的历史在
+resume 时退化成 `other.new` —— 那会污染"逃生口计数"这唯一供人判断"词表要不要加条目"的
+口径。退役键：不进 enum、不通过校验、不投递（`_delivered_issues`）、不携带
+（`carried_over` 两个 audience）、不可判（`has_checker` 恒假）；**只保留可计数性**。
+
+**校验**：`scripts/local/test_issue_vocabulary.py` 新增 A14–A20（退役不变量：
+不在词表 / 在退休表 / 校验给 RETIRED 原因 / 保留原 owner / 不出现在任何域 / 不是 checker /
+`retired_reason` 指向新通道）+ J1–J7（`apply_round` 照旧折叠、两个 audience 的
+`carried_over` 都不携带、`summary.by_owner` 仍记 evaluator、`_delivered_issues` 同时过滤
+退役键与撤回键、`eval.json` 仍保留全量）。共 **174** 条断言；`test_issue_board` 43、
+`test_issue_observations` 40、`run_tool_regression` 七套件全绿。
+
+**已知遗留（不在本批）**：`calibration_error` 在 `--num_samples 2` 下量化成 {0, 0.5, 1}
+（二值分数），z 分数噪声很大 —— 要让"校准"真正有区分力，该改的是**这个测量口径**
+（Brier / 校准曲线 / 最少样本约束），而不是把键加回来。
+
+### 6.15 `policy.overcorrection` 升为通用 + 撤 checker（判断类 issue）
+
+日期：2026-11-14（紧接 §6.14）
+范围：`issue_keys.py`（scope + 含义）、`issue_checks.py`（删配对 checker 与 `acc_tol`）、
+`loop.py` / `loop.yaml`（删参数）。**fitness 零改动。**
+
+**判定**：键**留下**、checker **删掉**、scope **升为通用**。三条依据：
+
+1. **现象域无关，旧 scope 来自判据措辞。** 键的真实语义是"修复过头 —— 过度贴合被报的那次
+   失败，本来能过的现在过不了"，是一条**回归**声明。polyglot 为单个失败用例加硬编码特判、
+   paper_review 加"默认 reject"启发式、imo 的格式规则把短的合法证明判错 —— 同一个缺陷。
+   旧 scope 之所以是 `paper_review`，只因旧判据写的是"决策反转"，而反转需要**二元**决策规则。
+2. **旧判据不可判，且能白拿分。** 它要求父子两侧各 `n≥10`（`min_samples`），实测
+   `--num_samples 2` ⇒ 一次都没决策过（`verified=0`）；而 `pair_truth` 对配对 checker
+   **硬编码父代 `PRESENT`**，于是 `unsupported` 永不触发 —— 一旦生产配置真到 n≥10，一个编造
+   的指控就能白拿一分 `fixed=false` 的"命中"，观测留痕里的 `state_before` 也不是事实。
+   删掉的是**潜伏**缺陷，不是当前缺陷，这一点必须留在记录里，否则将来只看"n=2 时没影响"
+   就会把它加回来。
+3. **与 §6.14 的退役不同类。** `calibration.*` 是"框架已在测量 + 没人能动手"；这个键是
+   "**有人能动手**（planner 改 prompt / 决策规则 / 组件）+ **没人能判**"。所以留键、撤真值
+   主张 —— 正是 §6.13 的判据（scope = 现象可观测；checker = 事实可判）下沉一级。
+
+**行为变化**
+
+| 通道 | 变化 |
+|---|---|
+| evaluator enum / 指令块 | 键仍在，但**所有域**都出现（含义换成域无关措辞）；`report_issue` 在非 `paper_review` 域**不再**降级为 `other.new`，`amend_issue` **不再**拒绝改回 |
+| `verdict_stability` | 该键**永久** `verified=0`（既不计 miss 也不计 `unsupported`）；实测损失 0（0/243 次上报） |
+| `fitness` / `not_actionable` | 零改动（后者仍按 planner-owned 规则，2 次 `declined` 静音） |
+| 配置 | `issues.check.acc_tol` 删除（`loop.yaml` 已删；外部 override 被静默忽略，无消费者） |
+| 配对机制 | `_PAIR_CHECKERS` 置空但**保留**（转移类缺陷无法用单代 checker 表达），由注入假 checker 的测试钉住；`pair_truth` 的"父代硬编码"作为已知限制被测试显式钉住 |
+
+**语义必须靠含义文字承担的路由**：checker 消失后，meaning 是唯一依据。要把它与
+`policy.accept-bias`（`paper_review`，**静态**偏斜）区分开，措辞里必须有
+"a fix … now breaks cases that used to pass"（"某次修复之后"的回归），否则静态偏斜也会被
+报成 overcorrection，accept-bias 掉流量；与 `design.prompt-ineffective`（通用，"改了没反应"）
+方向相反，措辞已可区分。
+
+**已知遗留（不在本批）**：要诚实地判它需要四样东西，缺一不可 —— ①父子**同题**
+（`question_ids_passed/failed` 在 `report.json` 但**未进** `report_summary`）；②
+`accuracy_by_ground_truth` 投影；③正确基线 `random_guess_accuracy`（不是 `1−maj`）；④配对
+检验（同一批题号上的 McNemar 类判据，不是两个比率相减）。其中 ①② 泄露真值分布/召回，
+**属盲评协议决策**，必须同时进 `trajectory._SENSITIVE`。四条记在此处，避免有人重写那个代理判据。
+
+**校验**：`test_issue_vocabulary.py` B5（通用）/ B7（polyglot 两个方向）/ A21–A22（live 但无
+checker、且不是退役键）/ K1–K4（配对机制仍在 + 父代硬编码的已知限制），共 **192** 条断言。
+
+### 6.16 `cost.truncation` 改判据 + 拆出 `delivery.incomplete`
+
+日期：2026-11-14（紧接 §6.15）
+范围：`agent/llm_withtools.py`（补 `tool_budget_stop` 记录）、`loop._generation_stop_facts`
+（新事实）、`issue_checks._chk_cost_truncation`（重写）、新键 `delivery.incomplete` +
+`_chk_delivery_incomplete`。
+
+**问题**：旧判据读 `evaluated_coverage<1`，而 `report.py` **先**丢掉没有可用 prediction 的行
+**再**算 `total`，所以它精确等价于"有行没产出可评答案" —— 那是**交付**缺陷，不是预算。实测：
+`evo` 10 代 `coverage=0.0` 而 `sample_completion=1.0`（行都回来了、没一条被评）被记成"预算
+耗尽"；与正确判据在 24 个有 coverage 事实的代中 3 个不一致；而键的原文写的
+"budget/tool-call cap exhausted"，它一个停因记录都没读。
+
+**做法（四步）**
+
+1. **先让事实存在**：`max_tool_calls` 分支原来只设 `truncated=True` 并打日志、**不发**轨迹
+   记录（`token_budget_stop` / `tool_repeat_break` 都发），而主路径
+   `chat_with_agent(..., return_info=False)` 把 `last_run_info` 丢了 —— 这个"上限截断"在
+   框架里**没有任何落盘事实**。补 `tool_budget_stop{tool_calls,cap}`。
+2. **事实读取器**：`loop._generation_stop_facts(genid)` 扫
+   `trajectory/outer_*/<genid>/task.jsonl`（`trajectory.collect` 的归档布局），返回
+   `{scanned, kinds, tool_calls, path}`；无归档 → `None`（**不可判**，绝不是"自己跑完的"）。
+   一个代一个文件，扫描有界；坏行跳过、永不上抛。
+3. **判据**：PRESENT ⇔ 有 `{token_budget_stop, tool_budget_stop}`；ABSENT ⇔ 扫到且没有；
+   UNKNOWN ⇔ 无归档。**`tool_repeat_break` 不算** —— 它是重复断路器，即 `process.dead-end`
+   的机械定义；算进来会让 truncation 退化成另一个键的代理（且它是常见项：65 次事件 / 33 个代，
+   而 `token_budget_stop` 实测 0 次）。
+4. **交付那一半独立成键** `delivery.incomplete`（通用）：判据 `evaluated_coverage<1`，metric 给
+   `{requested, completed, evaluated}`（三个计数三个名字，**不跨口径相减** ——
+   `sample_n_requested` 是请求的样本数，`sample_n_completed` 是回来的行数，两者不能比）。
+   于是两个键**可以共存**（被截断但交齐 / 没截断却丢行），这正是单键表达不出来的。
+
+**为什么仍然单代**："这一代的任务会话被上限/预算结束了"是一个**状态**，不是转移 —— 不要用
+配对分支表达它（`_PAIR_CHECKERS` 保持空）。
+
+**行为变化**
+
+| 面 | 变化 |
+|---|---|
+| `cost.truncation` | 判据换成停因记录：语料里旧 24 个"有事实"中 3 个（`evo` g5/g6、`split9` g5）改判 ABSENT；真实 cap 从"全漏"变"可判"（`tool_budget_stop` 此前无记录，量要等补上事件后的新一轮才知道） |
+| `delivery.incomplete` | 新键（通用、有 checker）：各域都能报"有题没产出可评答案" |
+| `verdict_stability` | 两个键各自独立计 `verified`，不再互相污染 |
+| 键表 | live `<domain>.<facet>` 键 16 → **17**（`other.new` 另计）；checker 8 → **9**，且**没有**配对 checker |
+| 语义 | `delivery.contract-violation`（形态不对，polyglot）与 `delivery.incomplete`（覆盖不足，通用）是**两件不同的事**，不合并 |
+
+**校验**：`test_coverage_accounting.py` 15 → **23**（旧那条 `evaluated_coverage` 断言迁到
+`delivery.incomplete`；新增三态 + "旧判据不再决定 truncation" + "断路器不是 truncation"）；
+`test_issue_vocabulary.py` B14（新键通用且有 checker）、L1–L5（loop 事实 → checker 的契约，
+含坏行与无归档）。
 
 ---
 

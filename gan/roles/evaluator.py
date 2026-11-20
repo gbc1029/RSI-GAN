@@ -161,6 +161,7 @@ class Evaluator(Role):
         cost_statement: str = "",
         benchmark_score: Optional[float] = None,
         carried_over: Optional[List[Dict[str, Any]]] = None,
+        issue_glossary: str = "",
     ) -> str:
         parts = [
             "Evaluate the task agent this round.",
@@ -189,6 +190,14 @@ class Evaluator(Role):
         displayed_meta = dict(displayed_summary.get("meta") or {})
         final_outputs = displayed_meta.pop("final_output_summary", None)
         displayed_summary["meta"] = displayed_meta
+        if issue_glossary:
+            # The per-domain key vocabulary (gan/framework/issue_keys.py,
+            # `prompt_block`). Placed next to the `report_issue` instruction
+            # because this is where the key is CHOSEN; the flat enum in the tool
+            # schema is the whole closed set and says nothing about what applies
+            # here (measured: 22 `policy.accept-bias` + 29
+            # `design.contract-format` raises in a label-less domain).
+            parts.append(issue_glossary)
         parts.append(
             f"\n## Run artifacts (trajectory / results summary)\n```json\n"
             f"{json.dumps(displayed_summary, ensure_ascii=False, indent=2)[:6000]}\n```"
@@ -233,7 +242,8 @@ class Evaluator(Role):
     def _reveal_instruction(self, benchmark_score: float,
                             parent_feedback: Optional[Dict[str, Any]] = None,
                             ctx: Optional[EvalContext] = None,
-                            penalties_hint: Optional[Dict[str, Any]] = None) -> str:
+                            penalties_hint: Optional[Dict[str, Any]] = None,
+                            issue_glossary: str = "") -> str:
         parts = [
             "\n## REVEAL PHASE\nThe benchmark objective score is now revealed: "
             f"`benchmark_score = {benchmark_score}`.\n"
@@ -249,6 +259,10 @@ class Evaluator(Role):
         # issues, amendable/retractable). C (carried_over) is deliberately NOT
         # injected here: it is cross-outer history that was already consumed by
         # the blind phase and is never a legitimate `judge_fix` target.
+        if issue_glossary:
+            # Repeated on purpose: this is the phase that RE-KEYS an issue
+            # (`amend_issue(issue_key=...)`) and that raises the late findings.
+            parts.append(issue_glossary)
         parts.extend(self._issue_board("reveal", parent_feedback, None, ctx))
         if penalties_hint:
             parts.append(f"\nPenalty hints: {json.dumps(penalties_hint, ensure_ascii=False)}")
@@ -287,6 +301,9 @@ class Evaluator(Role):
         tool_repeat_limit: Optional[int] = None,
         cost_statement: str = "",
         carried_over: Optional[List[Dict[str, Any]]] = None,
+        issue_glossary: str = "",
+        issue_domain: Optional[str] = None,
+        issue_contract: Optional[Dict[str, Any]] = None,
     ) -> EvalContext:
         """Two-phase evaluation: blind first, then reveal benchmark (if provided).
 
@@ -323,6 +340,12 @@ class Evaluator(Role):
         # recording stays legal for the whole session.
         ctx.blind_discipline = bool(blind_enabled)
         ctx.revealed = False
+        # Per-domain issue-key scope (gan/framework/issue_keys.py). The two
+        # tools that can WRITE a key (`report_issue`, `amend_issue`) read these
+        # off the live context; they are instance-private for the same reason
+        # as the flags above. Absent = unclassified = fail-open (no narrowing).
+        ctx.issue_domain = issue_domain
+        ctx.issue_contract = issue_contract if isinstance(issue_contract, dict) else None
         tb_exhausted_any = False
         truncated_any = False
 
@@ -348,7 +371,8 @@ class Evaluator(Role):
             hist = self.run(self._blind_instruction(run_summary or {}, parent_feedback, blind_enabled, task_brief,
                                                     cost_statement=cost_statement,
                                                     benchmark_score=(benchmark_score if not blind_enabled else None),
-                                                    carried_over=carried_over),
+                                                    carried_over=carried_over,
+                                                    issue_glossary=issue_glossary),
                             max_tool_calls=blind_cap,
                             tool_repeat_limit=tool_repeat_limit,
                             trajectory_file=self.session_trajectory(node_id))
@@ -375,7 +399,8 @@ class Evaluator(Role):
                 self.run(
                     self._reveal_instruction(benchmark_score,
                                              parent_feedback=parent_feedback,
-                                             ctx=ctx),
+                                             ctx=ctx,
+                                             issue_glossary=issue_glossary),
                     msg_history=hist,
                     # The reveal cap is used EXACTLY as declared: no per-item
                     # top-up. Verdict completion is the phase's mandatory work,

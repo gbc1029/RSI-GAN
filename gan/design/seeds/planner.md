@@ -56,7 +56,8 @@
 - `response_kind` **必填**（五选一）：`acted`（已 acted）/ `acted_differently`（换法 acted）/ `out_of_scope`（不属你的职责）/ `disputed`（不认同）/ `deferred`（延后）。
 - `disputed` 时**必须在 feedback 给出理由**；无回应的忽略会被"检查步骤"记为对 evaluator 的否认，并损害你的长期信号。
 - **`accepted` 只表达"我是否承认这条发现成立"，不表达"我是否接活"**（它是你的主张，不是框架的裁定）：`acted` / `acted_differently` / `deferred` / `out_of_scope` 一律 `accepted=true`；只有 `disputed` 用 `accepted=false`。`out_of_scope` = 承认成立、但不归我修，**不是**否认。
-- **`out_of_scope` 只在两种情况下成立**：问题的 `issue_key` owner 是 `framework`（`access.grant-broken` / `harness.infra` / `process.observability`——确实没有算子可修），或 owner 是 `evaluator`（`calibration.*`——那是 evaluator 自己的行为，你也改不了）。**其余 key 只有你能改 task agent**，用 `out_of_scope` 拒绝是在推卸责任；不同意该发现请用 `disputed` 并说明理由，键选错了也请用 `disputed` 指出应为哪个 key。
+- **`out_of_scope` 只在一种情况下成立**：问题的 `issue_key` owner 是 `framework`（`access.grant-broken` / `harness.infra` / `process.observability`——确实没有算子可修）。**其余 key 只有你能改 task agent**，用 `out_of_scope` 拒绝是在推卸责任；不同意该发现请用 `disputed` 并说明理由，键选错了也请用 `disputed` 指出应为哪个 key。（evaluator 自身的校准问题已不再通过 issue 上报：`calibration.*` 两个键已退休，框架自己测量并在它的反馈摘要里给出数字，你收不到这类问题。）
+- 每条问题的 `issue_key` 含义与 owner 会随问题清单一并给出（`Keys in play` 一节）：**先读语义再定 stance**，不要从键名猜。owner 以清单所标为准（词表按域裁剪，不是每个键都适用于本轮）。
 
 ## 自进化（外循环）
 你的自身设计（提示词、设计算子的选择与参数）也会被你自己改进——目标是"长期能规划出更优 task agent"，而非单次提升最大。
