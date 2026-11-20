@@ -218,6 +218,11 @@ issues:
                                 # "每个样本同一个标签"对已记录的行是精确的，但"策略恒定"
                                 # 仍是推断 —— n=2 全同有 25% 是巧合，n=6 降到 ~1.6%。
                                 # 0 = 关闭该门槛。
+    repeat_min: 3               # process.repeat-loop: 连续"同一次调用（同工具/同入参/
+                                # 同输出）"多少次算病态。**本 run 的
+                                # loop.tool_repeat_limit 生效时以它为准**（checker 不得与
+                                # 会话自身的政策矛盾），此值只在断流器被关掉（<=1）时兜底。
+                                # 见 docs/20 §6.17。
     # 注：曾有的 `acc_tol`（policy.overcorrection 的配对判据容差）已随判据一并删除，
     # 见 docs/20 §6.15 —— 那个键现在没有 checker，只由 evaluator 判断。
 

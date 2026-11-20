@@ -148,9 +148,27 @@ ISSUE_KEYS: Dict[str, Tuple[str, str, Tuple[str, ...]]] = {
     "cost.truncation": (OWNER_PLANNER,
                         "budget/tool-call cap exhausted, run cut off mid-work",
                         (SCOPE_ANY,)),
+    # The JUDGEMENT half: "kept trying approaches that could not work". Measured
+    # at the split (docs/20 §6.17): 10 of 35 raises pointed at sessions with NO
+    # consecutive repeated call at all, so the claim is real but not mechanically
+    # decidable -- it has no checker on purpose, and a literal repeat belongs to
+    # `process.repeat-loop` below (never file both).
     "process.dead-end": (OWNER_PLANNER,
-                         "repeated calls / loops never backtracked",
+                         "the run kept trying approaches that could not work and "
+                         "never backtracked (a LITERAL repeated call is "
+                         "`process.repeat-loop`)",
                          (SCOPE_ANY,)),
+    # The MECHANICAL half, split out rather than narrowing the key above (a
+    # narrowed meaning would retroactively re-judge historical raises): the
+    # framework's own anti-thrash breaker ends a session after N CONSECUTIVE
+    # identical (tool, input, output) calls, which is precisely "this call can
+    # no longer produce new information" -- so the fact is already recorded on
+    # every run, and measurable even where the breaker is disabled.
+    "process.repeat-loop": (OWNER_PLANNER,
+                            "the same tool call with the same result repeated "
+                            "until the anti-thrash breaker ended the session",
+                            (SCOPE_ANY,)),
+
     "process.observability": (OWNER_FRAMEWORK,
                               "evaluator cannot see the task's turns/tool calls",
                               (SCOPE_ANY,)),

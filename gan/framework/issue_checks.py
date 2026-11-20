@@ -63,6 +63,12 @@ DEFAULT_PARAMS: Dict[str, float] = {
     # about the POLICY (a balanced 2-sample run is all-accept by chance 25% of the
     # time, 1.6% at n=6). Set to 0 to disable.
     "constant_min_samples": 6,
+    # ``process.repeat-loop``: consecutive identical (tool, input, output) calls
+    # before repetition means "no new information". The run's OWN
+    # ``loop.tool_repeat_limit`` wins whenever it is > 1 (the checker must never
+    # contradict the policy the session ran under); this value is the fallback
+    # for a run whose breaker is disabled.
+    "repeat_min": 3,
 }
 
 _INFRA_REASONS = frozenset({
@@ -215,6 +221,50 @@ def _chk_delivery_incomplete(facts: Dict[str, Any], p: Dict[str, float]) -> Chec
                  f"usable prediction)")
 
 
+def _chk_repeat_loop(facts: Dict[str, Any], p: Dict[str, float]) -> Check:
+    """Did this session get stuck repeating one call (no new information)?
+
+    The defect is a STATE of one session, so this stays a single-generation
+    checker (docs/20 §6.17). Two sufficient signals, in trust order:
+
+    * the framework's own breaker record (``tool_repeat_break``) -- it already
+      decided, and it carries no redactable text;
+    * the recomputed ``max_repeat`` from the archived rows -- same fingerprint,
+      measurable even where the breaker is disabled.
+
+    The threshold is the run's OWN ``loop.tool_repeat_limit`` when it is > 1,
+    falling back to ``repeat_min`` (a disabled breaker must not make the fact
+    undecidable). ``UNKNOWN`` when nothing was archived, or when the archive
+    holds no records at all (a pipeline gap, not a clean session).
+    """
+    stop = facts.get("stop")
+    if not isinstance(stop, dict) or not stop.get("scanned"):
+        return _unknown("no archived task trajectory for this generation")
+    if not stop.get("records"):
+        return _unknown("the archived trajectory holds no records")
+    limit = stop.get("repeat_limit")
+    need = (int(limit) if isinstance(limit, (int, float)) and int(limit) > 1
+            else int(p.get("repeat_min", DEFAULT_PARAMS["repeat_min"])))
+    need = max(2, need)
+    kinds = tuple(str(k) for k in (stop.get("kinds") or []))
+    max_repeat = int(stop.get("max_repeat") or 0)
+    metric = {"max_repeat": max_repeat, "threshold": need,
+              "tool_calls": stop.get("tool_calls"),
+              "breaker_fired": "tool_repeat_break" in kinds,
+              "pairs": stop.get("repeat_pairs")}
+    if "tool_repeat_break" in kinds:
+        return Check(STATE_PRESENT, metric,
+                     f"the anti-thrash breaker ended the session after {need} "
+                     f"identical call(s)")
+    if max_repeat >= need:
+        return Check(STATE_PRESENT, metric,
+                     f"{max_repeat} consecutive identical tool calls "
+                     f"(threshold {need})")
+    return Check(STATE_ABSENT, metric,
+                 f"no repeated call reached the {need}-call threshold "
+                 f"(max {max_repeat} consecutive)")
+
+
 def _chk_harness_infra(facts: Dict[str, Any], p: Dict[str, float]) -> Check:
     rc = facts.get("harness_rc")
     reason = facts.get("invalid_reason")
@@ -337,6 +387,7 @@ _CHECKERS = {
     "policy.reject-bias": lambda f, p: _bias(f, p, "reject"),
     "policy.constant-output": _chk_constant_output,
     "delivery.incomplete": _chk_delivery_incomplete,
+    "process.repeat-loop": _chk_repeat_loop,
 }
 
 

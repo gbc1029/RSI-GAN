@@ -899,6 +899,73 @@ checker、且不是退役键）/ K1–K4（配对机制仍在 + 父代硬编码�
 `test_issue_vocabulary.py` B14（新键通用且有 checker）、L1–L5（loop 事实 → checker 的契约，
 含坏行与无归档）。
 
+### 6.17 拆 `process.dead-end`：机械的那半独立成 `process.repeat-loop`
+
+日期：2026-11-14（紧接 §6.16）
+范围：`issue_keys.py`（新增键 + 改 `process.dead-end` 含义）、
+`loop._generation_stop_facts`（扩成"会话形状"）、`issue_checks._chk_repeat_loop`
+（新 checker）、`issues.check.repeat_min`。
+
+**问题（79 run / 187 raise 实测）**
+
+1. `process.dead-end` 是**占比最大的键**（35 次 / 18.7%），却**没有 checker** —— 最大
+   一块 evaluator 主张从不进入任何真值，框架无法区分"看见真循环"与"把它当垃圾筐"。
+2. 它在装**三件不同的事**。逐个扫描 raise 它的 21 个 generation 的归档轨迹、按框架自己的
+   指纹 `(tool, canonical_input, output)` 重算连续重复：
+
+| 形态 | gens | raises | 机械可判 |
+|---|---|---|---|
+| A. 断流器真的触发（`tool_repeat_break`，`max_repeat ≥ 3`） | **12** | **25** | ✅ 事实早已落盘，只缺读取方 |
+| B. 没有任何连续重复（`max_repeat = 1`，每一步都不同） | 7 | 8 | ❌ 「一直在试错解、从不回退」是判断题 |
+| C. 整个会话 0 次工具调用（1 input + 1 output + 1 llm_call） | 2 | 2 | 不是循环（是"没动手"，属 `delivery.incomplete`） |
+
+3. **只给旧键加 checker 会误伤诚实 evaluator**：B 类 8 条会全变 miss/`unsupported`，而它们
+   并没有编造 —— 这正是"checker 比语义窄"的老毛病。
+4. 边界没写下来，与 `cost.tokens`（循环烧 token）、`cost.truncation`（上限结束会话）、
+   `harness.infra`（工具卡死）都能同时成立。
+
+**判定：拆键，不窄化。** 新增机械可判的 `process.repeat-loop`；`process.dead-end` 保留
+原义、改为判断题，含义里点名"字面重复调用走 `process.repeat-loop`"（**不许两处都报**）。
+理由：窄化既有键等于**追溯改写 35 条历史 raise 的判定口径**，且让 B 类现象无处可去；拆键
+则历史零衰减，仍然"一个键 = 一个事实"。
+
+**判据（`process.repeat-loop`，单代 —— 循环是会话状态，不是转移）**
+
+- 事实：`loop._generation_stop_facts` 一次扫描同时供两个 checker（停因记录 + 重复剖面），
+  返回 `{scanned, records, kinds, tool_calls, max_repeat, repeat_pairs, repeat_limit, path}`。
+- PRESENT ⇔ 有 `tool_repeat_break` 记录（框架已判定，且该记录无可脱敏文本）**或**
+  `max_repeat ≥ 阈值`（从行重算，断路被关掉时仍可判）。
+- **阈值锚在本 run 的政策上**：`loop.tool_repeat_limit > 1` 时以它为准（checker 不得与会话
+  自身政策矛盾），否则退回 `issues.check.repeat_min`（默认 3）。因此同一份轨迹在 `limit=5`
+  的 run 里不判病、在 `limit=3` 的 run 里判病 —— **跨 run 比较 verified 时要知道这一点**。
+- `records == 0` → UNKNOWN（采集缺口不是"干净会话"）；无归档 → UNKNOWN；有记录但
+  `tool_calls == 0` → ABSENT（会话只是没用工具，属交付问题）。
+- **脱敏陷阱**：`trajectory.redact_record` 会把含敏感字样的 `output` 整行替换成一个常量
+  串，两行不同输出脱敏后**字符串相等** ⇒ 会伪造重复。规则：任一侧含脱敏标记的 pair 不参与
+  比较（实测该样本 0/103 行被脱敏，但 label 域读 `report.json` 时会中招）。
+- 配对：`tool_call` 与紧随的 `tool_output` 按 tool FIFO 配对（并行调用会交错）。
+
+**行为变化**
+
+| 通道 | 变化 |
+|---|---|
+| evaluator 词表 | **+1 个通用键**（`process.repeat-loop`）；`process.dead-end` 仍是通用键但改为判断题 |
+| `verdict_stability` | 该键成为**第二个真有 verified 的键**：语料 21 个 raise 它的 generation 中 12 个判 PRESENT（25 条 raise），9 个判 ABSENT（10 条 raise，其中 8 条是 B 类、2 条是 C 类） |
+| `cost.truncation` | **不变**（断路器不算预算截断，M8 钉住） |
+| 配置 | 新增 `issues.check.repeat_min`（默认 3，只在断路被关时生效） |
+| fitness | 无直接项；只在 verified 池上扩容（仍是 `F_p` 之后 tie-break） |
+
+**已知风险**
+
+- 指标奖励"可判"而非"真实"：多一个便宜的可判键，evaluator 可能只报可判缺陷。缓解不改机制
+  （仍只是 tie-break），但读 `verdict_stability` 时必须同时看 `verdict_unsupported`。
+- B 类（"一直在试错解"）仍然不可判，留在无 checker 的 `process.dead-end` 里：这是诚实的
+  代价，不是遗漏。要判它需要"连续 N 个不同尝试都失败后仍不改策略"的路径判据（另一批）。
+
+**校验**：`test_issue_vocabulary` 新增 M1–M13（拆键不变量、剖面复算、输出变化即重置、
+脱敏不伪造、仅事件证据、0 次调用、空归档、无归档、阈值随政策走），共 **210** 条断言；
+并用**交付代码**在真实语料上复算过一遍（21 gens / 25 PRESENT / 10 ABSENT，与上表一致）。
+
 ---
 
 # 7. 术语消歧：`agent_code_patch` 与 `accepted`

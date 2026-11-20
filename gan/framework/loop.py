@@ -553,6 +553,7 @@ class GanLoop:
             "constant_share": float(cfg.get("issues.check.constant_share", 0.99)),
             "min_samples": int(cfg.get("issues.check.min_samples", 10)),
             "constant_min_samples": int(cfg.get("issues.check.constant_min_samples", 6)),
+            "repeat_min": int(cfg.get("issues.check.repeat_min", 3)),
         }
         self.eval_samples = int(cfg.get("eval.eval_samples", 3))
         self.eval_base_ref = str(cfg.get("eval.eval_base", "eval_base"))
@@ -2917,18 +2918,32 @@ class GanLoop:
         return verdict
 
     def _generation_stop_facts(self, genid: Any) -> Optional[Dict[str, Any]]:
-        """What ENDED this generation's task session (``cost.truncation`` input).
+        """How this generation's task session RAN and how it ended.
 
-        The fact lives in the TASK CHILD's own trajectory (``agent/
-        llm_withtools._emit`` writes a ``<kind>`` record when the framework ends
-        the session early), archived by ``trajectory.collect`` as
-        ``trajectory/outer_<O>/<genid>/task.jsonl``. Reading it here -- in the
-        owning process, at the outer boundary -- is what lets ``cost.truncation``
-        ask about the BUDGET instead of about delivery coverage (docs/20 §6.16).
+        One scan of the generation's archived trajectory serves two checkers:
+        the STOP RECORDS (``cost.truncation``: a budget/tool-call cap ended the
+        session) and the REPETITION PROFILE (``process.repeat-loop``: N
+        consecutive identical calls, docs/20 §6.17). The fact lives in the TASK
+        CHILD's own trajectory (``agent/llm_withtools._emit`` writes one
+        ``<kind>`` record per event), archived by ``trajectory.collect`` as
+        ``trajectory/outer_<O>/<genid>/task.jsonl``.
 
-        Returns ``{scanned, kinds, tool_calls, path}`` or ``None`` when no
-        archive exists for the generation (old runs, a failed collect): a
-        missing archive is UNDECIDABLE, never "the session ended on its own".
+        Returns::
+
+            {scanned, records, kinds, tool_calls, max_repeat, repeat_pairs,
+             repeat_limit, path}
+
+        or ``None`` when no archive exists (old run, failed collect) -- a
+        missing archive is UNDECIDABLE, never "the session ended normally".
+
+        Repetition is recomputed from the rows, not read off the breaker event,
+        so it is measurable on runs where the breaker was disabled. The
+        fingerprint mirrors the live one in ``agent/llm_withtools``: consecutive
+        ``(tool, canonical input, output)`` equal. Call/output pairing is FIFO
+        per tool (parallel tool calls interleave). A REDACTED output is never
+        compared: redaction replaces the whole value with one constant string,
+        so comparing two of them would invent "identical results" that never
+        happened.
 
         Advisory: unreadable/torn rows are skipped, never raised. One file per
         generation, so the scan is bounded (a few hundred lines).
@@ -2941,13 +2956,20 @@ class GanLoop:
         if k in cache:
             return cache[k]
         from gan.framework import issue_checks
+        redaction_mark = getattr(trajectory, "_REDACTION_MARK", "[REDACTED:sensitive]")
         info: Optional[Dict[str, Any]] = None
         try:
             pattern = os.path.join(paths.trajectory_root(self.output_dir),
                                    "outer_*", k, "task.jsonl")
             for path in sorted(glob.glob(pattern)):
                 kinds: List[str] = []
-                tool_calls: Optional[int] = None
+                records = 0
+                tool_calls = 0
+                pending: Dict[str, List[str]] = {}
+                pairs: Dict[str, int] = {}
+                last_fp: Optional[Tuple[str, str, str]] = None
+                run = 0
+                max_repeat = 0
                 try:
                     with open(path, "r", encoding="utf-8", errors="replace") as f:
                         for line in f:
@@ -2960,15 +2982,47 @@ class GanLoop:
                                 continue
                             if not isinstance(rec, dict):
                                 continue
+                            records += 1
                             kind = rec.get("kind")
                             if kind == "tool_call":
-                                tool_calls = (tool_calls or 0) + 1
+                                tool_calls += 1
+                                name = str(rec.get("tool"))
+                                try:
+                                    canon = json.dumps(rec.get("input"),
+                                                       sort_keys=True,
+                                                       ensure_ascii=False,
+                                                       default=str)
+                                except Exception:  # noqa: BLE001
+                                    canon = repr(rec.get("input"))
+                                pending.setdefault(name, []).append(canon)
+                            elif kind == "tool_output":
+                                name = str(rec.get("tool"))
+                                queue = pending.get(name) or []
+                                canon = queue.pop(0) if queue else None
+                                output = str(rec.get("output"))
+                                if canon is None or redaction_mark in output:
+                                    # Unpairable / redacted: no comparable fact.
+                                    last_fp, run = None, 0
+                                    continue
+                                fp = (name, canon, output)
+                                if fp == last_fp:
+                                    run += 1
+                                else:
+                                    last_fp, run = fp, 1
+                                if run > max_repeat:
+                                    max_repeat = run
+                                if run >= 2:
+                                    pairs[name] = max(pairs.get(name, 1), run)
                             elif kind in issue_checks.ALL_STOPS:
                                 kinds.append(str(kind))
                 except Exception:  # noqa: BLE001 -- unreadable archive
                     continue
-                info = {"scanned": True, "kinds": kinds,
-                        "tool_calls": tool_calls, "path": path}
+                info = {"scanned": True, "records": records, "kinds": kinds,
+                        "tool_calls": tool_calls, "max_repeat": max_repeat,
+                        "repeat_pairs": [{"tool": t, "count": c}
+                                         for t, c in sorted(pairs.items())],
+                        "repeat_limit": getattr(self, "tool_repeat_limit", None),
+                        "path": path}
                 break
         except Exception:  # noqa: BLE001 -- advisory input
             info = None

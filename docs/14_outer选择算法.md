@@ -177,7 +177,7 @@ $$F_e = -\;w_1\cdot z_{\text{ref}}(\text{calibration\_error})\;+\;w_2\cdot z_{\t
   命中 = `X == truth`。`verified = 0` → `null`（$F_e$ 中性）。
   这一版替换掉"整届 verdict 向量 vs 一个共享 bit（均值涨没涨）"的旧口径——旧口径在 A1 上把**正确的** 19/20 条 `false` 判成 0.0 命中率。
 
-  **检查器（9 个，纯函数、只读节点已有事实；无配对检查器）**：
+  **检查器（10 个，纯函数、只读节点已有事实；无配对检查器）**：
 
   | key | 判据 |
   |---|---|
@@ -189,12 +189,13 @@ $$F_e = -\;w_1\cdot z_{\text{ref}}(\text{calibration\_error})\;+\;w_2\cdot z_{\t
   | `policy.accept-bias` / `policy.reject-bias` | 该标签预测占比 ≥ `bias_share`（**默认 0.65**），且 `n_valid ≥ min_samples` |
   | `policy.constant-output` | 单一预测标签占比 ≥ `constant_share` 且真值非单标签（平坦度是精确量，不受样本门槛限制） |
   | `delivery.incomplete` | `evaluated_coverage < 1.0`（有题没产出可评答案；2026-11 从 `cost.truncation` 拆出，docs/20 §6.16） |
+  | `process.repeat-loop` | 归档轨迹里连续 `(tool, input, output)` 完全相同达到**本 run 的** `loop.tool_repeat_limit`（默认 3；断路关闭时用 `issues.check.repeat_min`），或断流器记录 `tool_repeat_break` 存在（docs/20 §6.17） |
   | ~~`policy.overcorrection`~~ | **已删除**（docs/20 §6.15）：该键现为通用键、**无 checker**，只由 evaluator 判断 |
 
   `min_samples`（默认 10）只约束**分布类**判据：n=2 时占比只可能取 0/0.5/1（标准误 ~0.35，n=30 时 ~0.09），任何"偏置/翻转"都是噪声——宁可判不了，不要假判定。
   `constant_min_samples`（默认 6）是 `policy.constant-output` 的专用下限："每个样本同一个标签"对已记录的行是精确的，但"策略恒定"仍是**推断**（均衡题集上 n=2 全同有 25% 是巧合，n=6 降到 ~1.6%）。设 0 可关闭。
   `bias_share` 从 0.75 下调到 0.65 有实测依据：pilot 里 evaluator 正确报出的宽松偏置落在 0.67–0.70 accept（真值 0.50），旧阈值把真实缺陷判成"编造"。
-  仍未覆盖（`UNKNOWN`）：`design.toolset-mismatch`/`design.prompt-ineffective`/`process.*`/`generalization.overfit`/`calibration.*`/`policy.overcorrection`/`other.new`。
+  仍未覆盖（`UNKNOWN`）：`design.toolset-mismatch`/`design.prompt-ineffective`/`process.dead-end`/`process.observability`/`generalization.overfit`/`calibration.*`/`policy.overcorrection`/`other.new`。
 - 两维都是"越高越好"，Pareto 支配方向一致（漏洞 3 的方向问题）。
 - 权重：$\beta$=`fitness.beta_variance`(0.1)，$\lambda$=`fitness.lambda_novelty`(0.2)，$w_1$=`fitness.w1_calibration`(0.6)，$w_2$=`fitness.w2_verdict_stability`(0.4)（`loop.yaml` 可调）。
 
