@@ -1929,3 +1929,108 @@ retry 3（强制记录一次 + 一次重读余量，刻意不等于 blind，避�
 回归：`test_blind_reveal_gate`（改为显式传三个 cap）、`test_cost_keys`（保留键集合新增一项）、
 `run_tool_regression`（7 套，含 batch8 的"空 cfg 构造 GanLoop"用例）、`test_cm_eval_seat` 35、
 `test_budget_timeout` 27、`test_projection_hygiene` 7、`test_frozen`、`test_issue_board` 全绿。
+
+---
+
+# 10. polyglot 交付物对 evaluator 的可见性补足
+
+日期：2026-11-12
+范围：polyglot 的交付物是 unified diff（`report.json: prediction_kind="unified_diff"`），
+原文唯一持久位置是 `runs/<genid>/predictions.csv`——而 evaluator 的 read root 只有 task
+source + 自身源码（`frozen.py: ACCESS`），对 runs/ **物理缺席**；投影通道里它只见聚合计数
+（`delivery_audit` 六计数 + `solution_patch_summary`）。本批把交付物逐题形态补进**既有**
+投影键，零 allowlist 增长。
+
+## 10.1 病灶（两个真实运行）
+
+- **evo_1110_2007_s1（2026-11-10 交付链断链现场，§3/§7 注释所指）**：16 题 prediction 全是
+  1–3 句散文摘要（0 个 `diff --git`），gate 逐题 `rejected: "No valid patches in input"`
+  ×15 + `no_prediction` ×1。evaluator 侧当时只有 `delivery_audit` 的 `diff=0` 一个计数，
+  无从归属到题、也无从看到 gate 逐题原因。
+- **a6_taskonly_1027（前 gate 时代）**：每题 diff 的第一段 stanza 都是污染文件
+  `.gan_runtime/tools_load_report.json`；其中 2 题（cpp__yacht / python__grade-school）
+  **整份 prediction 只有污染 stanza**（402 字符）。raw head/tail 摘要都不可靠：head 被
+  stanza 顺序支配（恰好只显示污染），tail 是最后一段的结尾（归属不清）。
+
+## 10.2 决策（三条硬约束下的两层增量）
+
+硬约束：① 盲评纪律——投影不得携带测试结果；② 不开新读根——`runs/<genid>/` 里
+`predictions.csv` 与 `report.json`（完整 accuracy 信号）同目录，任何读根都让泄漏变成一次
+路径手滑，有界投影是唯一符合 default-deny 架构的路；③ 代价上界——run_summary 6000 /
+final_output_summary 12000 cap，逐题数据自带边界（行数 cap + 字段截断 + omitted 显式计数）。
+
+1. **L1 `_diff_delivery_summary`（task_runner）**：polyglot 分域的逐题交付物形状摘要，
+   挂既有 meta 键 `final_output_summary`（已在 `_EVALUATOR_META_KEYS`，evaluator 已单独
+   渲染该节，cap 12000）。每题：`blank / chars / n_stanzas / files`（cap 8 + omitted）/
+   `outside_solution`（对 `runs/<genid>/input/questions.csv` 的 `solution_paths` 白名单
+   分类，cap 8 + omitted）/ `no_solution_stanza` / `solution_head`（**第一段白名单内
+   stanza** 的前 160 字符，不是 raw head）。stanza 解析复用 gate 自己的
+   `split_file_stanzas`/`stanza_target`，与 gate 语义零漂移；输入只有 prediction 文件与
+   run 自身 questions 输入，**从不读 report.json**。白名单缺失时
+   `solution_paths_known=false`，分类字段整体缺席（诚实的"未知"，不是猜测）。
+2. **L2 `_gate_delivery_by_question`（task_runner）**：把 report.json 的
+   `solution_patch_apply`（父侧 pre-flight gate 的逐题结果）折叠进既有 meta 键
+   `delivery_audit`（polyglot-only，已在 allowlist）：`by_question`（每题状态词，cap 64 +
+   omitted）+ `problems`（非 ok 行，cap 10 + omitted；`gate_error` 截 120 字符、
+   dropped/rebuilt 文件各 cap 6）。同一具名主题（delivery chain）的形状内扩展，符合 §7
+   "named subject + named outcome state" 模式。
+3. **evaluator 渲染节措辞形状中立**（`evaluator.py _blind_instruction`）：原措辞以
+   "tail contains a complete conclusion" 锚定证明文本域，改为按域描述行形状（证明尾部 /
+   polyglot 解析形状）。
+
+## 10.3 泄漏面复核
+
+gate 状态词（ok/repaired/rejected/no_prediction）是**测试前**事实：rejected 的 patch 根本
+不派发，eval 容器短路。rejected⇒必 miss 的信息量与既已 sanctioned 的聚合投影
+（`compute_report_summary → solution_patch_summary`，"counts carry no benchmark signal"
+注释）完全同阶，本批只加**逐题归属**。`resolved/unresolved/incomplete` 与 report.json 其余
+outcome 族一律不读；守卫以词表断言钉住（见 §10.4）。
+
+## 10.4 校验
+
+- `scripts/local/test_projection_hygiene.py` **7→24 断言**：polyglot 投影 8 组——投影键
+  集合不变（`final_output_summary`/`delivery_audit` 仍在 allowlist）；污染行
+  `outside_solution`+`no_solution_stanza` 分类；纯污染行标记；散文行 `n_stanzas=0`
+  （交付链断链形态）；空白行保持 blank；两个投影 JSON 无 `_SENSITIVE` 键且无 outcome 词
+  （resolved/unresolved/incomplete/accuracy/points_percentage/overall_）；
+  `solution_paths_known` 缺失降级诚实；gate 投影 cap（64/10/6/120）与条件缺席语义、
+  None 降级。盲评纪律 3 组——通用断言 "meta_view ∩ _SENSITIVE = ∅"（键名级精确相等）；
+  `benchmark_score`/`fitness_score` 显式回归钉；实测泄漏形态端到端钉（含 0.75 实测分的
+  meta 按 allowlist 渲染必须 score-free）。
+- 真实数据功能验证（只读）：a6_taskonly predictions → 污染逐题暴露
+  （`outside_solution=[.gan_runtime/tools_load_report.json]`，2 题 `no_solution_stanza`）；
+  evo_1110 report → 16 题 `by_question` 全状态 + 10 题 problems（cap 生效）。
+- 回归：`run_tool_regression.py` 7/7 套件全绿；改动文件 `py_compile` 通过。已知无关失败：
+  `test_patch_outcome_label.py` C1 在**未含本批任何改动的 HEAD（a977dac）上即失败**
+  （该提交把 `harness.infra` 改确认型后，`no_patch` 不再强制 ABSENT，旧断言未同步），
+  与本批无关，未在本批顺手修。
+- 改动面：`gan/framework/task_runner.py`（两个新 helper + 分域构造 + delivery_audit 合并，
+  净增约 200 行含注释）、`gan/roles/evaluator.py`（措辞，净增约 8 行）、
+  `gan/framework/loop.py`（allowlist 移除两键 + 否决理由注释）。**判定逻辑零改动**
+  （`_classify_zero_coverage` 读的 rows/nonempty/diff 字段不受新增键影响；无消费者读
+  meta_view 的 benchmark_score/fitness_score）。
+
+## 10.5 盲评纪律缺口修复（并入本批）
+
+- **缺口**：`benchmark_score`/`fitness_score` 由 a154940 进入 `_EVALUATOR_META_KEYS`，
+  叠加 task_runner 节点构造期写入实测分（`benchmark_score = score`，None 仅在
+  coverage==0/imputed），使 measured 轮盲评 prompt 经 meta 通道携带本轮真实分
+  （已用真实 `_blind_instruction` 渲染复现），与盲评卫生注释（`loop.py` evaluate 调用点）、
+  docs/9 §5.3 相悖；原守卫只钉 `imputed_score`，未覆盖。
+- **修法（方案 A，已实施）**：两键移出 `_EVALUATOR_META_KEYS`（键仍在节点 meta，框架
+  消费方不受影响；evaluator 的唯一合法消费方是 `evaluate()` 的专用参数——reveal 阶段与
+  C1 消融，meta 副本本无读者）。allowlist 注释记录否决理由：方案 B（渲染点 pop）留下
+  allowlist/渲染两个真相源，易再漂移（_report_view 单源化的教训）；方案 C（reveal 阶段
+  二次渲染 meta_view）无必要——reveal 已有专用参数通道。
+- **守卫**：通用断言 "meta_view ∩ _SENSITIVE = ∅"（键名级精确相等——`_SENSITIVE` 单源
+  同时约束 report_view 与 meta allowlist 两个投影面）+ 两键显式回归钉 + 实测泄漏形态
+  端到端钉。`delivery_audit` 保留投影（§10.2 L2 的载体）。
+
+## 10.6 未做（明确划界）
+
+- **diff 全文/代码内容投影**：不做——内容通道已存在（任务轨迹的 `write_file` tool_call
+  input 带全文，`read_trajectory` 分段 fetch），投影放全文会顶爆 6000 cap 并模糊
+  "投影=有界事实"的契约。
+- **run-dir 读根**：否决（§10.2 约束②）。
+- **`solution_patch_apply` 进 `compute_report_summary`**：否决——该通道全域共享、走
+  run_summary 6000 cap，且绕过 delivery_audit 的具名主题边界。

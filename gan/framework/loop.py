@@ -82,13 +82,20 @@ _EVALUATOR_META_KEYS = (
     "design_stripped",         # healing record
     "harness_rc", "invalid_reason", "score_status", "imputed",
     "admission", "fault_owner", "failure_stage", "artifact_valid",
-    "benchmark_score", "fitness_score", "delivery_audit",
+    "delivery_audit",
     "modify_depth",
     "final_output_summary",
     # deliberately NOT here: "records" (planner rationale), "receipt" (projected
     # separately, see _receipt_for_evaluator), "delta_vs_parent" (selection
     # pressure must not be fittable), "feedback", "run_dir"/"report_path"/
     # "report_sha"/"design_path"/"model" (paperwork, not judgement input).
+    # Also NOT here (docs/20 §10.5): "benchmark_score"/"fitness_score" — the
+    # a154940 allowlist entry let the measured round's REAL score ride this
+    # projection into the BLIND-phase prompt (task_runner stamps node meta at
+    # construction), defeating the blind discipline. The evaluator's ONLY
+    # legitimate benchmark_score consumer is the dedicated evaluate()
+    # argument (reveal phase / C1 ablation) — the meta copy had no reader.
+    # Guard: test_projection_hygiene pins meta_view ∩ _SENSITIVE = ∅.
 )
 
 

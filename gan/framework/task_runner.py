@@ -140,6 +140,190 @@ def _final_output_summary(
     return summary
 
 
+def _polyglot_solution_paths(
+    questions_path: Optional[str],
+) -> Dict[str, List[str]]:
+    """question_id -> declared solution paths, from the run's questions input.
+
+    The polyglot questions CSV carries the per-instance ``solution_paths``
+    whitelist (gan_utils.load_instances, also used by the pre-flight gate's
+    ``PatchPreflight.solution_paths``). Reading the RUN'S OWN input file keeps
+    the classification tied to what the child was actually told.
+    """
+    out: Dict[str, List[str]] = {}
+    if not questions_path or not os.path.isfile(questions_path):
+        return out
+    try:
+        with open(questions_path, "r", encoding="utf-8", newline="") as stream:
+            for row in csv.DictReader(stream):
+                qid = str(row.get("question_id") or "")
+                raw = row.get("solution_paths")
+                raw = raw if isinstance(raw, str) else "[]"
+                try:
+                    paths = json.loads(raw)
+                except (TypeError, ValueError):
+                    paths = []
+                if qid:
+                    out[qid] = [str(p) for p in (paths or [])
+                                if str(p).strip()]
+    except (OSError, csv.Error):
+        return {}
+    return out
+
+
+def _diff_delivery_summary(
+    predictions_path: str,
+    questions_path: Optional[str] = None,
+    max_rows: int = 50,
+    max_files: int = 8,
+    head_chars: int = 160,
+) -> Dict[str, Any]:
+    """Bounded, score-free per-question DELIVERABLE shape for polyglot.
+
+    The prediction IS a unified diff (domains.yaml output_contract; report.json
+    ``prediction_kind="unified_diff"``), so a row's informative face is its
+    PARSED SHAPE — stanza count, touched paths, and which of them fall OUTSIDE
+    the declared solution-path whitelist — not a text excerpt. Text is bounded
+    to the head of the FIRST solution-path stanza: raw heads are stanza-order
+    biased (field evidence a6_taskonly_1027: a contaminated
+    ``.gan_runtime/tools_load_report.json`` stanza led EVERY row, so the raw
+    head showed exactly the file that was never part of the solution, while
+    the actual solution code sat at the tail).
+
+    Score-free by construction: built from the prediction file and the run's
+    questions input ONLY — never from report.json (no resolved/unresolved).
+    Stanza parsing reuses the gate's own helpers (split_file_stanzas /
+    stanza_target), so the classification cannot drift from the gate's.
+    """
+    from gan.framework.polyglot_patch_repair import (stanza_target,
+                                                     split_file_stanzas)
+
+    summary: Dict[str, Any] = {
+        "source": "predictions.csv", "rows": [], "omitted_rows": 0,
+        "solution_paths_known": False,
+    }
+    solution_by_qid = _polyglot_solution_paths(questions_path)
+    if solution_by_qid:
+        summary["solution_paths_known"] = True
+    try:
+        with open(predictions_path, "r", encoding="utf-8", newline="") as stream:
+            for index, row in enumerate(csv.DictReader(stream)):
+                if index >= max_rows:
+                    summary["omitted_rows"] += 1
+                    continue
+                qid = str(row.get("question_id") or index)
+                value = str(row.get("prediction") or "")
+                entry: Dict[str, Any] = {
+                    "question_id": qid,
+                    "blank": not bool(value.strip()),
+                    "chars": len(value),
+                }
+                if entry["blank"]:
+                    summary["rows"].append(entry)
+                    continue
+                stanzas = split_file_stanzas(value)
+                targets: List[str] = []
+                for stanza in stanzas:
+                    old, new = stanza_target(stanza)
+                    target = new or old
+                    if target and target not in targets:
+                        targets.append(target)
+                entry["n_stanzas"] = len(stanzas)
+                entry["files"] = targets[:max_files]
+                if len(targets) > max_files:
+                    entry["files_omitted"] = len(targets) - max_files
+                known = solution_by_qid.get(qid)
+                if known is not None:
+                    allowed = set(known)
+                    outside = [t for t in targets if t not in allowed]
+                    if outside:
+                        entry["outside_solution"] = outside[:max_files]
+                        if len(outside) > max_files:
+                            entry["outside_omitted"] = len(outside) - max_files
+                    head = None
+                    for stanza in stanzas:
+                        old, new = stanza_target(stanza)
+                        if (new or old) in allowed:
+                            head = stanza
+                            break
+                    entry["no_solution_stanza"] = head is None
+                    if head is not None:
+                        entry["solution_head"] = head[:head_chars]
+                summary["rows"].append(entry)
+    except Exception as exc:
+        summary["error"] = f"{type(exc).__name__}: {exc}"[:300]
+    return summary
+
+
+def _gate_delivery_by_question(
+    report: Optional[Dict[str, Any]],
+    max_by_question: int = 64,
+    max_problems: int = 10,
+    max_files: int = 6,
+    error_chars: int = 120,
+) -> Optional[Dict[str, Any]]:
+    """Per-question pre-flight gate statuses, bounded, for ``delivery_audit``.
+
+    Folds report.json's ``solution_patch_apply`` (the per-question outcome of
+    the parent-side pre-flight gate: ok / repaired / rejected / no_prediction)
+    into the polyglot ``delivery_audit`` projection: ``by_question`` carries
+    the STATUS WORD of every row (a few chars each), ``problems`` lists the
+    non-ok rows with their bounded gate evidence (gate_error trimmed,
+    dropped/rebuilt file lists capped).
+
+    Score-free by construction: gate statuses are decided BEFORE any docker
+    eval runs (a rejected patch is dispatched to NOTHING), and the aggregate
+    counts are already a sanctioned projection
+    (task_execution.compute_report_summary → solution_patch_summary) — this
+    only adds per-question ATTRIBUTION to facts the evaluator already sees in
+    aggregate. The report's outcome family (resolved/unresolved/incomplete)
+    is never read here.
+    """
+    if not isinstance(report, dict):
+        return None
+    apply_map = report.get("solution_patch_apply")
+    if not isinstance(apply_map, dict) or not apply_map:
+        return None
+    by_question: Dict[str, str] = {}
+    problems: List[Dict[str, Any]] = []
+    for qid, info in apply_map.items():
+        info = info if isinstance(info, dict) else {}
+        status = str(info.get("status") or "unknown")
+        by_question[str(qid)] = status
+        if status == "ok":
+            continue
+        problem: Dict[str, Any] = {"question_id": str(qid), "status": status}
+        gate_error = info.get("gate_error")
+        if gate_error:
+            problem["gate_error"] = str(gate_error)[:error_chars]
+        residual = info.get("residual_error")
+        if residual:
+            problem["residual_error"] = str(residual)[:error_chars]
+        dropped = [str(x) for x in (info.get("dropped_files") or [])]
+        rebuilt = [str(x) for x in (info.get("rebuilt_files") or [])]
+        if dropped:
+            problem["dropped_files"] = dropped[:max_files]
+            if len(dropped) > max_files:
+                problem["dropped_omitted"] = len(dropped) - max_files
+        if rebuilt:
+            problem["rebuilt_files"] = rebuilt[:max_files]
+            if len(rebuilt) > max_files:
+                problem["rebuilt_omitted"] = len(rebuilt) - max_files
+        problems.append(problem)
+    out: Dict[str, Any] = {}
+    if len(by_question) > max_by_question:
+        out["by_question"] = dict(list(by_question.items())[:max_by_question])
+        out["by_question_omitted"] = len(by_question) - max_by_question
+    else:
+        out["by_question"] = by_question
+    if len(problems) > max_problems:
+        out["problems"] = problems[:max_problems]
+        out["problems_omitted"] = len(problems) - max_problems
+    elif problems:
+        out["problems"] = problems
+    return out
+
+
 # Only a PROPOSED patch that produced no new code commit is a rejection.
 # "No patch proposed this round" is the normal case and must not masquerade as
 # one (it would report rejected:true to the receipt / events / evaluator
@@ -954,6 +1138,14 @@ class DomainTaskRunner:
         report_summary = tx.compute_report_summary(report, self.num_samples, self.output_contract)
         delivery_audit = _prediction_delivery_audit(predictions_path, self.domain)
         if delivery_audit is not None:
+            # docs/20 §7: fold the per-question PRE-FLIGHT gate statuses into
+            # the delivery audit — per-question ATTRIBUTION for facts the
+            # evaluator already sees in aggregate (solution_patch_summary).
+            # Score-free by construction (pre-test statuses only;
+            # resolved/unresolved are never read).
+            gate_by_q = _gate_delivery_by_question(report)
+            if gate_by_q:
+                delivery_audit.update(gate_by_q)
             report_summary["delivery_audit"] = delivery_audit
         # polyglot patch-gate aggregate (counts only): one durable event per
         # generation so the repaired/rejected rates are greppable in
@@ -968,10 +1160,20 @@ class DomainTaskRunner:
                 print(f"[WARN] solution_patch_apply event write failed: {e}")
 
         report_sha = scores.sha256_file(report_path)
+        # Bounded per-question DELIVERABLE summaries, per domain's prediction
+        # representation (docs/20 §7): imo_proof's prediction is long proof
+        # TEXT (the tail matters); polyglot's prediction is a unified DIFF
+        # whose informative face is the parsed shape + whitelist
+        # classification. Both are score-free: built from the prediction file
+        # and the run's own input only, never from report.json's outcome
+        # family.
         final_output_summary = None
         if self.domain == "imo_proof":
             final_output_summary = _final_output_summary(
                 os.path.join(output_path, "predictions.csv"))
+        elif self.domain == "polyglot":
+            final_output_summary = _diff_delivery_summary(
+                predictions_path, questions_path)
         # copy small evidence out of the ephemeral work dir (which is pruned)
         try:
             evid = paths.runs_dir(self.output_dir, genid)
