@@ -115,12 +115,14 @@ surfaces, and each surface has exactly ONE key (2026-11-26 ruling, recorded so
 a same observation cannot be filed under two of them):
 
 * **archive layer** -- is the run's own TRANSCRIPT complete? The archived
-  ``task.jsonl`` against the report's own step count. Ownership PENDING: the
-  ratio checker exists (``issue_checks``, registered under the retired
-  ``process.observability`` name -- dead code: retired keys cannot be raised)
-  and the ruling on its final home (a dedicated agent-side key vs a framework
-  ``harness.trace-thin``) is deferred. Until that lands, an archive-thin
-  observation goes to ``other.new``;
+  ``task.jsonl`` against the report's own step count.
+  ``process.missing-record`` (2026-11-26, re-homed from the retired
+  ``process.observability`` checker): PLANNER-owned, because the attribution
+  invariant makes the residual cause agent-side -- the main-archive
+  ``trajectory.collect`` failure invalidates the generation BEFORE evaluation,
+  so any evaluated generation's thin transcript is what the AGENT's own record
+  policy wrote (the 2026-11-08 balrog incident was the agent's
+  construction-time truncation).
 * **grant layer** -- can the role READ what the broker granted it?
   ``access.grant-broken`` (mechanical: the grant-time self-check). This layer
   is about the role WORKSPACE; the task agent never writes there;
@@ -135,16 +137,13 @@ refused seat: the evaluator was never fed), not a member of this family.
 
 Agent-side causes -- the planner-channel gap
 --------------------------------------------
-The three surfaces above are all framework-owned, so a defect whose ROOT CAUSE
-lives in the task agent's own design (its history-window policy, a run that
-never makes the calls its deliverable requires) has no planner-routable key
-today. The measured case: the 2026-11-08 balrog incident (transcript truncated
-at construction -- the AGENT's policy) and the 9/12 ``process.observability``
-misfiles (sessions that made no tool calls -- an observation that was REAL,
-filed under a framework-subject key). Both facts are currently expressible
-only as ``other.new``. A dedicated planner-owned key (owner=planner so the
-carry reaches the design surface) is DESIGNED but deferred; until it lands,
-``other.new`` with the layer named in the description is the honest filing.
+The ARCHIVE layer's agent-side cause now has its planner-routable key
+(``process.missing-record`` above). Still without one: the VIEW layer's
+agent-side shape -- a run that never makes the calls its deliverable requires
+(the 9/12 ``process.observability`` misfiles were exactly this: sessions that
+made no tool calls, an observation that was REAL but filed under a
+framework-subject key). Until a dedicated key lands, that shape goes to
+``other.new`` with the layer named in the description.
 """
 from __future__ import annotations
 
@@ -282,6 +281,38 @@ ISSUE_KEYS: Dict[str, Tuple[str, str, Tuple[str, ...]]] = {
                             "the final answer asserts an action or verification "
                             "the trajectory does not contain",
                             (SCOPE_ANY,)),
+    # The RECORD half of the process family (2026-11-26, re-homed from the
+    # retired `process.observability` checker): not "it said it did"
+    # (`false-claim`) but "it did it and its own transcript does not contain
+    # it". PLANNER-owned by the attribution invariant: the main-archive
+    # `trajectory.collect` failure invalidates the generation BEFORE
+    # evaluation, so an evaluated generation whose transcript is thinner than
+    # the steps it claims lost those rows to its OWN record policy (the
+    # 2026-11-08 balrog incident: the agent truncated its transcript at
+    # construction, 10 episodes / 98 step children archived as 10 rows).
+    # VALID WHILE that invariant holds -- if a partial framework-side archive
+    # failure can ever reach an evaluated generation, re-review the owner.
+    # Boundaries (none is an alias):
+    #   * `harness.read-surface`  -- the evaluator's VIEW is too small while
+    #     the archive is intact; if the archive itself is thin, the root cause
+    #     is HERE (and the view complaint is a consequence);
+    #   * `harness.infra`         -- the total-loss shape (no report / crashed
+    #     seat: the evaluator was never fed at all);
+    #   * `process.false-claim`   -- record > work (a claim the trajectory
+    #     lacks); this is work > record. They may coincide on one run; file
+    #     each for its own fact.
+    #   * DELIBERATE tampering with the own transcript is NOT this key --
+    #     that is the deferred ledger tamper-detection (step 2), not a
+    #     record-policy defect.
+    # The MECHANICAL check reads the archived ``task.jsonl`` row count against
+    # the report's own ``steps_total`` (issue_checks; healthy runs measure
+    # 2.0-3.0 rows per step, the floor 1.0 has a 2x margin, the incident sat
+    # at ~0.1).
+    "process.missing-record": (OWNER_PLANNER,
+                              "the run's own transcript holds fewer rows than "
+                              "the steps it claims (steps the agent took but "
+                              "never logged)",
+                              (SCOPE_ANY,)),
 
     # The EPISODE mirror shape (adopted from outer-supernode at the
     # 2026-11-26 merge): not re-trying (`dead-end`) but reaching NEW states
@@ -482,13 +513,19 @@ RETIRED_KEYS: Dict[str, Tuple[str, str]] = {
          "merged into delivery.contract-violation (one universal key, fact "
          "dispatch: contract_ok in label domains, delivery_audit / the solution "
          "gate in polyglot; docs/20 §6.19)"),
-    # REHOMED: same phenomenon, wrong family (the subject is the read surface,
-    # not the task agent's process).
+    # REHOMED twice (2026-11-26): the VIEW sense lives in
+    # `harness.read-surface` (docs/20 §6.20 -- capped render / redaction /
+    # out-of-visible-set); the MEASURED sense (archived rows vs the report's
+    # own steps_total -- the 2026-11-08 transcript-truncation incident) is
+    # `process.missing-record`, planner-owned by the attribution invariant.
+    # The old name is retired because its subject ("the task agent's process")
+    # invited exactly the misfiling it suffered: 9 of 12 measured raises were
+    # filed on sessions that simply made no tool calls.
     "process.observability":
         (OWNER_FRAMEWORK,
-         "rehomed as harness.read-surface (docs/20 §6.20): the archive always "
-         "exists for an evaluated generation, so the claim is about the rendered "
-         "view being capped / redacted / out of the visible set"),
+         "split at rehoming: the view sense is harness.read-surface, the "
+         "measured record sense is process.missing-record (the archived rows "
+         "vs the report's own steps_total)"),
 }
 RETIRED_KEY_NAMES: Tuple[str, ...] = tuple(RETIRED_KEYS)
 

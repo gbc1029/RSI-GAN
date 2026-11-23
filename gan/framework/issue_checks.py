@@ -128,9 +128,10 @@ DEFAULT_PARAMS: Dict[str, float] = {
     # Traced episodes needed before a share claim is decidable (aborted episodes
     # carry no trace, so the denominator is smaller than the episode count).
     "behavior_min_episodes": 4,
-    # `process.observability` (2026-11-21). The archived task transcript must
-    # carry at least this many rows PER STEP: a step child writes its own
-    # assistant/tool rows, so one step never lands as one row.
+    # `process.missing-record` (2026-11-26, was `process.observability`). The
+    # run's OWN transcript must carry at least this many rows PER STEP: a step
+    # child writes its own assistant/tool rows, so one step never lands as one
+    # row.
     #
     # Measured on three healthy runs (rows / steps_total):
     #   2.67, 2.02, 2.00 (run #8)  3.00 / 3.00 / 3.00 (run #7)  3.00 / 3.00 / 3.00 (run #6)
@@ -138,7 +139,7 @@ DEFAULT_PARAMS: Dict[str, float] = {
     # historical failure it exists to catch (2026-11-08 `balrog_verify_1108a`:
     # 10 episodes / 98 step children archived as 10 rows, i.e. ~0.1) sits an
     # order of magnitude BELOW it.
-    "observability_min_rows_per_step": 1.0,
+    "min_rows_per_step": 1.0,
 }
 
 #: Reasons that can appear on a generation the EVALUATOR ACTUALLY SEES.
@@ -206,10 +207,11 @@ def generation_facts(node: Any) -> Dict[str, Any]:
         # tool_calls, path}``. ``None`` = no archive for this generation ->
         # undecidable, never "the session ended normally".
         "stop": None,
-        # Observability of the generation's own trace (stamped by the loop from
-        # the archive + report): how many JSONL rows the evaluator can actually
-        # read, against how many steps the run claims to have taken. None = the
-        # archive or the report is absent -> `process.observability` undecidable.
+        # Record fidelity of the generation's own trace (stamped by the loop
+        # from the archive + report): how many JSONL rows the evaluator can
+        # actually read, against how many steps the run claims to have taken.
+        # None = the archive or the report is absent ->
+        # `process.missing-record` undecidable.
         "trajectory_rows": None,
         "steps_total": None,
     }
@@ -999,36 +1001,47 @@ def _chk_grant_broken(facts: Dict[str, Any], p: Dict[str, float]) -> Check:
 # criterion needs paired question ids + ``accuracy_by_ground_truth`` projected
 # into ``report_summary`` (both blind-protocol sensitive -> they must also join
 # ``trajectory._SENSITIVE``).
-def _chk_observability(facts: Dict[str, Any], p: Dict[str, float]) -> Check:
-    """The evaluator could NOT see the generation's own steps.
+def _chk_missing_record(facts: Dict[str, Any], p: Dict[str, float]) -> Check:
+    """The run's own transcript holds fewer rows than the steps it claims.
 
-    This is the defect that blinded the evaluator for a whole round before anyone
-    noticed (2026-11-08: the task agent truncates its transcript at construction,
-    so a multi-step episode kept only its LAST step; 10 episodes / 98 step
-    children archived as 10 rows). The framework-owned mitigation is the parent
-    dropping such a reset, but nothing MEASURED the outcome until now.
+    The archive-integrity checker of the retired ``process.observability``
+    name, re-homed 2026-11-26 onto the planner-owned
+    ``process.missing-record``. The measured defect it exists for blinded the
+    evaluator for a whole round before anyone noticed (2026-11-08: the task
+    agent truncates its transcript at construction, so a multi-step episode
+    kept only its LAST step; 10 episodes / 98 step children archived as 10
+    rows).
 
-    The rule is a ratio against the report's own step count, because a step child
-    writes several rows (its assistant/tool turns), never one:
-    ``rows < steps_total * observability_min_rows_per_step`` -> PRESENT.
+    WHY IT IS PLANNER-OWNED (the attribution invariant): the main-archive
+    ``trajectory.collect`` failure invalidates the generation BEFORE
+    evaluation, so for any evaluated generation the archive pipeline provably
+    did NOT lose the steps -- a thin transcript is what the AGENT's own record
+    policy wrote. The ratio, not a row cap, is the rule: a step child writes
+    SEVERAL rows (its assistant/tool turns), never one, so
+    ``rows < steps_total * min_rows_per_step`` -> PRESENT.
 
-    Both facts are stamped by the loop (archive + report are I/O). Missing either
-    is UNKNOWN: a question-domain generation has no `steps_total`, and its
-    per-question transcript cannot be judged by this line.
+    Both facts are stamped by the loop (archive + report are I/O). Missing
+    either is UNKNOWN: a question-domain generation has no ``steps_total``,
+    and its per-question transcript cannot be judged by this line.
     """
     rows = facts.get("trajectory_rows")
     steps = facts.get("steps_total")
     if not isinstance(rows, int) or not isinstance(steps, (int, float)) or steps <= 0:
         return _unknown("needs the archived row count AND the report's steps_total")
-    floor = float(p.get("observability_min_rows_per_step",
-                        DEFAULT_PARAMS["observability_min_rows_per_step"]))
+    floor = float(p.get("min_rows_per_step",
+                        DEFAULT_PARAMS["min_rows_per_step"]))
     ratio = float(rows) / float(steps)
+    if ratio < floor:
+        detail = (f"{rows} rows for {int(steps)} steps ({ratio:.2f}/step, "
+                  f"floor {floor:.2f}) -- the run's own transcript dropped "
+                  f"steps it claims (agent-side record policy; a framework "
+                  f"collect failure would have voided this generation)")
+    else:
+        detail = (f"{rows} rows for {int(steps)} steps ({ratio:.2f}/step, "
+                  f"floor {floor:.2f})")
     return _flag(ratio < floor, {"rows": int(rows), "steps": int(steps),
                                  "rows_per_step": ratio, "floor": floor},
-                 f"{rows} rows for {int(steps)} steps ({ratio:.2f}/step, floor {floor:.2f})")
-
-
-
+                 detail)
 
 
 _PAIR_CHECKERS: Dict[str, Callable[[Dict[str, Any], Dict[str, Any],
@@ -1043,12 +1056,11 @@ _CHECKERS = {
     # key (the episode-layer mechanical evidence for "never backtracked";
     # outside an episode domain it answers UNKNOWN).
     "process.dead-end": _chk_dead_end,
-    # process.observability: FROZEN at the 2026-11-26 merge -- the key is
-    # RETIRED in issue_keys.py, so this registration is DEAD CODE (no raise
-    # can ever bind to it); kept pending the archive-layer ruling
-    # (dedicated agent-side key vs harness.trace-thin). Exempted from the
-    # checker-subset-of-live-vocabulary assertion.
-    "process.observability": _chk_observability,
+    # process.missing-record: the archive-integrity checker re-homed at the
+    # 2026-11-26 follow-up from the retired `process.observability` name.
+    # PLANNER-owned (see issue_keys for the attribution invariant), so a thin
+    # transcript finally reaches the party whose record policy can fix it.
+    "process.missing-record": _chk_missing_record,
     "delivery.contract-violation": _chk_contract_violation,
     "access.grant-broken": _chk_grant_broken,
     "policy.accept-bias": lambda f, p: _bias(f, p, "accept"),

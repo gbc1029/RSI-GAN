@@ -664,6 +664,11 @@ class GanLoop:
                 cfg.get("issues.check.degenerate_revisit_share", 0.8)),
             "behavior_min_episodes": int(
                 cfg.get("issues.check.behavior_min_episodes", 4)),
+            # process.missing-record's archive-integrity floor (2026-11-26;
+            # the origin line shipped the param DEFAULT-only -- loop.yaml had
+            # no key and this dict never read it, so the override was dead).
+            "min_rows_per_step": float(
+                cfg.get("issues.check.min_rows_per_step", 1.0)),
         }
         self.eval_samples = int(cfg.get("eval.eval_samples", 3))
         self.eval_base_ref = str(cfg.get("eval.eval_base", "eval_base"))
@@ -4244,7 +4249,7 @@ class GanLoop:
     def _trajectory_row_count(self, genid: Any) -> Optional[int]:
         """Rows in the generation's archived task transcript (None when absent).
 
-        `process.observability` divides this by the report's step count, so the
+        `process.missing-record` divides this by the report's step count, so the
         number must be the ARCHIVED rows -- what the evaluator can actually read
         -- not what the run intended to write. Any outer directory is accepted
         (the archive path carries the outer, and a resumed run may have written

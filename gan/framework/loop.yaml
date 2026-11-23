@@ -237,6 +237,12 @@ issues:
     discrimination_z: 1.28      # 上面那条的置信界（1.28 = 单侧 90%）。判定用**区间**：
                                 # 上界 ≤ bar -> PRESENT（确认无区分力），下界 ≥ bar ->
                                 # ABSENT，夹在中间 -> UNKNOWN（灰区不硬判）。见 docs/20 §6.21。
+    min_rows_per_step: 1.0      # process.missing-record（归档完整性，2026-11-26 从
+                                # 退役的 process.observability checker 划归）：
+                                # 归档转录每步行数下限。健康 run 实测 2.0–3.0 行/步
+                                # （三个 run），1.0 留 2× 健康余量；要抓的 2026-11-08
+                                # 事故（agent 构造期截断，10 局/98 步归档成 10 行，
+                                # ~0.1）低一个数量级。
     # 注：曾有的 `acc_tol`（policy.overcorrection 的配对判据容差）已随判据一并删除，
     # 见 docs/20 §6.15 —— 那个键现在没有 checker，只由 evaluator 判断。
     # process.dead-end（episode 域）：两个信号任一命中即 PRESENT。
