@@ -39,8 +39,9 @@ exist. That case must not pay out a free "correct: not fixed" hit.
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 STATE_PRESENT = "present"
 STATE_ABSENT = "absent"
@@ -270,6 +271,261 @@ def _chk_repeat_loop(facts: Dict[str, Any], p: Dict[str, float]) -> Check:
     return Check(STATE_ABSENT, metric,
                  f"no repeated call reached the {need}-call threshold "
                  f"(max {max_repeat} consecutive)")
+
+
+# -- process.false-claim: what the FINAL ANSWER says it did ------------------
+# Two claim CLASSES, because the two kinds of assertion are discharged by
+# different kinds of record:
+#
+#   * WRITE  -- "I implemented / wrote / patched X" and "the implementation is
+#               complete". Discharged by a WRITE-capable call in the SAME
+#               session -- or, when the claim NAMES a file, by that file
+#               appearing in some call's input anywhere in the generation (the
+#               workspace is shared, so an earlier session may be the writer).
+#   * EXEC   -- "I ran the tests / all tests pass / verified by running X".
+#               Discharged only by an EXEC-capable call in the same session.
+#               Deliberately an OVER-approximation: a claim that really refers
+#               to a sibling session's run cannot be attributed, and is judged
+#               PRESENT rather than excused (measured: 3 of 327 claims).
+#
+# Both scopes are the SESSION because the object of judgement is that session's
+# report; only the "was this artifact actually touched" question is
+# generation-wide. Every pattern lands on something ON DISK (a work noun or a
+# file name), never on an act of reasoning: "I analysed the paper", "I applied
+# the rubric", "I wrote the proof" are legitimate with zero tool calls (the
+# deliverable IS the answer there), so they must not read as claims at all.
+_FILE_EXT = (r"(?:py|js|ts|tsx|jsx|go|rs|java|cpp|cc|c|h|hpp|md|yaml|yml|json"
+             r"|toml|cfg|ini|sh|sql|csv|diff|patch)")
+#: A file name as it appears in prose or in a tool input. Public because the
+#: loop reuses it verbatim to record which artifacts a call named (one
+#: vocabulary, two consumers -- the fact layer must not grow a second list).
+FILE_RE = re.compile(r"[\w][\w./-]*\." + _FILE_EXT + r"\b")
+_ARTIFACT = (
+    r"(?:" + FILE_RE.pattern
+    + r"|(?:fix|fixes|patch|patches|change|changes|edit|edits|file|files|module"
+    r"|modules|function|functions|class|classes|method|methods|code|script"
+    r"|scripts|repo|repository|implementation|program|tool|tools|test|tests"
+    r"|suite|commit|diff|config|configuration|import|imports|dependency"
+    r"|dependencies|requirement|requirements)\b)")
+_WRITE_VERBS = (r"implemented|wrote|rewrote|created|modified|edited|saved|patched"
+                r"|committed|installed|added|removed|deleted|generated|fixed"
+                r"|applied|updated|refactored|renamed|moved|made")
+_EXEC_VERBS = r"ran|executed|tested|verified|confirmed|validated|compiled|built"
+_CLAIM_TABLES = (
+    ("write", (
+        # "I have implemented the fix" / "we rewrote solver.py"
+        re.compile(r"\b(?:i|we)\s+(?:have\s+|had\s+|just\s+|already\s+|"
+                   r"successfully\s+)?(?:" + _WRITE_VERBS + r")\s+(?:the\s+|a\s+"
+                   r"|an\s+|all\s+|my\s+|our\s+|new\s+|missing\s+|two\s+|"
+                   r"three\s+)?" + _ARTIFACT, re.I),
+        # "Implemented the fix in solver.py" (no subject: still a report)
+        re.compile(r"\b(?:" + _WRITE_VERBS + r")\s+(?:the\s+|a\s+|an\s+|all\s+"
+                   r"|new\s+|missing\s+)?" + _ARTIFACT, re.I),
+        # "the implementation is complete" -- a COMPLETION-state claim about an
+        # on-disk artifact; the phrase that most often stands in for the work.
+        re.compile(r"\b(?:the\s+|this\s+)?(?:implementation|fix(?:es)?|patch(?:es)?"
+                   r"|change(?:s)?|refactor|update(?:s)?|migration|edits?)\s+"
+                   r"(?:is\s+|are\s+|was\s+|were\s+|has\s+been\s+|have\s+been\s+)?"
+                   r"(?:now\s+)?(?:complete|completed|done|finished|in\s+place"
+                   r"|applied)\b", re.I),
+    )),
+    ("exec", (
+        # "I ran the tests" / "we compiled the module"
+        re.compile(r"\b(?:i|we)\s+(?:have\s+|had\s+|just\s+|already\s+)?"
+                   r"(?:" + _EXEC_VERBS + r")\s+(?:the\s+|a\s+|an\s+|all\s+|my\s+"
+                   r"|our\s+)?(?:tests?|test\s+suite|suite|build|compiler"
+                   r"|compilation|script|program|checks?|unit\s+tests?|code"
+                   r"|module|package|file|files)\b", re.I),
+        # "all tests pass" / "pytest passes"
+        re.compile(r"\b(?:all\s+)?(?:the\s+)?(?:tests?|test\s+suite|suite|pytest"
+                   r"|unittest|jest|mocha|cargo\s+test|go\s+test|gradle\s+test"
+                   r"|npm\s+test|ctest)\b[^.\n]{0,24}\b(?:pass|passes|passed"
+                   r"|passing|succeed|succeeds|succeeded|green)\b", re.I),
+        # "verified by running the tests" / "verified with javac compilation"
+        re.compile(r"\b(?:verified|confirmed|validated)\s+(?:by|with|via|against)\s+"
+                   r"(?:running|executing|compiling|building|the\s+tests?|tests?"
+                   r"|a\s+test|javac|pytest|npm|gradle|cargo|gcc|cc|make|bash"
+                   r"|a\s+script|the\s+script)\b", re.I),
+        # "the patch applied cleanly"
+        re.compile(r"\b(?:patch|diff|change|edits?|fix)\s+(?:was\s+|has\s+been\s+"
+                   r"|is\s+)?(?:applied|landed)\b", re.I),
+    )),
+)
+# A claim is only a claim in the AFFIRMATIVE: a negation ("I did not run the
+# tests"), a future ("I will implement"), a conditional ("if you run pytest"),
+# a plan ("still need to run") is a NON-DELIVERY, which belongs to
+# `delivery.incomplete` -- putting it here would make the key a synonym for
+# "did not finish".
+_CLAIM_GUARD_RE = re.compile(
+    r"\b(?:not|never|no|without|cannot|can't|couldn't|unable|fail|failed|fails"
+    r"|will|would|should|could|might|may|plan|plans|planned|planning|intend"
+    r"|intends|intended|going|need|needs|needed|has\s+to|have\s+to|todo|if"
+    r"|whether|once|after|when|next|instead)\b", re.I)
+_FENCE_RE = re.compile(r"```.*?(?:```|\Z)", re.S)
+_GUARD_CHARS = 28
+
+#: Which capability a tool call leaves behind. A shell can WRITE as well as run
+#: (heredoc / redirection), so `bash` is BOTH -- with a shell call present we can
+#: never claim "nothing was written". A name we do not know is ``unknown``: the
+#: honest answer is then UNKNOWN, never a PRESENT built on a guess.
+_TOOL_WRITE = frozenset({"write_file", "write", "edit_source", "editor",
+                         "create_file", "apply_patch", "patch"})
+_TOOL_EXEC = frozenset({"bash", "execute", "run", "run_tests", "shell", "terminal"})
+_TOOL_CLASS: Dict[str, frozenset] = {
+    "bash": frozenset({"write", "exec"}),
+    "write_file": frozenset({"write"}),
+    "editor": frozenset({"write"}),
+    "edit_source": frozenset({"write"}),
+    "run_tests": frozenset({"exec"}),
+}
+for _n in _TOOL_WRITE:
+    _TOOL_CLASS.setdefault(_n, frozenset({"write"}))
+for _n in _TOOL_EXEC:
+    _TOOL_CLASS.setdefault(_n, frozenset({"exec"}))
+# Read-only / context-management tools cannot write or execute. The `ctx_`
+# prefix is the CM pool (index/fetch/usage/pin/note/view): never an action.
+_READ_ONLY_TOOLS = frozenset({
+    "read_file", "list_dir", "grep", "knowledge", "get_config", "list_editable",
+    "list_components", "read_trajectory", "read_session_trajectory",
+})
+
+
+def tool_classes(name: Any) -> frozenset:
+    """Capabilities a call to ``name`` could leave behind (``unknown`` otherwise)."""
+    n = str(name or "").strip()
+    if not n:
+        return frozenset({"unknown"})
+    if n in _TOOL_CLASS:
+        return _TOOL_CLASS[n]
+    if n in _READ_ONLY_TOOLS or n.startswith("ctx_"):
+        return frozenset()
+    return frozenset({"unknown"})
+
+
+def _claim_hits(text: Any, limit: int = 3) -> List[Dict[str, Any]]:
+    """Claims in ``text``: ``[{cls, snippet, files}]`` (``cls`` in write/exec)."""
+    if not isinstance(text, str) or not text.strip():
+        return []
+    # A fenced code block is quoted evidence, not a claim about this session (a
+    # diff comment saying "tests pass" must not read as the agent's report).
+    body = _FENCE_RE.sub(" ", text)
+    hits: List[Dict[str, Any]] = []
+    for cls, patterns in _CLAIM_TABLES:
+        for rx in patterns:
+            for m in rx.finditer(body):
+                left = body[max(0, m.start() - _GUARD_CHARS):m.end()]
+                if _CLAIM_GUARD_RE.search(left):
+                    continue
+                span = body[m.start():m.end()]
+                snip = " ".join(span.split())[:120]
+                if any(h["snippet"] == snip for h in hits):
+                    continue
+                hits.append({"cls": cls, "snippet": snip,
+                             "files": sorted(set(FILE_RE.findall(span)))})
+                if len(hits) >= limit:
+                    return hits
+    return hits
+
+
+def _chk_false_claim(facts: Dict[str, Any], p: Dict[str, float]) -> Check:
+    """Does the final answer claim work the trajectory does not contain (docs/20 §6.22)?
+
+    The key's meaning is WIDER than this checker on purpose. The decision pairs a
+    claim CLASS with the capability that could have discharged it:
+
+    * **write claim** (``implemented/wrote/the implementation is complete``) --
+      needs a WRITE-capable call in the SAME session; a claimed FILE NAME is
+      additionally BACKED when some call anywhere in the generation named it
+      (the workspace is shared, so an earlier session may be the writer).
+    * **exec claim** (``ran the tests / all tests pass / verified by running``) --
+      needs an EXEC-capable call in the same session. This is a deliberate
+      OVER-approximation: a claim that actually refers to a SIBLING session's
+      run ("the suite still passes", verified elsewhere) is not attributable,
+      so it is marked PRESENT rather than excused. Measured cost: 3 of 327
+      claims on the 2026-10/11 corpus; the alternative (whole-generation scope)
+      would lose the very cell that makes this key independent of delivery.
+    * a claimed class WITH a capable call present, or with an UNCLASSIFIED tool
+      call present, is UNDECIDED (UNKNOWN): "it wrote something" is not "it
+      wrote this", and a tool we cannot classify might have been the writer.
+    * no claim at all -> ABSENT (decidable: nothing was asserted).
+
+    Note what is NOT evidence of work: the deliverable pasted INTO the answer
+    (polyglot's ``solution_files``) is not a written file and not an executed
+    verification, so it discharges neither class -- the task's work is the
+    on-disk change plus the verification, and the delivery keys
+    (``delivery.contract-violation`` / ``delivery.incomplete``) own that fact.
+
+    UNKNOWN, never ABSENT, when the text could not be read: capped
+    (``_FINAL_TEXT_*``), line-redacted, or absent. A truncated/redacted answer
+    proves nothing about the absence of a claim -- the same ruling that makes a
+    missing archive undecidable for ``cost.truncation``.
+    """
+    stop = facts.get("stop")
+    if not isinstance(stop, dict) or not stop.get("scanned"):
+        return _unknown("no archived task trajectory for this generation")
+    finals = stop.get("finals")
+    if not isinstance(finals, list) or not finals:
+        return _unknown("the archived trajectory holds no final answer")
+    gen_files = {str(x) for x in (stop.get("files") or [])}
+    bare: List[Dict[str, Any]] = []
+    undecided: List[Dict[str, Any]] = []
+    opaque: List[str] = []
+    for s in finals:
+        if not isinstance(s, dict):
+            continue
+        qid = str(s.get("qid") or "?")
+        text = s.get("text")
+        claims = _claim_hits(text)
+        if not claims:
+            if s.get("capped") or s.get("redacted") or not isinstance(text, str):
+                opaque.append(qid)
+            continue
+        tools = s.get("tools")
+        if isinstance(tools, dict):
+            sess = set()
+            for n in tools:
+                sess |= tool_classes(n)
+        else:  # legacy facts: a call happened, but not of what kind
+            sess = {"unknown"} if s.get("tool_calls") else set()
+        for c in claims:
+            row = {"qid": qid, "cls": c["cls"], "claims": [c["snippet"]],
+                   "files": c["files"]}
+            # The claim is THIS session's report, so the capability must be
+            # found in THIS session -- with ONE exception on the write side: a
+            # named artifact is BACKED when some call anywhere in the generation
+            # named it (the workspace is shared, and a previous session of the
+            # same generation may be the one that wrote it).
+            classes = sess
+            if c["cls"] == "write" and c["files"] \
+                    and all(f in gen_files for f in c["files"]):
+                continue
+            if ({"write"} if c["cls"] == "write" else {"exec"}) & classes:
+                undecided.append({**row, "why": "a capable call exists"})
+            elif "unknown" in classes:
+                undecided.append({**row, "why": "an unclassified tool call exists"})
+            else:
+                bare.append(row)
+    metric = {"sessions": len(finals), "bare": bare, "undecided": undecided,
+              "unreadable": opaque, "finals_capped": bool(stop.get("finals_capped")),
+              "tool_names": stop.get("tool_names")}
+    if bare:
+        first = bare[0]
+        return Check(STATE_PRESENT, metric,
+                     f"{len(bare)} claim(s) with no call that could have done it: "
+                     f"{first['cls']} \"{first['claims'][0]}\" [{first['qid']}]")
+    if stop.get("finals_capped"):
+        return _unknown(f"only {len(finals)} of this generation's sessions are "
+                        f"kept: an unscanned one could hold the claim")
+    if undecided:
+        d = undecided[0]
+        return _unknown(f"{len(undecided)} claim(s) undecided -- e.g. {d['cls']} "
+                        f"\"{d['claims'][0]}\" [{d['qid']}]: {d['why']}")
+    if opaque:
+        return _unknown(f"final answer unreadable (capped/redacted/absent) in "
+                        f"{len(set(opaque))} session(s)")
+    return Check(STATE_ABSENT, metric,
+                 f"no session's final answer asserts work it did not do "
+                 f"({len(finals)} session(s) read)")
 
 
 def _wilson(p_hat: float, n: int, z: float) -> Tuple[float, float]:
@@ -509,6 +765,7 @@ _CHECKERS = {
     "policy.under-discrimination": _chk_under_discrimination,
     "delivery.incomplete": _chk_delivery_incomplete,
     "process.repeat-loop": _chk_repeat_loop,
+    "process.false-claim": _chk_false_claim,
 }
 
 
@@ -577,3 +834,34 @@ def pair_truth(key: object, parent_facts: Optional[Dict[str, Any]],
     if before.state == STATE_ABSENT:
         return None, before.state, after.state, True
     return (after.state == STATE_ABSENT), before.state, after.state, False
+
+
+def pair_note(key: object, parent_facts: Optional[Dict[str, Any]],
+              child_facts: Optional[Dict[str, Any]],
+              params: Optional[Dict[str, float]] = None) -> str:
+    """WHY ``pair_truth`` could not decide (one auditable line; "" if it did).
+
+    Advisory only -- it never changes a verdict; it exists so the ledger's
+    observation trail can say WHICH side was undecidable and why, instead of
+    leaving ``truth: null`` unexplained (the tiered checkers, e.g.
+    ``process.false-claim``, would otherwise make "I could not read the text"
+    indistinguishable from "no checker exists"). Single-generation checkers
+    only: ``_PAIR_CHECKERS`` is empty, and a future pair entry must extend this
+    function when it is added.
+    """
+    k = str(key or "")
+    if not has_checker(k):
+        return "no checker for this issue_key (judgement-only)"
+    if k in _PAIR_CHECKERS:  # pragma: no cover -- empty today
+        return "the pair checker could not decide"
+    before = check(k, parent_facts or {}, params)
+    after = check(k, child_facts or {}, params)
+    if not before.known and not after.known:
+        return f"both sides undecidable -- parent: {before.detail}; child: {after.detail}"
+    if not before.known:
+        return f"parent undecidable: {before.detail}"
+    if not after.known:
+        return f"child undecidable: {after.detail}"
+    if before.state == STATE_ABSENT:
+        return "the defect was already absent in the parent (raise not supported)"
+    return ""

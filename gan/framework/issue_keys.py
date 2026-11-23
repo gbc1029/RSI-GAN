@@ -168,6 +168,36 @@ ISSUE_KEYS: Dict[str, Tuple[str, str, Tuple[str, ...]]] = {
                             "the same tool call with the same result repeated "
                             "until the anti-thrash breaker ended the session",
                             (SCOPE_ANY,)),
+    # The REPORT half of the process family: not "it could not finish" but "it
+    # said it did". UNIVERSAL -- every domain has a final answer, so the claim
+    # is observable everywhere. The CHECKER pairs a claim CLASS with the
+    # capability that could discharge it (docs/20 §6.22): a write claim needs a
+    # WRITE-capable call in that session, an exec claim an EXEC-capable one, so
+    # "wrote the patch and never ran the tests, reported the suite green" is
+    # decidable even when the delivery itself was perfect.
+    #
+    # What is NOT evidence of work: the artifact pasted INTO the answer (a
+    # polyglot `solution_files` payload). The work is the on-disk change plus
+    # the execution; text is neither. A delivery whose FORM is wrong belongs to
+    # `delivery.contract-violation` -- when nothing was produced at all, that is
+    # the root cause and the key to file, and this one adds only "and it said
+    # so".
+    #
+    # Boundaries (all four neighbours are real, none is an alias):
+    #   * `delivery.incomplete`  -- the PRODUCT is missing; here the REPORT is
+    #     false. They may coincide (nothing delivered + "done!") or not (a
+    #     delivered patch + "I ran the tests" that were never run).
+    #   * `process.dead-end` / `process.repeat-loop` -- it never got there;
+    #     here it claims to have arrived.
+    #   * `harness.read-surface` -- the subject is MY view, not the agent's
+    #     statement about itself.
+    # A FUTURE-TENSE promise ("I will implement ...") is not a false claim: it
+    # is a non-delivery, and filing it here would make the key a synonym for
+    # "did not finish".
+    "process.false-claim": (OWNER_PLANNER,
+                            "the final answer asserts an action or verification "
+                            "the trajectory does not contain",
+                            (SCOPE_ANY,)),
 
     # -- task decision quality ---------------------------------------------
     # accept/reject is ONE domain's label vocabulary (paper_review). "Always

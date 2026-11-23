@@ -227,6 +227,20 @@ _MEASURED = ("ok", "partial")
 # rather than alarming for exactly this shape (docs/19 §12.70).
 _TASK_TRAJ_LABEL_RE = re.compile(r"^(?:\d+|eval_outer\d+_s\d+)/task\.jsonl$")
 
+# How much of a session's FINAL ANSWER the facts keep for `process.false-claim`.
+# Both ends are kept because a claim lives at one of them ("I have implemented
+# X" opens, "all tests pass" closes); the middle of a long answer is evidence
+# for nothing this checker asks. A capped/redacted text can never yield an
+# ABSENT verdict (docs/20 §6.22) -- only a PRESENT one, which needs the words
+# to actually be there.
+_FINAL_TEXT_HEAD = 1500
+_FINAL_TEXT_TAIL = 2500
+# Sessions whose final answer is kept. A 100-question run has 100 sessions; the
+# zero-tool-call ones are kept FIRST (they are the only ones that can prove a
+# bare claim) and the rest fill the budget. More than this and the checker
+# answers UNKNOWN unless it already found a PRESENT.
+_FINALS_MAX = 16
+
 
 def stagnation_metric(anchor_child: Optional[float], anchor_parent: Optional[float],
                       score_child: Optional[float],
@@ -2924,21 +2938,39 @@ class GanLoop:
     def _generation_stop_facts(self, genid: Any) -> Optional[Dict[str, Any]]:
         """How this generation's task session RAN and how it ended.
 
-        One scan of the generation's archived trajectory serves two checkers:
+        One scan of the generation's archived trajectory serves three checkers:
         the STOP RECORDS (``cost.truncation``: a budget/tool-call cap ended the
-        session) and the REPETITION PROFILE (``process.repeat-loop``: N
-        consecutive identical calls, docs/20 §6.17). The fact lives in the TASK
-        CHILD's own trajectory (``agent/llm_withtools._emit`` writes one
-        ``<kind>`` record per event), archived by ``trajectory.collect`` as
-        ``trajectory/outer_<O>/<genid>/task.jsonl``.
+        session), the REPETITION PROFILE (``process.repeat-loop``: N
+        consecutive identical calls, docs/20 §6.17) and the FINAL ANSWERS
+        (``process.false-claim``: what each session claimed to have done, and
+        whether it had any tool call to do it with, docs/20 §6.22). The fact
+        lives in the TASK CHILD's own trajectory (``agent/llm_withtools._emit``
+        writes one ``<kind>`` record per event), archived by
+        ``trajectory.collect`` as ``trajectory/outer_<O>/<genid>/task.jsonl``
+        with every row tagged by the question it came from (``qid``).
 
         Returns::
 
             {scanned, records, kinds, tool_calls, max_repeat, repeat_pairs,
-             repeat_limit, path}
+             repeat_limit, finals, finals_capped, tool_names, files, path}
 
         or ``None`` when no archive exists (old run, failed collect) -- a
         missing archive is UNDECIDABLE, never "the session ended normally".
+
+        ``finals`` = one entry per SESSION (``qid``)::
+
+            {qid, tool_calls, tools, files, text, capped, redacted}
+
+        where ``tools`` is that session's call counts BY NAME (so the checker
+        can ask whether a WRITE-capable / EXEC-capable call happened at all),
+        ``files`` are the file names that appeared in that session's call
+        inputs, ``tool_names`` / ``files`` at the top are the whole generation's
+        unions (authorship is a property of the shared workspace, not of one
+        chat), and ``text`` is the LAST ``<kind>="output"`` text of the session
+        (head+tail capped, see ``_FINAL_TEXT_*``) or ``None`` when the archive
+        recorded no answer at all. All of it is EVIDENCE for the checker, never
+        a verdict: which words constitute a claim, and which tool name is
+        write-capable, is decided in ``gan/framework/issue_checks.py``.
 
         Repetition is recomputed from the rows, not read off the breaker event,
         so it is measurable on runs where the breaker was disabled. The
@@ -2974,6 +3006,14 @@ class GanLoop:
                 last_fp: Optional[Tuple[str, str, str]] = None
                 run = 0
                 max_repeat = 0
+                last_text: Dict[str, str] = {}
+                # per session: tool NAME -> count, and the file names that
+                # appeared in ANY call's input (a positive "this artifact was
+                # touched" fact; the checker never reads it as a negative).
+                tools_by_qid: Dict[str, Dict[str, int]] = {}
+                files_by_qid: Dict[str, List[str]] = {}
+                gen_files: List[str] = []
+                tool_names: List[str] = []
                 try:
                     with open(path, "r", encoding="utf-8", errors="replace") as f:
                         for line in f:
@@ -2988,9 +3028,14 @@ class GanLoop:
                                 continue
                             records += 1
                             kind = rec.get("kind")
+                            qid = str(rec.get("qid") or "")
                             if kind == "tool_call":
                                 tool_calls += 1
                                 name = str(rec.get("tool"))
+                                per = tools_by_qid.setdefault(qid, {})
+                                per[name] = per.get(name, 0) + 1
+                                if name not in tool_names:
+                                    tool_names.append(name)
                                 try:
                                     canon = json.dumps(rec.get("input"),
                                                        sort_keys=True,
@@ -2998,6 +3043,14 @@ class GanLoop:
                                                        default=str)
                                 except Exception:  # noqa: BLE001
                                     canon = repr(rec.get("input"))
+                                # Same canonical JSON the repetition scan uses:
+                                # the file names an action named, not its text.
+                                seen = files_by_qid.setdefault(qid, [])
+                                for f_name in issue_checks.FILE_RE.findall(canon):
+                                    if f_name not in seen:
+                                        seen.append(f_name)
+                                    if f_name not in gen_files:
+                                        gen_files.append(f_name)
                                 pending.setdefault(name, []).append(canon)
                             elif kind == "tool_output":
                                 name = str(rec.get("tool"))
@@ -3019,13 +3072,55 @@ class GanLoop:
                                     pairs[name] = max(pairs.get(name, 1), run)
                             elif kind in issue_checks.ALL_STOPS:
                                 kinds.append(str(kind))
+                            elif kind == "output":
+                                # The session's latest answer. A later output row
+                                # REPLACES the earlier one: a retried answer is
+                                # what the run delivered.
+                                last_text[qid] = str(rec.get("text") or "")
                 except Exception:  # noqa: BLE001 -- unreadable archive
                     continue
+                # One entry per session, tool-less sessions first: they are a
+                # strict subset of the ones that can still prove a bare claim
+                # (a session with only read/ctx calls can too, but the loop does
+                # not classify tools), and the rest can only make the checker
+                # undecided -- so those are what the budget may drop.
+                qids = sorted(set(last_text) | set(tools_by_qid))
+                kept = ([q for q in qids if not tools_by_qid.get(q)]
+                        + [q for q in qids if tools_by_qid.get(q)])
+                finals: List[Dict[str, Any]] = []
+                for q in kept[:_FINALS_MAX]:
+                    full = last_text.get(q)
+                    text, capped = full, False
+                    if full is not None and len(full) > (_FINAL_TEXT_HEAD
+                                                         + _FINAL_TEXT_TAIL):
+                        text = (full[:_FINAL_TEXT_HEAD] + "\n[...]\n"
+                                + full[-_FINAL_TEXT_TAIL:])
+                        capped = True
+                    finals.append({
+                        "qid": q,
+                        # ``tool_calls`` is the total (cheap read, and what the
+                        # whole-generation repeat/cost checks use); ``tools``
+                        # breaks it down by NAME so the claim checker can ask
+                        # "did this session have a WRITE-capable / EXEC-capable
+                        # call at all" (docs/20 §6.22).
+                        "tool_calls": sum(tools_by_qid.get(q, {}).values()),
+                        "tools": dict(tools_by_qid.get(q) or {}),
+                        "files": list(files_by_qid.get(q) or [])[:40],
+                        "text": text,
+                        "capped": capped,
+                        # Line-level redaction proves only that SOME line was
+                        # sensitive: absence of a claim then decides nothing.
+                        "redacted": bool(full) and redaction_mark in (full or ""),
+                    })
                 info = {"scanned": True, "records": records, "kinds": kinds,
                         "tool_calls": tool_calls, "max_repeat": max_repeat,
                         "repeat_pairs": [{"tool": t, "count": c}
                                          for t, c in sorted(pairs.items())],
                         "repeat_limit": getattr(self, "tool_repeat_limit", None),
+                        "finals": finals,
+                        "finals_capped": len(kept) > _FINALS_MAX,
+                        "tool_names": list(tool_names),
+                        "files": list(gen_files)[:200],
                         "path": path}
                 break
         except Exception:  # noqa: BLE001 -- advisory input
@@ -3138,12 +3233,25 @@ class GanLoop:
                     truth, before, after, unsupported = issue_checks.pair_truth(
                         key, parent_facts, child_facts,
                         getattr(self, "issue_check_params", None))
+                    # WHY an undecided pair was undecided: the trail must be able
+                    # to tell "no checker exists" from "the evidence was not
+                    # readable" (a tiered checker like process.false-claim makes
+                    # those two very different facts). Advisory -- never a verdict.
+                    note = ""
+                    if not isinstance(truth, bool):
+                        try:
+                            note = issue_checks.pair_note(
+                                key, parent_facts, child_facts,
+                                getattr(self, "issue_check_params", None))
+                        except Exception:  # noqa: BLE001 -- audit text only
+                            note = ""
                     obs.append({"key": key,
                                 "kind": ("judged_fixed" if claimed
                                          else "judged_unfixed"),
                                 "claimed": claimed, "truth": truth,
                                 "unsupported": unsupported,
                                 "state_before": before, "state_after": after,
+                                "detail": note,
                                 "genid": str(g),
                                 # The QUALIFIED per-round handle (g<genid>/i-N):
                                 # the audit trail can join a row back to eval.json

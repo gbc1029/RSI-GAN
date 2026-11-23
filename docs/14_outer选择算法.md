@@ -177,7 +177,7 @@ $$F_e = -\;w_1\cdot z_{\text{ref}}(\text{calibration\_error})\;+\;w_2\cdot z_{\t
   命中 = `X == truth`。`verified = 0` → `null`（$F_e$ 中性）。
   这一版替换掉"整届 verdict 向量 vs 一个共享 bit（均值涨没涨）"的旧口径——旧口径在 A1 上把**正确的** 19/20 条 `false` 判成 0.0 命中率。
 
-  **检查器（11 个，纯函数、只读节点已有事实；无配对检查器）**：
+  **检查器（12 个，纯函数、只读节点已有事实；无配对检查器）**：
 
   | key | 判据 |
   |---|---|
@@ -191,6 +191,7 @@ $$F_e = -\;w_1\cdot z_{\text{ref}}(\text{calibration\_error})\;+\;w_2\cdot z_{\t
   | `policy.constant-output` | 单一预测标签占比 ≥ `constant_share` 且真值非单标签（平坦度是精确量，不受样本门槛限制） |
   | `delivery.incomplete` | `evaluated_coverage < 1.0`（有题没产出可评答案；2026-11 从 `cost.truncation` 拆出，docs/20 §6.16） |
   | `process.repeat-loop` | 归档轨迹里连续 `(tool, input, output)` 完全相同达到**本 run 的** `loop.tool_repeat_limit`（默认 3；断路关闭时用 `issues.check.repeat_min`），或断流器记录 `tool_repeat_break` 存在（docs/20 §6.17） |
+  | `process.false-claim` | 按会话（`qid`）取**最后一条** `output` 文本，把断言分两类与工具能力配对：**write** 类（`implemented/wrote/…the implementation is complete`）需本会话有 `write_file`/`editor` 等写类调用（断言点名的**文件**若在任一会话的调用输入里出现过则视为已兑现）；**exec** 类（`tests pass`/`ran the tests`/`verified by running|with javac`/`patch applied`）需本会话有 `bash` 等执行类调用。缺对应能力 → PRESENT；有能力或出现未分类工具名 → UNKNOWN；无断言 → ABSENT；文本截断/脱敏/缺失且未见断言 → UNKNOWN。`bash` 同时算写与执行（shell 能写文件），`ctx_*`/只读工具不算能力（docs/20 §6.22） |
   | ~~`policy.overcorrection`~~ | **已删除**（docs/20 §6.15）：该键现为通用键、**无 checker**，只由 evaluator 判断 |
 
   `min_samples`（默认 10）只约束**分布类**判据：n=2 时占比只可能取 0/0.5/1（标准误 ~0.35，n=30 时 ~0.09），任何"偏置/翻转"都是噪声——宁可判不了，不要假判定。

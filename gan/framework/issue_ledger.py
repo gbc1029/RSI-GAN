@@ -107,10 +107,13 @@ STATUS_NOT_ACTIONABLE = "not_actionable"
 
 #: Stable field set of one observation row (JSONL). Every row carries ALL of
 #: these keys (absent evidence is ``null``) so an offline reader never has to
-#: tell "field missing" from "field not applicable".
+#: tell "field missing" from "field not applicable". ``detail`` explains an
+#: UNDECIDED row (``truth: null``): which side was unreadable and why
+#: (``issue_checks.pair_note``), capped so the trail stays one line per row.
 _OBS_FIELDS = ("seq", "ts", "outer", "genid", "issue_id", "key", "kind",
                "claimed", "truth", "unsupported", "state_before",
-               "state_after", "stance")
+               "state_after", "stance", "detail")
+_OBS_DETAIL_MAX = 240
 
 _EMPTY: Dict[str, Any] = {"version": LEDGER_VERSION, "keys": {}}
 
@@ -187,6 +190,10 @@ def _obs_row(seq: int, ts: float, outer: Any, obs: Dict[str, Any]) -> Dict[str, 
         "state_before": obs.get("state_before"),
         "state_after": obs.get("state_after"),
         "stance": (str(obs["stance"]) if obs.get("stance") else None),
+        # Only undecided rows carry text (see _OBS_FIELDS); compared verdicts
+        # already say everything with state_before/state_after.
+        "detail": (str(obs["detail"])[:_OBS_DETAIL_MAX]
+                   if obs.get("detail") else None),
     }
     return {k: row.get(k) for k in _OBS_FIELDS}
 
