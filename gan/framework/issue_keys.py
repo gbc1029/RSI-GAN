@@ -104,6 +104,44 @@ dropped), and the planner's ``Keys in play`` glossary (meanings only, for the
 keys it must respond to). ``validate_issue_key`` stays domain-BLIND on purpose:
 it guards the closed set, and a resumed run must be able to fold history written
 under a domain whose scope has since changed.
+
+The visibility chain -- which key owns WHICH layer
+--------------------------------------------------
+Evidence about a generation reaches the evaluator through three stacked
+surfaces, and each surface has exactly ONE key (2026-11-26 ruling, recorded so
+a same observation cannot be filed under two of them):
+
+* **archive layer** -- is the run's own TRANSCRIPT complete? The archived
+  ``task.jsonl`` against the report's own step count. Ownership PENDING: the
+  ratio checker exists (``issue_checks``, registered under the retired
+  ``process.observability`` name -- dead code: retired keys cannot be raised)
+  and the ruling on its final home (a dedicated agent-side key vs a framework
+  ``harness.trace-thin``) is deferred. Until that lands, an archive-thin
+  observation goes to ``other.new``;
+* **grant layer** -- can the role READ what the broker granted it?
+  ``access.grant-broken`` (mechanical: the grant-time self-check). This layer
+  is about the role WORKSPACE; the task agent never writes there;
+* **view layer** -- is the evidence VIEW handed to the evaluator enough to
+  judge? ``harness.read-surface`` (judgement-only by design: capped render /
+  redacted lines / outside the visible set are session facts). If the root
+  cause is the archive layer, file BOTH readings under ``other.new`` naming the
+  layer, never re-spell read-surface for it.
+
+``harness.infra`` is the layer's TOTAL-loss shape (no report / crashed seat /
+refused seat: the evaluator was never fed), not a member of this family.
+
+Agent-side causes -- the planner-channel gap
+--------------------------------------------
+The three surfaces above are all framework-owned, so a defect whose ROOT CAUSE
+lives in the task agent's own design (its history-window policy, a run that
+never makes the calls its deliverable requires) has no planner-routable key
+today. The measured case: the 2026-11-08 balrog incident (transcript truncated
+at construction -- the AGENT's policy) and the 9/12 ``process.observability``
+misfiles (sessions that made no tool calls -- an observation that was REAL,
+filed under a framework-subject key). Both facts are currently expressible
+only as ``other.new``. A dedicated planner-owned key (owner=planner so the
+carry reaches the design surface) is DESIGNED but deferred; until it lands,
+``other.new`` with the layer named in the description is the honest filing.
 """
 from __future__ import annotations
 
