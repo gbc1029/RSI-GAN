@@ -3155,6 +3155,84 @@ class GanLoop:
         cache[k] = info
         return info
 
+    #: reason -> the pipeline stage that voided the generation. A closed map so
+    #: the evaluator never has to parse reason strings, and so a NEW invalid
+    #: reason shows up as "unknown" (visible) instead of silently unclassified.
+    _LOST_STAGE: Dict[str, str] = {
+        "planner_failed": "planning",
+        "evaluator_failed": "evaluation",
+        "trajectory_archive_failed": "archive",
+        "framework_infra": "admission",
+        "task_runner_failed": "task_run",
+        "task_runner_none": "task_run",
+        "no_report": "task_run",
+        "bench_missing_no_impute": "task_run",
+    }
+
+    def _lost_generations(self, outer: Any) -> Dict[str, Any]:
+        """This outer's generations the FRAMEWORK voided before evaluation.
+
+        The evaluator's visible set is ``current + parent``, so when a generation
+        in between was voided it sees a HOLE in the numbering with no way to
+        learn why: the record lives in ``runs/<genid>/invalid.json`` and in
+        ``inner_invalid`` events, both human-side. That silence is what invites
+        "the framework/artifacts are broken" guesses (the ``harness.infra``
+        catch-all). This hands the framework's own bookkeeping over as a FACT.
+
+        Content is closed vocabulary only -- ``genid`` + ``stage`` + ``reason``
+        (up to 8, with the real total): NO ``invalid_detail`` (exception text can
+        carry run/dataset paths), NO scores (a voided generation has none). It is
+        a DISCOVERABILITY aid, not a verdict: no checker reads it, and it is not
+        an excuse for a defect in the generation being evaluated.
+
+        Selection is by ``meta.invalid`` / ``meta.invalid_reason``, NOT by
+        ``status == "invalid"``: 2026-10 runs carry the reason on
+        ``status="alive"`` nodes (the finalizer predates the field), and those
+        are exactly the generations this field exists to explain. ``outer``
+        filters when the node recorded it; a legacy node without ``outer_id``
+        counts only when it produced no evaluation.
+        """
+        items: List[Dict[str, Any]] = []
+        total = 0
+        try:
+            nodes = list(getattr(self.task_tree, "nodes", {}).values())
+        except Exception:  # noqa: BLE001 -- advisory
+            return {}
+        for node in nodes:
+            meta = getattr(node, "meta", None) or {}
+            reason = meta.get("invalid_reason")
+            if not (meta.get("invalid") or reason):
+                continue
+            owner_outer = meta.get("outer_id")
+            if owner_outer is not None:
+                if outer is not None and str(owner_outer) != str(outer):
+                    continue
+            else:
+                # Legacy shape: no outer stamp. Only a generation that produced
+                # NO evaluation is a lost one (a scored node is never "lost").
+                try:
+                    if node.value is not None and node.value.score is not None:
+                        continue
+                except Exception:  # noqa: BLE001
+                    continue
+            total += 1
+            r = str(reason or "unknown")
+            items.append({"genid": str(getattr(node, "genid", "")),
+                          "stage": self._LOST_STAGE.get(r, "unknown"),
+                          "reason": r})
+        if not total:
+            return {}
+        # Deterministic order (numeric genid first): the prompt block must not
+        # reshuffle between identical runs, and a cap must drop the LAST rows,
+        # not an arbitrary set.
+        items.sort(key=lambda it: (0, int(it["genid"]))
+                   if it["genid"].lstrip("-").isdigit()
+                   else (1, it["genid"]))
+        return {"total": total, "items": items[:8],
+                "note": ("voided by the framework BEFORE evaluation: no "
+                         "trajectory, no gradeable output, NOT evidence about "
+                         "the task agent")}
+
     def _issue_facts_cached(self, genid: Any) -> Optional[Dict[str, Any]]:
         """Measurable facts of one generation, cached for this outer boundary."""
         cache = getattr(self, "_issue_facts_by_genid", None)
@@ -5011,6 +5089,10 @@ class GanLoop:
                         ctx = self.evaluator.evaluate(
                             run_summary={
                                 "genid": genid,
+                                # EARLY on purpose: the role dumps this dict
+                                # into the prompt under a 6000-char cap, and
+                                # ``meta`` alone can consume most of it.
+                                "lost_generations": self._lost_generations(outer),
                                 "meta": meta_view,
                                 "report_summary": report_view,
                                 "score_status": child.value.score_status,

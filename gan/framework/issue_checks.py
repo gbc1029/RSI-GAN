@@ -94,10 +94,15 @@ DEFAULT_PARAMS: Dict[str, float] = {
     "discrimination_z": 1.28,     # one-sided 90%
 }
 
-_INFRA_REASONS = frozenset({
-    "harness_failed", "no_report", "evaluator_failed", "planner_failed",
-    "task_runner_failed", "task_runner_none",
-})
+#: Reasons that can appear on a generation the EVALUATOR ACTUALLY SEES.
+#: The finalized family (planner_failed / evaluator_failed / task_runner_failed /
+#: framework_infra / trajectory_archive_failed) is produced only by
+#: ``loop._finalize_invalid_node``, and that path never hands the generation to
+#: the evaluator -- so those reasons cannot be read here, and listing them would
+#: only advertise a coverage this checker does not have (2026-11 audit: 9 such
+#: generations in the corpus, 0 evaluated).
+_INFRA_REASONS = frozenset({"harness_failed", "no_report",
+                            "bench_missing_no_impute"})
 
 
 @dataclass(frozen=True)
@@ -685,12 +690,37 @@ def _chk_under_discrimination(facts: Dict[str, Any],
 
 
 def _chk_harness_infra(facts: Dict[str, Any], p: Dict[str, float]) -> Check:
+    """Can a framework-side harness fault be CONFIRMED for this generation?
+
+    CONFIRM-ONLY by design (docs/20 §6.24): PRESENT or UNKNOWN, never ABSENT.
+
+    The framework's node facts answer "did the harness crash or produce no
+    report" -- they do NOT answer "did the harness behave correctly". The
+    reported classes that leave no fact at all (a blind-payload leak, an
+    asset/skeleton exposure, self-contradictory delivery fields) are invisible
+    here, so an ABSENT verdict would claim something this checker cannot know:
+    ``harness_rc == 0`` proves the harness did not crash and nothing more.
+
+    * PRESENT -- ``harness_rc != 0``, or an evaluation-reachable reason
+      (``harness_failed`` / ``no_report`` / ``bench_missing_no_impute``).
+    * UNKNOWN -- everything else, INCLUDING the ordinary ``rc=0`` / no-reason
+      case. Measured: 7 of 7 corpus raises sat there, and at least two of them
+      reported REAL framework faults the node could not express (the B1
+      blind-payload leak is named after one of those issues).
+    """
     rc = facts.get("harness_rc")
     reason = facts.get("invalid_reason")
-    if rc is None and reason is None:
-        return _unknown("no harness_rc / invalid_reason")
-    bad = (isinstance(rc, int) and rc != 0) or (reason in _INFRA_REASONS)
-    return _flag(bad, rc, f"harness_rc={rc} invalid_reason={reason}")
+    if isinstance(rc, int) and rc != 0:
+        return Check(STATE_PRESENT, rc,
+                     f"harness_rc={rc}: the harness itself exited nonzero")
+    if reason in _INFRA_REASONS:
+        return Check(STATE_PRESENT, rc,
+                     f"invalid_reason={reason}: a harness-side failure reached "
+                     f"this generation")
+    return _unknown(f"no harness fault recorded (harness_rc={rc}, "
+                    f"invalid_reason={reason}) -- but the reported classes "
+                    f"(protocol / asset / artifact) leave no node fact, so a "
+                    f"harness fault cannot be ruled out")
 
 
 def _chk_contract_violation(facts: Dict[str, Any], p: Dict[str, float]) -> Check:

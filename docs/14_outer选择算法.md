@@ -184,7 +184,7 @@ $$F_e = -\;w_1\cdot z_{\text{ref}}(\text{calibration\_error})\;+\;w_2\cdot z_{\t
   | ~~`cost.tokens`~~ | **已撤销 checker**（docs/20 §6.23）：绝对消费对单一参考线没有语义载荷（实测 24 次 raise 仅 1 个可验、21 条被判 `unsupported`；参考线在同一次 run 里有三种口径），该键现为判断类 |
   | `cost.concentration` | **自指判据**：单题消费 / 整轮 ≥ `concentration_share`（0.50）**且** / 中位题 ≥ `concentration_ratio`（5×）**且** 题数 ≥ `concentration_min_questions`（6）；事实 = 归档里每条 `output` 行的 `total_tokens` 按 `qid` 求和。无 per-question 成本计数或题数不足 → UNKNOWN（docs/20 §6.23） |
   | `cost.truncation` | 任务子轨迹里有 `token_budget_stop` / `tool_budget_stop`（预算/工具调用上限截断；`tool_repeat_break` 属 `process.dead-end`） |
-  | `harness.infra` | `harness_rc != 0` 或 `invalid_reason` 属基础设施类 |
+  | `harness.infra` | **确认型**（只能确认、不能否认）：`harness_rc != 0`，或 `invalid_reason ∈ {harness_failed, no_report, bench_missing_no_impute}` → PRESENT；**其余一律 UNKNOWN，绝不 ABSENT**（`rc=0` 只证明“没崩溃”；协议泄漏 / 资产暴露 / artifact 矛盾都不留节点事实。实测 7 次 raise 全落在这一格，其中至少两条是真实框架缺陷。docs/20 §6.24） |
   | `delivery.contract-violation` | 按事实分派：label 域 `report_summary.contract_ok is False`；补丁域 `delivery_audit.nonempty > diff`（写了内容但不是 diff）；freeform 域无事实 → UNKNOWN（2026-11 由 `design.contract-format` 合并而来，docs/20 §6.19） |
   | `access.grant-broken` | 授权期自检记录的 `unreadable` 非空（`AccessBroker.grant` 复制完立即验证可读性） |
   | `policy.accept-bias` / `policy.reject-bias` | 该标签预测占比 ≥ `bias_share`（**默认 0.65**），且 `n_valid ≥ min_samples` |

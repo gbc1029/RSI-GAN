@@ -1350,6 +1350,125 @@ evo eval_outer3   rust__xorcism      took 51% of 1,082,925 tokens (12.6x the med
 
 ---
 
+### 6.24 `harness.infra` 改"确认型" + 把作废代递给 evaluator（可发现性）
+
+日期：2026-11-23（紧接 §6.23）
+范围：`issue_checks.py`（checker + 枚举修剪）、`issue_keys.py`（含义收窄）、
+`loop.py`（`run_summary.lost_generations`）、`roles/evaluator.py`（run-artifacts cap 标记）、
+`docs/14`。`access.grant-broken` 与 `harness.read-surface` **暂不动**（用户裁定）。
+
+**问题（实测）**：`harness.infra` 是全语料唯一一个"PRESENT 分支几乎不可达"的键。
+
+| 事实 | 数据 |
+|---|---|
+| 该键的 raise | 7 次 |
+| 判 PRESENT | **0** |
+| 判 ABSENT（`unsupported`，"这条不成立"） | **7** |
+| 7 条的节点事实 | 全部 `harness_rc=0` / `invalid_reason=None` / `score_status=ok` |
+| `harness_rc != 0` 的节点 | 4 个，**全部 `status=invalid`、全部无 `eval.json`**（从未被评估） |
+| `invalid_reason` 分布（123 节点） | `trajectory_archive_failed` 5、`planner_failed` 3、`task_failure` 2、`no_report` 1、`task_runner_failed` 1 |
+
+而 7 条的内容里**至少两条是真实框架缺陷**：
+
+- `cm_b1_outer2` g0："The blind evaluation protocol was compromised by the framework…" ——
+  `loop.py:101` 的 "B1 lesson" 注释正是拿这条 issue 命名的（盲评 payload 里
+  `label_distribution` 泄漏）；
+- `split9_1113_0004` g3："Framework-side: the declared skeleton files … not exposed"；
+- 其余 5 条是 `patch_applied` 二义（§7 已在上游修掉）。
+
+**根因：checker 的事实比键的含义窄。** 键说的是"harness 自己 misbehave"（开放类），
+节点上唯一的事实是"harness **崩溃**了吗"。`rc == 0` 只证明没崩溃；协议泄漏、资产暴露、
+artifact 自相矛盾**都不留节点事实**。所以 ABSENT（"缺陷不存在"）是一个 checker 无法支持的
+结论——这正是把事情判反的地方。
+
+**修法一：checker 改"确认型"（PRESENT 或 UNKNOWN，绝不 ABSENT）**
+
+```
+harness_rc != 0                                              → PRESENT
+invalid_reason ∈ {harness_failed, no_report, bench_missing_no_impute} → PRESENT
+其余（含 rc=0 / reason=None）                                 → UNKNOWN
+```
+
+同时**修剪枚举**：把 finalize 家族的 reason（`planner_failed` / `evaluator_failed` /
+`task_runner_failed` / `framework_infra` / `trajectory_archive_failed` /
+`task_runner_none`）从 `_INFRA_REASONS` 移出——它们只由 `loop._finalize_invalid_node`
+产生，而那条路径**永远不把这一代交给 evaluator**，列在这里只会假装有覆盖率。反向也修了一个
+漏项：`bench_missing_no_impute` 确实会出现在被评估代上，原先不在清单里。
+
+效果：7 条 raise 从 ABSENT → **UNKNOWN（排除，不记 `unsupported`）**；`rc != 0` 的确认能力
+保留。
+
+**修法二：含义收窄（删掉两处与兄弟键的重叠）**
+
+| 键 | 对象 |
+|---|---|
+| `access.grant-broken` | 被授予的**源码路径**读不到（暂不动） |
+| `design.toolset-mismatch` | 装配出的工具不服务本任务（原含义里的 "gating"） |
+| `harness.read-surface` | **我的视图**太小/被脱敏/超出可见集（暂不动） |
+| `harness.infra` | harness **自身** misbehave：崩溃 / 无 report / 席位拒绝 / 协议或评分材料泄漏 / artifact 自相矛盾 |
+
+原含义 `gating/path/seat failure` 里的 "path" 与 `access.grant-broken` 直接重叠、"gating"
+与 `design.toolset-mismatch` 重叠，已删除。
+
+**修法三：把"作废代"递给 evaluator（可发现性，不是可判定性）**
+
+evaluator 的可见集是 `current + parent`，中间的代被作废时它只看到**编号有洞**，
+而记录只在 `runs/<genid>/invalid.json` 与 `inner_invalid` 事件里（人侧）。于是它只能猜
+——`harness.infra` 的兜底用法正是这么来的。新增只读事实：
+
+```json
+"lost_generations": {
+  "total": 2,
+  "items": [{"genid": "3", "stage": "archive",      "reason": "trajectory_archive_failed"},
+            {"genid": "4", "stage": "planning",     "reason": "planner_failed"}],
+  "note": "voided by the framework BEFORE evaluation: no trajectory, no gradeable output, NOT evidence about the task agent"
+}
+```
+
+- **来源单一**：`task_tree` 中 `meta.invalid` / `meta.invalid_reason` 的节点，按 `outer_id`
+  过滤；`stage` 由 reason 的**闭集映射**给出（planning / task_run / archive / admission /
+  evaluation），未知 reason → `unknown`（可见，不会静默消失）。
+- **容量**：items ≤ 8，`total` 写真话；按 genid 数字序排序（提示块不得在两次同构运行间重排）。
+- **只放闭集事实**：不含 `invalid_detail`（异常文本可能带 run/dataset 路径）、不含分数
+  （作废代本来无分）。盲评安全靠**构造**，不靠过滤。
+- **位置**：`run_summary` 里紧跟 `genid`、**在 `meta` 之前** —— 因为 evaluator 把这个 dict
+  整包 dump 进 prompt，而那一块有 **6000 字符硬截断**（实测某代 5,287 字符，已接近上限）。
+- 与 `harness.infra` 的关系：**不新增 PRESENT 分支**。框架若已把"作废了哪几代"当事实递过去，
+  再让键去复述就是 `calibration.*` 那种"框架自己已测"的冗余（§6.14 的退役理由）。它减少
+  **误归因**，不给键加判据。诚实边界：79 个被评估代里只有 **1 代**跨过被作废的代
+  （`evo g3 ← parent g1`，中间 g2 因 `planner_failed` 作废），所以别期待它显著减少 raise 数量。
+
+**顺带修一个相邻缺陷**：`roles/evaluator.py` 把 `run_summary` dump 到 prompt 时
+`json.dumps(...)[:6000]`，**没有截断标记** —— evaluator 会看到一段"半截 JSON"并可能据此报
+"artifact 缺失/被截断"。现在超限时追加
+`[...run-artifacts JSON truncated at 6000 chars; ...]`，与轨迹渲染的 cap 标记同一规矩。
+
+**行为变化**
+
+| 面 | 变化 |
+|---|---|
+| `harness.infra` | 判定态只能是 PRESENT / UNKNOWN；7 条历史 raise 从 `unsupported` 变排除 |
+| evaluator 输入 | `run_summary.lost_generations`（无作废代时不出现，不造假 section） |
+| evaluator 渲染 | run-artifacts 块有截断标记 |
+| IPC / 存储 / scorer | **零改动**（`run_summary` 是入参，不参与 `_validated_result` 字段集校验） |
+
+**族规则（写在这里，后续照办）**：**框架能自检的故障用 guard，不用键**。盲评泄漏
+→ `test_projection_hygiene`（17 断言，逐键验证 `_SENSITIVE` 全部被 strip）；资产/骨架暴露
+→ 构建期 `read_only_assets × 答案面模式` 断言（待做）；交付链故障 →
+`_classify_zero_coverage` + `skip_infra` + `run_degraded` 事件。这些发生在评估**之前**，
+键永远看不到；为它们建键只会产生 `unsupported`。
+
+**校验**：`test_issue_vocabulary` 294 → **306**（S1–S12：绝不 ABSENT 的矩阵 / 两条确认腿 /
+finalize 家族已从枚举移除 / `rc=0` 落 UNKNOWN / 含义不再含 gating·path / 只取本 outer 的作废代
++ legacy 形状 / stage 闭集映射 / items 仅 {genid,stage,reason} 且 note 在 / 8 条上限 + total
+诚实 / 无作废代时不出现键 / `run_summary` 接线且在 `meta` 之前 / run-artifacts cap 标记存在）。
+`test_issue_observations` 的 J 组 fixture 换了键（`harness.infra` 已不能判 ABSENT → 改用
+`delivery.incomplete`，它仍能判两侧）；`test_cost_ledger`、`test_coverage_accounting`、
+`test_issue_board`、`test_frozen`、`test_projection_hygiene`、`test_blind_reveal_gate`、
+`test_eval_caps_declared`、`test_task_env_mirror` + 七套工具回归全绿。
+
+---
+
 # 7. 术语消歧：`agent_code_patch` 与 `accepted`
 
 日期：2026-11-12（紧接 §6 冒烟实测）

@@ -340,8 +340,23 @@ ISSUE_KEYS: Dict[str, Tuple[str, str, Tuple[str, ...]]] = {
     "access.grant-broken": (OWNER_FRAMEWORK,
                             "a granted source path is not readable in the workspace",
                             (SCOPE_ANY,)),
+    # The harness misbehaving AS ITSELF (docs/20 §6.24). The old wording
+    # ("gating/path/seat failure") overlapped two siblings and was narrowed:
+    #   * a granted source path that is unreadable -> `access.grant-broken`;
+    #   * the assembled toolset not serving the task -> `design.toolset-mismatch`;
+    #   * the VIEW the evaluator was handed being too small -> `harness.read-surface`.
+    # What is left is the framework's own instruments misbehaving: a crash or a
+    # missing report, a seat that refused/died, a protocol leak (e.g. the blind
+    # payload carrying objective facts -- the B1 incident), scoring material
+    # exposed into the task sandbox, or delivery fields that contradict each other.
+    # CONFIRM-ONLY (no checker can deny it): the crash-shaped half leaves node
+    # facts, everything else leaves none, which is why a checker that answered
+    # ABSENT charged 7 of 7 corpus raises as fabricated -- at least two of them
+    # were real framework faults.
     "harness.infra": (OWNER_FRAMEWORK,
-                      "gating/path/seat failure in the harness itself",
+                      "the harness itself misbehaved (crash / missing report / "
+                      "refused seat / protocol or scoring-material leak / "
+                      "self-contradictory delivery facts)",
                       (SCOPE_ANY,)),
     # The READ side of the harness, and a DIFFERENT claim from `harness.infra`
     # (that one is a FAILURE; this one is "the view I got was too small"). It

@@ -198,9 +198,19 @@ class Evaluator(Role):
             # here (measured: 22 `policy.accept-bias` + 29 label-only contract
             # raises in a label-less domain).
             parts.append(issue_glossary)
+        # The cap is MARKED: an unmarked cut leaves the evaluator staring at a
+        # JSON blob that ends mid-object, which reads as "the artifact is
+        # missing/truncated" (a `harness.read-surface`-shaped complaint about
+        # OUR rendering, not about the run). Same discipline as the trajectory
+        # renderer's own cap marker (docs/20 §6.24).
+        rendered = json.dumps(displayed_summary, ensure_ascii=False, indent=2)
+        if len(rendered) > 6000:
+            rendered = (rendered[:6000]
+                        + "\n[...run-artifacts JSON truncated at 6000 chars; "
+                          "the fields above are complete, the tail is not]")
         parts.append(
             f"\n## Run artifacts (trajectory / results summary)\n```json\n"
-            f"{json.dumps(displayed_summary, ensure_ascii=False, indent=2)[:6000]}\n```"
+            f"{rendered}\n```"
         )
         if final_outputs:
             parts.append(
