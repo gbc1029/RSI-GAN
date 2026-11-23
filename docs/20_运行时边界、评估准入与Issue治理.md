@@ -1246,6 +1246,110 @@ files:         [name]        # 全代调用输入里出现过的文件名并集�
 
 ---
 
+### 6.23 `cost.tokens` 撤 checker（判断类）+ 拆出 `cost.concentration`
+
+日期：2026-11-23（紧接 §6.22）
+范围：`issue_keys.py`（含义 + 新键）、`issue_checks.py`（删 `_chk_cost_tokens` / 增
+`_chk_cost_concentration`）、`loop._generation_stop_facts`（per-question 成本事实）、
+`cost_ledger.py`（成本陈述措辞）、`issues.check.*` 参数、`docs/14`。
+
+**裁定**：`cost.tokens` 的机械判据（`cost_tokens > 1.5 × token_budget_per_gen`）**删除**，
+该键回到**判断类**（用户裁定：仅比较 token 参考值意义不大）；同族的机械可判切片**另立新键**
+`cost.concentration`。这就是 §6.17 拆 `process.dead-end` 的同一模式：**宽语义保留在旧键上，
+机械那一半独立成新键**（窄化旧键会追溯改写历史 raise 的判定口径）。
+
+**为什么撤（实测）**
+
+| 证据 | 数字 |
+|---|---|
+| 全语料（120 归档 / 79 eval.json）该键的 raise | 24 次 |
+| 判 PRESENT（可验） | **3 次，但都是同一代**（`evo g0`，220.7%），等于 1 个可验样本 |
+| 判 ABSENT（`unsupported`，evaluator 被记"没这缺陷"） | **21 次** |
+| 21 条的 ratio 分布 | 0.54 / 0.65×2 / 0.70 / 0.74×3 / 0.78 / 0.82×4 / 0.84×4 / 0.86×3 / 0.93 / 1.23（全部 < 1.5） |
+| 其中"成本-产出错配"类 | 17 条（"spent 81.5% of the reference… yet 0 samples evaluated"） |
+| 其中"趋势/持续偏高"类 | 4 条（"no downward trend despite planner stance=acted"） |
+| 其中键位错了 | 1 条（"single 101,677-char segment" → 属输出段爆炸，不是成本比值） |
+
+**参考线本身没有唯一定义**（同一次 run 三种口径）：
+
+```
+loop.yaml      cost.token_budget_per_gen: 200,000            # 全局
+domains.yaml   polyglot.token_budget_per_gen: 1,500,000      # 域覆盖
+设计声明        cost.per_question_token_budget: 300,000 × 16 题 = 4,800,000
+```
+遵守设计预算的 agent 会花到代参考线的 320%（旧判据 PRESENT），按 1.5M 自控的 agent 花 90%
+（ABSENT）——所以"超支"在同一 run 里**可争辩**，判据没有语义载荷。
+
+**为什么"花了钱没换到成果"不能做成键**（这条是本次最重要的否定结论）。把 12 个被提
+`cost.tokens` 的代按**每问题消费**拆开（归档里每条 `output` 行都带 `qid` + `total_tokens`）：
+
+| 代 | 题数 | top 题占比 | 中位数 | max/median |
+|---|---|---|---|---|
+| evo g0 | 16 | **59%** | 3.1% | 18.9× |
+| evo g1 / g4 / g5 / g9 / g10 | 16 | 26 / 18 / 24 / 28 / 17% | 4–6% | 3.3–6.7× |
+| small g4 / g6 / g7 | 10 | 26 / 27 / 20% | 5–8% | 2.5–5.2× |
+
+**11/12 代的消费是均匀的**——不存在"某一题失控"。它们"花光预算却零评样本"的根因是
+**16/16 补丁被门拒绝**，即 `delivery.contract-violation` + `delivery.incomplete` 的事实。
+把它另立成键会与 `delivery.incomplete` 同源同真（`coverage==0` 必然 incomplete）→ **影子键**，
+本会话一直在防的失败模式。
+
+**新键 `cost.concentration`（自指判据，无参考线）**
+
+- 语义：「单个问题吃掉了整轮不成比例的 token」；
+- 事实：归档里每条 `output` 行的 `total_tokens` 按 `qid` 求和（无 `total_tokens` 时退回
+  `prompt+completion`；两者都缺 → **ABSENT 地记录为 None**，不臆造 0）；
+- 判据：`share = top/整轮 ≥ 0.50` **且** `ratio = top/中位题 ≥ 5×` **且** `题数 ≥ 6`；
+- UNKNOWN（绝不 ABSENT）：无归档、无 per-question 成本、题数不足（2–3 题无法区分
+  "难题"与"失控"）；
+- 两个闸覆盖**不同的 run**：`n ≥ 6` 时 `share ≥ 50%` 已隐含 `ratio ≥ n-1 ≥ 5`，所以份额闸
+  是活跃的那个；一旦把 `concentration_min_questions` 调低，**倍数闸**才是活跃的那个
+  —— 语料里那个 5 题 51%、但只有 2.7× 中位数的 run 正是它要放过的（普通难度差异，非缺陷）。
+
+**语料实测**：120 归档 → **UNKNOWN 78 / ABSENT 39 / PRESENT 3**：
+
+```
+evo g0            cpp__bank-account  took 59% of 3,310,572 tokens (18.9x the median)
+evo eval_outer2   rust__xorcism      took 63% of   947,211 tokens (30.0x the median)
+evo eval_outer3   rust__xorcism      took 51% of 1,082,925 tokens (12.6x the median)
+```
+三处里**只有 g0 曾被 evaluator 报过** → 新键**多召回 2 代**（这是新增键的唯一正当理由：
+补召回，不是重述）；而旧判据撤销后，g0 仍由新键验证 —— **不损失那个可验样本，只换了更准确的名字**。
+
+**成本陈述措辞（同批修改）**：`render_plan_statement` / `render_evaluate_statement` 里
+`(task used X% of it; reference only, not enforced)` 那半句**删除**，改为
+
+```
+- reference line for this run: 1,500,000 tokens/gen (informational: not a defect threshold)
+```
+理由：框架自己都写明"不是强制"，却同时给出百分比——那是唯一诱导把"用了 81.5%"读成缺陷的量。
+绝对数字保留（它是事实）。角色自身会话预算的 `used X% of it` 保留（那是读者自己的预算，且
+是自指的）。
+
+**行为变化**
+
+| 面 | 变化 |
+|---|---|
+| 词表 | live 19 → **20**（`cost.*` 2 → 3） |
+| checker | 12 → **12**（删 1 加 1）；`DEFAULT_PARAMS` 去掉 `cost_ratio`，加 `concentration_share/ratio/min_questions` |
+| 事实 | `_generation_stop_facts.finals` 增 `tokens`（每会话成本）；零新增事件 |
+| 记账 | `cost.tokens` 的 raise 现在落 UNKNOWN（**排除**，不再算 `unsupported`）；全语料 verified 从 31 → 约 7–8（`harness.infra` 7 + 新键 1），但**21 条冤枉归零** |
+
+**诚实边界**：`cost.concentration` 判的是"钱花在哪"，不是"花得值不值"；一个把预算平均撒在
+16 道难题上的运行不会被它抓（那需要 per-question 难度，框架没有）。"花了钱没换到成果"仍由
+交付键承载，evaluator 的键含义块已明确导向。
+
+**校验**：`test_issue_vocabulary` 275 → **294**（新增 R1–R12：键已撤 checker / 含义渲染 /
+新键 live+universal+仍 12 个 checker / 均匀分布 ABSENT / 59%+19× PRESENT / 5 题 51% 在默认
+下限 UNKNOWN 且降下限后由倍数闸放过 / 45% 份额被份额闸挡住 / 题数不足与无成本 UNKNOWN /
+真实归档扫描求和 / `prompt+completion` 回退 / 计数缺失不臆造 0）。`test_cost_ledger`
+（两条措辞断言改写为"informational only，且百分比不出现"）、`test_coverage_accounting`、
+`test_issue_observations`、`test_issue_board`、`test_frozen`、`test_projection_hygiene`、
+`test_blind_reveal_gate`、`test_eval_caps_declared`、`test_task_env_mirror` 及七套工具回归
+全绿。
+
+---
+
 # 7. 术语消歧：`agent_code_patch` 与 `accepted`
 
 日期：2026-11-12（紧接 §6 冒烟实测）

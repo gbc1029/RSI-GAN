@@ -737,13 +737,15 @@ def render_plan_statement(*, parent_genid: Any = None,
         tokens, wall = parent_task_cost
         lines.append(f"- task child, parent gen {parent_genid}: "
                      f"{_fmt_tokens(tokens)} tokens, {_fmt_secs(wall)} wall")
+        # The "used X% of the reference line" half is GONE on purpose
+        # (docs/20 §6.23): `cost.tokens` is judgement-only now, and a percentage
+        # against a reference that is stated three different ways in one run
+        # (loop.yaml global / the domain override / the design's per-question
+        # budget) invited the evaluator to judge spend against a number nobody
+        # enforces. The absolute figures stay -- they are the facts.
         if token_budget:
-            try:
-                pct = float(tokens) / float(token_budget) * 100.0
-                lines.append(f"- budget reference: {_fmt_tokens(token_budget)} tokens/gen "
-                             f"(parent used {pct:.1f}% of it; reference only, not enforced)")
-            except (TypeError, ValueError, ZeroDivisionError):
-                pass
+            lines.append(f"- reference line for this run: {_fmt_tokens(token_budget)} "
+                         f"tokens/gen (informational: not a defect threshold)")
     if task_budgets:
         parts = []
         tqb = task_budgets.get("per_question_token_budget")
@@ -806,13 +808,11 @@ def render_evaluate_statement(*, genid: Any = None,
         tokens, wall = task_cost
         lines.append(f"- task child, gen {genid}: "
                      f"{_fmt_tokens(tokens)} tokens, {_fmt_secs(wall)} wall")
+        # Same ruling as the plan statement above (docs/20 §6.23): the
+        # percentage is dropped, the absolute cost stays.
         if isinstance(token_budget, (int, float)) and token_budget > 0:
-            try:
-                pct = float(tokens) / float(token_budget) * 100.0
-                lines.append(f"- budget reference: {_fmt_tokens(token_budget)} tokens/gen "
-                             f"(task used {pct:.1f}% of it; reference only, not enforced)")
-            except (TypeError, ValueError, ZeroDivisionError):
-                pass
+            lines.append(f"- reference line for this run: {_fmt_tokens(token_budget)} "
+                         f"tokens/gen (informational: not a defect threshold)")
     else:
         lines.append(f"- task child, gen {genid}: no cost recorded (proxy-less run?)")
     if isinstance(own_budget, (int, float)):

@@ -562,7 +562,15 @@ class GanLoop:
             1, int(cfg.get("issues.not_actionable_stances", 2)))
         # Thresholds for the mechanical issue checkers (gan/framework/issue_checks.py).
         self.issue_check_params: Dict[str, float] = {
-            "cost_ratio": float(cfg.get("issues.check.cost_ratio", 1.5)),
+            # NO ``cost_ratio``: the absolute-spend criterion was deleted
+            # (docs/20 §6.23). ``cost.concentration`` replaces it with a
+            # self-referential measurement (this run's own distribution).
+            "concentration_share":
+                float(cfg.get("issues.check.concentration_share", 0.50)),
+            "concentration_ratio":
+                float(cfg.get("issues.check.concentration_ratio", 5.0)),
+            "concentration_min_questions":
+                int(cfg.get("issues.check.concentration_min_questions", 6)),
             "bias_share": float(cfg.get("issues.check.bias_share", 0.65)),
             "constant_share": float(cfg.get("issues.check.constant_share", 0.99)),
             "min_samples": int(cfg.get("issues.check.min_samples", 10)),
@@ -2959,7 +2967,7 @@ class GanLoop:
 
         ``finals`` = one entry per SESSION (``qid``)::
 
-            {qid, tool_calls, tools, files, text, capped, redacted}
+            {qid, tool_calls, tools, files, tokens, text, capped, redacted}
 
         where ``tools`` is that session's call counts BY NAME (so the checker
         can ask whether a WRITE-capable / EXEC-capable call happened at all),
@@ -3007,6 +3015,7 @@ class GanLoop:
                 run = 0
                 max_repeat = 0
                 last_text: Dict[str, str] = {}
+                tokens_by_qid: Dict[str, int] = {}
                 # per session: tool NAME -> count, and the file names that
                 # appeared in ANY call's input (a positive "this artifact was
                 # touched" fact; the checker never reads it as a negative).
@@ -3077,6 +3086,20 @@ class GanLoop:
                                 # REPLACES the earlier one: a retried answer is
                                 # what the run delivered.
                                 last_text[qid] = str(rec.get("text") or "")
+                                # Per-question spend (`cost.concentration`): the
+                                # row's own counters, summed over the session.
+                                # Absent counters stay ABSENT, never 0.
+                                tok = rec.get("total_tokens")
+                                if not isinstance(tok, (int, float)):
+                                    p_tok = rec.get("prompt_tokens")
+                                    c_tok = rec.get("completion_tokens")
+                                    tok = (p_tok + c_tok
+                                           if isinstance(p_tok, (int, float))
+                                           and isinstance(c_tok, (int, float))
+                                           else None)
+                                if isinstance(tok, (int, float)):
+                                    tokens_by_qid[qid] = (tokens_by_qid.get(qid, 0)
+                                                          + int(tok))
                 except Exception:  # noqa: BLE001 -- unreadable archive
                     continue
                 # One entry per session, tool-less sessions first: they are a
@@ -3106,6 +3129,10 @@ class GanLoop:
                         "tool_calls": sum(tools_by_qid.get(q, {}).values()),
                         "tools": dict(tools_by_qid.get(q) or {}),
                         "files": list(files_by_qid.get(q) or [])[:40],
+                        # Tokens this session spent (None = the archive carried
+                        # no counters, e.g. an older run) -- the fact behind
+                        # `cost.concentration`.
+                        "tokens": (tokens_by_qid.get(q) or None),
                         "text": text,
                         "capped": capped,
                         # Line-level redaction proves only that SOME line was
@@ -3145,10 +3172,14 @@ class GanLoop:
             node = None
         facts = issue_checks.generation_facts(node) if node is not None else None
         if facts is not None:
-            # Loop-level facts (not node facts): the budget reference the
-            # cost.tokens checker divides by, the outer's grant health, and the
-            # child trajectory's stop records (cost.truncation).
-            facts["token_budget_per_gen"] = getattr(self, "token_budget_per_gen", None)
+            # Loop-level facts (not node facts): the outer's grant health and
+            # the child trajectory's scan (stop records for cost.truncation /
+            # process.repeat-loop, finals+tools+files for process.false-claim,
+            # per-question tokens for cost.concentration).
+            #
+            # ``token_budget_per_gen`` is NO LONGER injected: its only consumer
+            # was the deleted absolute-spend checker (docs/20 §6.23), and a fact
+            # with no reader is exactly how a criterion drifts back in.
             facts["stop"] = self._generation_stop_facts(genid)
             outer = None
             try:

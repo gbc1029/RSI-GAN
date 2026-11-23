@@ -205,7 +205,13 @@ issues:
   # 机械检查器阈值（消费者：gan/framework/issue_checks.py；产出 verdict_stability
   # 的 verified/hits）。阈值越严 -> PRESENT 越少 -> verified 样本越少（不是越准）。
   check:
-    cost_ratio: 1.5             # cost.tokens: 用掉 > 1.5 倍 token_budget_per_gen
+    # cost.tokens 的绝对消费判据已删除（docs/20 §6.23）：单一参考线比值没有语义载荷
+    # （实测 24 次 raise 仅 1 个可验、21 条被判 unsupported），且同一次 run 里参考线有
+    # 三种口径（全局 200k / polyglot 域 1.5M / 设计 300k×16 题）。该键现为判断类。
+    # 取而代之：cost.concentration —— 自指判据（占本轮自身消费的份额 / 中位题倍数）。
+    concentration_share: 0.50   # 单题消费占整轮 token 的份额下限
+    concentration_ratio: 5.0    # 且 单题/中位题 的倍数下限（两者同时满足才算 PRESENT）
+    concentration_min_questions: 6  # 题数太少（2-3 题）无法区分"难题"与"失控"
     bias_share: 0.65            # policy.{accept,reject}-bias: 单一预测标签占比
                                 # 校准依据（pilot 实测）：evaluator 正确报出的宽松
                                 # 偏置落在 0.67-0.70 accept（真值 0.50），旧的 0.75

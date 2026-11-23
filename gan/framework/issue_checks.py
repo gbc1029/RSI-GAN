@@ -49,7 +49,22 @@ STATE_UNKNOWN = "unknown"
 
 # Defaults; the loop passes ``issues.check.*`` overrides through ``params``.
 DEFAULT_PARAMS: Dict[str, float] = {
-    "cost_ratio": 1.5,        # cost_tokens / token_budget_per_gen
+    # NOTE: there is no ``cost_ratio`` any more -- the absolute-spend criterion
+    # for ``cost.tokens`` was DELETED (docs/20 §6.23) and that key is now
+    # judgement-only. What replaced it is ``cost.concentration`` below: a
+    # SELF-REFERENTIAL measurement (share of this run's own spend), so it needs
+    # no reference line at all -- which is exactly the defect the old criterion
+    # had (its "reference" was stated three different ways in one run).
+    #
+    # ``cost.concentration``: one question's share of the run's tokens, and how
+    # far above the MEDIAN question that is. Both are needed: a 5-question run
+    # where one question takes 51% is only 2.7x the median (ordinary difficulty
+    # spread), while the same 59% in a 16-question run is ~19x the median. The
+    # minimum question count keeps a 2-3 question run from turning "it was the
+    # hard one" into a defect.
+    "concentration_share": 0.50,
+    "concentration_ratio": 5.0,
+    "concentration_min_questions": 6,
     # Single predicted label's share of the run. Calibrated on the 2026-10 pilot:
     # the runs where the evaluator correctly reported leniency sat at 0.67-0.70
     # accept against a 0.50 ground-truth share, so 0.75 read a REAL bias as
@@ -156,16 +171,76 @@ def _single_label(dist: Any, tol: float = 0.99) -> Optional[bool]:
 # ---------------------------------------------------------------------------
 # checkers (key -> facts -> Check)
 # ---------------------------------------------------------------------------
-def _chk_cost_tokens(facts: Dict[str, Any], p: Dict[str, float]) -> Check:
-    budget = facts.get("token_budget_per_gen")
-    cost = facts.get("cost_tokens")
-    if cost is None or not isinstance(budget, (int, float)) or budget <= 0:
-        return _unknown("no cost_tokens or no token_budget_per_gen")
-    ratio = float(cost) / float(budget)
-    limit = float(p.get("cost_ratio", DEFAULT_PARAMS["cost_ratio"]))
-    return _flag(ratio > limit, round(ratio, 3),
-                 f"{int(cost)} tokens = {ratio:.2f}x the {int(budget)} budget "
-                 f"(limit {limit})")
+def _chk_cost_concentration(facts: Dict[str, Any], p: Dict[str, float]) -> Check:
+    """Did ONE question eat a disproportionate share of the run's tokens (docs/20 §6.23)?
+
+    The mechanical slice of `cost.tokens`. Two measurements, both from the
+    archived task trajectory (each ``output`` row carries ``qid`` and
+    ``total_tokens``), so the reference is THIS run's own distribution: no
+    hand-set budget line, no cross-domain constant.
+
+    * ``share`` = the top question's tokens / the run's tokens;
+    * ``ratio`` = top question's tokens / the MEDIAN question's tokens.
+
+    Both are required. Note the two gates cover DIFFERENT runs: at
+    ``n >= concentration_min_questions`` a 50%+ share already implies a large
+    ratio (0.5/(0.5/(n-1)) = n-1 >= 5), so the share gate is the active one;
+    the ratio gate becomes the active one as soon as an operator lowers
+    ``concentration_min_questions`` -- which is exactly the case it exists for
+    (the corpus has a 5-question run at 51% share but only 2.7x the median:
+    ordinary difficulty spread, NOT a defect).
+
+    UNKNOWN (never ABSENT) when there is no per-question usage to measure: no
+    archive, no ``total_tokens`` rows (older runs), or fewer questions than
+    ``concentration_min_questions`` (a 2-3 question run cannot tell "the hard
+    one" from "a runaway loop").
+    """
+    stop = facts.get("stop")
+    if not isinstance(stop, dict) or not stop.get("scanned"):
+        return _unknown("no archived task trajectory for this generation")
+    finals = stop.get("finals")
+    if not isinstance(finals, list) or not finals:
+        return _unknown("the archived trajectory holds no per-session cost")
+    per: Dict[str, int] = {}
+    for s in finals:
+        if not isinstance(s, dict):
+            continue
+        tok = s.get("tokens")
+        if isinstance(tok, (int, float)) and tok > 0:
+            per[str(s.get("qid") or "?")] = int(tok)
+    need = int(p.get("concentration_min_questions",
+                     DEFAULT_PARAMS["concentration_min_questions"]))
+    if len(per) < max(2, need):
+        return _unknown(f"only {len(per)} question(s) with a recorded cost "
+                        f"(< {need}): a concentration claim is not decidable")
+    total = sum(per.values())
+    ranked = sorted(per.items(), key=lambda kv: kv[1], reverse=True)
+    top_qid, top = ranked[0]
+    median = _median(list(per.values()))
+    share = top / total if total else 0.0
+    ratio = (top / median) if median > 0 else 0.0
+    metric = {"questions": len(per), "tokens": total, "top_qid": top_qid,
+              "top_tokens": top, "median_tokens": median,
+              "share": round(share, 3), "ratio": round(ratio, 2)}
+    min_share = float(p.get("concentration_share",
+                            DEFAULT_PARAMS["concentration_share"]))
+    min_ratio = float(p.get("concentration_ratio",
+                            DEFAULT_PARAMS["concentration_ratio"]))
+    present = share >= min_share and ratio >= min_ratio
+    return _flag(present, metric,
+                 f"{top_qid} took {share:.0%} of {total} tokens "
+                 f"({ratio:.1f}x the median question; thresholds "
+                 f"{min_share:.0%} / {min_ratio:g}x)")
+
+
+def _median(values: List[float]) -> float:
+    """Median of a non-empty list (stdlib-only; the module imports no stats)."""
+    ordered = sorted(float(v) for v in values)
+    n = len(ordered)
+    mid = n // 2
+    if n % 2:
+        return ordered[mid]
+    return (ordered[mid - 1] + ordered[mid]) / 2.0
 
 
 # Stop records the TASK child writes into its own trajectory when the framework
@@ -754,7 +829,7 @@ _PAIR_CHECKERS: Dict[str, Callable[[Dict[str, Any], Dict[str, Any],
 
 
 _CHECKERS = {
-    "cost.tokens": _chk_cost_tokens,
+    "cost.concentration": _chk_cost_concentration,
     "cost.truncation": _chk_cost_truncation,
     "harness.infra": _chk_harness_infra,
     "delivery.contract-violation": _chk_contract_violation,

@@ -142,9 +142,39 @@ def _d(name: str) -> str:
 # real in every domain.
 ISSUE_KEYS: Dict[str, Tuple[str, str, Tuple[str, ...]]] = {
     # -- cost / process efficiency -----------------------------------------
+    # The BROAD cost claim, and now JUDGEMENT-ONLY (checker deleted, docs/20
+    # §6.23): "the spend is disproportionate to what the task needs -- an
+    # absolute overrun, spend that bought nothing, or a run dominated by a few
+    # questions". The old criterion (``cost_tokens > 1.5 x token_budget_per_gen``)
+    # was removed because a single ratio against one hand-set reference line has
+    # no semantic payload: measured 24 raises, ONE verifiable (all three PRESENT
+    # rows were the same generation re-filed), 21 charged as ``unsupported``,
+    # and the reference line itself is stated three ways in one run
+    # (loop.yaml 200k global / polyglot 1.5M domain / design 300k x 16
+    # questions) -- so "over budget" had no single meaning.
+    #
+    # Boundary: "spent the budget and delivered nothing gradeable" is NOT this
+    # key. That is the delivery fact (`delivery.incomplete` /
+    # `delivery.contract-violation`), and the corpus proves the shape: 11 of 12
+    # generations the evaluator filed cost.tokens on had EVENLY spread spend
+    # (top question 16-28% of the run), i.e. no runaway -- they had 16/16
+    # patches rejected. Filing it here expresses the delivery failure from the
+    # wallet's point of view.
     "cost.tokens": (OWNER_PLANNER,
-                    "token spend far above what the task needs",
+                    "spend disproportionate to what the task needs (absolute "
+                    "overrun, spend that bought nothing, or a run dominated by "
+                    "a few questions)",
                     (SCOPE_ANY,)),
+    # The MECHANICAL narrow slice of the same family, split out exactly like
+    # `process.repeat-loop` was (docs/20 §6.17/§6.23): ONE question eating a
+    # disproportionate share of the run's tokens. Decidable from the archive
+    # (each `output` row carries `total_tokens` + `qid`), and the criterion is
+    # SELF-REFERENTIAL -- the reference is this run's own distribution, so no
+    # hand-set constant and no cross-domain budget line is involved.
+    "cost.concentration": (OWNER_PLANNER,
+                           "one question consumed a disproportionate share of "
+                           "the run's tokens",
+                           (SCOPE_ANY,)),
     "cost.truncation": (OWNER_PLANNER,
                         "budget/tool-call cap exhausted, run cut off mid-work",
                         (SCOPE_ANY,)),

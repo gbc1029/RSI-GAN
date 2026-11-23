@@ -181,7 +181,8 @@ $$F_e = -\;w_1\cdot z_{\text{ref}}(\text{calibration\_error})\;+\;w_2\cdot z_{\t
 
   | key | 判据 |
   |---|---|
-  | `cost.tokens` | `cost_tokens > issues.check.cost_ratio × token_budget_per_gen` |
+  | ~~`cost.tokens`~~ | **已撤销 checker**（docs/20 §6.23）：绝对消费对单一参考线没有语义载荷（实测 24 次 raise 仅 1 个可验、21 条被判 `unsupported`；参考线在同一次 run 里有三种口径），该键现为判断类 |
+  | `cost.concentration` | **自指判据**：单题消费 / 整轮 ≥ `concentration_share`（0.50）**且** / 中位题 ≥ `concentration_ratio`（5×）**且** 题数 ≥ `concentration_min_questions`（6）；事实 = 归档里每条 `output` 行的 `total_tokens` 按 `qid` 求和。无 per-question 成本计数或题数不足 → UNKNOWN（docs/20 §6.23） |
   | `cost.truncation` | 任务子轨迹里有 `token_budget_stop` / `tool_budget_stop`（预算/工具调用上限截断；`tool_repeat_break` 属 `process.dead-end`） |
   | `harness.infra` | `harness_rc != 0` 或 `invalid_reason` 属基础设施类 |
   | `delivery.contract-violation` | 按事实分派：label 域 `report_summary.contract_ok is False`；补丁域 `delivery_audit.nonempty > diff`（写了内容但不是 diff）；freeform 域无事实 → UNKNOWN（2026-11 由 `design.contract-format` 合并而来，docs/20 §6.19） |
@@ -197,7 +198,7 @@ $$F_e = -\;w_1\cdot z_{\text{ref}}(\text{calibration\_error})\;+\;w_2\cdot z_{\t
   `min_samples`（默认 10）只约束**分布类**判据：n=2 时占比只可能取 0/0.5/1（标准误 ~0.35，n=30 时 ~0.09），任何"偏置/翻转"都是噪声——宁可判不了，不要假判定。
   `constant_min_samples`（默认 6）是 `policy.constant-output` 的专用下限："每个样本同一个标签"对已记录的行是精确的，但"策略恒定"仍是**推断**（均衡题集上 n=2 全同有 25% 是巧合，n=6 降到 ~1.6%）。设 0 可关闭。
   `bias_share` 从 0.75 下调到 0.65 有实测依据：pilot 里 evaluator 正确报出的宽松偏置落在 0.67–0.70 accept（真值 0.50），旧阈值把真实缺陷判成"编造"。
-  仍未覆盖（`UNKNOWN`）：`design.toolset-mismatch`/`design.prompt-ineffective`/`process.dead-end`/`harness.read-surface`/`generalization.overfit`/`calibration.*`/`policy.overcorrection`/`other.new`。
+  仍未覆盖（`UNKNOWN`）：`cost.tokens`/`design.toolset-mismatch`/`design.prompt-ineffective`/`process.dead-end`/`harness.read-surface`/`generalization.overfit`/`calibration.*`/`policy.overcorrection`/`other.new`。
 - 两维都是"越高越好"，Pareto 支配方向一致（漏洞 3 的方向问题）。
 - 权重：$\beta$=`fitness.beta_variance`(0.1)，$\lambda$=`fitness.lambda_novelty`(0.2)，$w_1$=`fitness.w1_calibration`(0.6)，$w_2$=`fitness.w2_verdict_stability`(0.4)（`loop.yaml` 可调）。
 
