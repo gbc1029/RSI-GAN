@@ -187,13 +187,26 @@ ISSUE_KEYS: Dict[str, Tuple[str, str, Tuple[str, ...]]] = {
     "policy.constant-output": (OWNER_PLANNER,
                                "the same label/logic applied to every sample",
                                (SCOPE_ANY,)),
-    # "explicit reject signals present yet not acted on" is stated in
-    # accept/reject terms => the same single domain. Retirement candidate: it
-    # has no checker, it is a claim about the input's CONTENT, and all 4
-    # measured uses were re-spellings of constant-output / accept-bias.
+    # UNIVERSAL, and the name is STATISTICAL: discrimination = the ability to
+    # separate quality. The claim is "the verdicts agree with the truth no better
+    # than chance while the labels still vary" -- a STANDING no-signal state.
+    #
+    # Four-way boundary (this is what the key used to get confused with):
+    #   * `policy.constant-output`  -- one label for everything (output does NOT vary)
+    #   * `policy.{accept,reject}-bias` -- skewed to one label (can still rank correctly)
+    #   * `policy.overcorrection`   -- a CHANGE (some fix made it worse)
+    #   * THIS key                  -- the labels vary, yet carry no information
+    #
+    # The retired wording ("explicit reject signals present yet not acted on") was
+    # a CONTENT claim: it needed per-item ground truth and a reading of the paper,
+    # which is exactly the benchmark fitting the evaluator must not do, and it was
+    # undecidable -- all 4 measured raises restated constant-output. The
+    # statistical reading keeps the name, is observable in every domain, and is
+    # decidable exactly where a chance baseline exists (label domains, n>=min_samples).
     "policy.under-discrimination": (OWNER_PLANNER,
-                                    "explicit reject signals present yet not acted on",
-                                    (_d("paper_review"),)),
+                                    "verdicts do not separate quality: accuracy is no "
+                                    "better than chance while the labels still vary",
+                                    (SCOPE_ANY,)),
     # UNIVERSAL, judgement-only. "A fix overshot the failure it was written for
     # and now breaks what used to pass" is a REGRESSION claim, not a label
     # claim: it is observable in every domain (a hardcoded polyglot special

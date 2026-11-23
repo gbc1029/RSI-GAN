@@ -38,6 +38,7 @@ exist. That case must not pay out a free "correct: not fixed" hit.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional, Tuple
 
@@ -69,6 +70,12 @@ DEFAULT_PARAMS: Dict[str, float] = {
     # contradict the policy the session ran under); this value is the fallback
     # for a run whose breaker is disabled.
     "repeat_min": 3,
+    # ``policy.under-discrimination``: how far above the no-information baseline
+    # "clearly better than chance" starts, and the z of the confidence bounds.
+    # The bound (not a bare threshold) is what keeps the checker from deciding
+    # inside the noise band -- the same ruling that made ``min_samples`` exist.
+    "discrimination_margin": 0.05,
+    "discrimination_z": 1.28,     # one-sided 90%
 }
 
 _INFRA_REASONS = frozenset({
@@ -265,6 +272,87 @@ def _chk_repeat_loop(facts: Dict[str, Any], p: Dict[str, float]) -> Check:
                  f"(max {max_repeat} consecutive)")
 
 
+def _wilson(p_hat: float, n: int, z: float) -> Tuple[float, float]:
+    """Wilson score interval for a proportion (stdlib only, no normal CDF)."""
+    if n <= 0:
+        return (0.0, 1.0)
+    p_hat = min(max(float(p_hat), 0.0), 1.0)
+    z2 = z * z
+    denom = 1.0 + z2 / n
+    center = (p_hat + z2 / (2.0 * n)) / denom
+    half = (z * math.sqrt(p_hat * (1.0 - p_hat) / n + z2 / (4.0 * n * n))
+            / denom)
+    return (max(0.0, center - half), min(1.0, center + half))
+
+
+def _chk_under_discrimination(facts: Dict[str, Any],
+                              p: Dict[str, float]) -> Check:
+    """Do the verdicts carry NO information about quality (docs/20 §6.21)?
+
+    The claim is statistical, not about the input's content: agreement with the
+    truth is no better than the no-information baseline (``random_guess_accuracy``
+    = ``sum(p_gt**2)``) although the labels DO vary. Three guards keep it away
+    from its neighbours, and one keeps it honest about sample size:
+
+    * a single predicted label -> UNKNOWN; that shape is
+      ``policy.constant-output``'s (no double verification);
+    * a degenerate ground truth (one label, chance == 1.0) -> UNKNOWN, because
+      then "no better than chance" is vacuous (a perfect constant rule would
+      satisfy it);
+    * ``n < min_samples`` -> UNKNOWN: at n=2 the shares are {0, ½, 1} and both
+      the accuracy and the baseline are noise (the ruling behind `min_samples`);
+    * the decision uses CONFIDENCE BOUNDS, not a bare threshold: PRESENT only
+      when the whole interval still sits at/below ``chance + margin``, ABSENT
+      only when it sits above, and the straddling middle stays UNKNOWN. Forcing
+      a verdict there would be the exact mistake the deleted paired criterion
+      made.
+
+    Domains without ``random_guess_accuracy`` (polyglot, the freeform ones)
+    answer UNKNOWN: the fact does not exist, and that is not a scope rule.
+    """
+    rs = facts["report_summary"]
+    acc = rs.get("overall_accuracy")
+    chance = rs.get("random_guess_accuracy")
+    if not isinstance(acc, (int, float)) or not isinstance(chance, (int, float)):
+        return _unknown("no overall_accuracy / random_guess_accuracy")
+    n = _n_evaluated(facts)
+    if n is None:
+        return _unknown("no sample_n_evaluated")
+    need = int(p.get("min_samples", DEFAULT_PARAMS["min_samples"]))
+    if n < need:
+        return _unknown(f"only {n} valid sample(s) (< min_samples {need}): an "
+                        f"accuracy-vs-chance claim is not decidable")
+    ld = rs.get("label_distribution") or {}
+    if _single_label(ld.get("prediction")):
+        return _unknown("the predicted labels do not vary: that shape is "
+                        "policy.constant-output")
+    if _single_label(ld.get("ground_truth")) or float(chance) >= 0.999:
+        return _unknown("degenerate ground truth (one label -> chance 1.0): "
+                        "'no better than chance' says nothing")
+    margin = float(p.get("discrimination_margin",
+                         DEFAULT_PARAMS["discrimination_margin"]))
+    z = float(p.get("discrimination_z", DEFAULT_PARAMS["discrimination_z"]))
+    lo, hi = _wilson(float(acc), n, z)
+    bar = float(chance) + margin
+    metric = {"accuracy": round(float(acc), 3),
+              "chance": round(float(chance), 3),
+              "excess": round(float(acc) - float(chance), 3),
+              "n": n, "bounds": [round(lo, 3), round(hi, 3)],
+              "bar": round(bar, 3)}
+    if hi <= bar:
+        return Check(STATE_PRESENT, metric,
+                     f"accuracy {acc:.2f} vs chance {chance:.2f} (+{margin}): "
+                     f"90% bounds [{lo:.2f}, {hi:.2f}] stay at/below {bar:.2f} -> "
+                     f"the verdicts carry no separating power")
+    if lo >= bar:
+        return Check(STATE_ABSENT, metric,
+                     f"accuracy {acc:.2f} vs chance {chance:.2f} (+{margin}): "
+                     f"90% bounds [{lo:.2f}, {hi:.2f}] clear {bar:.2f} -> the "
+                     f"verdicts do discriminate")
+    return _unknown(f"inconclusive: accuracy {acc:.2f} with 90% bounds "
+                    f"[{lo:.2f}, {hi:.2f}] straddles {bar:.2f}")
+
+
 def _chk_harness_infra(facts: Dict[str, Any], p: Dict[str, float]) -> Check:
     rc = facts.get("harness_rc")
     reason = facts.get("invalid_reason")
@@ -418,6 +506,7 @@ _CHECKERS = {
     "policy.accept-bias": lambda f, p: _bias(f, p, "accept"),
     "policy.reject-bias": lambda f, p: _bias(f, p, "reject"),
     "policy.constant-output": _chk_constant_output,
+    "policy.under-discrimination": _chk_under_discrimination,
     "delivery.incomplete": _chk_delivery_incomplete,
     "process.repeat-loop": _chk_repeat_loop,
 }

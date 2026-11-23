@@ -554,6 +554,10 @@ class GanLoop:
             "min_samples": int(cfg.get("issues.check.min_samples", 10)),
             "constant_min_samples": int(cfg.get("issues.check.constant_min_samples", 6)),
             "repeat_min": int(cfg.get("issues.check.repeat_min", 3)),
+            "discrimination_margin":
+                float(cfg.get("issues.check.discrimination_margin", 0.05)),
+            "discrimination_z":
+                float(cfg.get("issues.check.discrimination_z", 1.28)),
         }
         self.eval_samples = int(cfg.get("eval.eval_samples", 3))
         self.eval_base_ref = str(cfg.get("eval.eval_base", "eval_base"))

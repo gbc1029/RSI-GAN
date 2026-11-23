@@ -223,6 +223,11 @@ issues:
                                 # loop.tool_repeat_limit 生效时以它为准**（checker 不得与
                                 # 会话自身的政策矛盾），此值只在断流器被关掉（<=1）时兜底。
                                 # 见 docs/20 §6.17。
+    discrimination_margin: 0.05 # policy.under-discrimination: "明显优于随机"的起点
+                                # （bar = random_guess_accuracy + margin）。
+    discrimination_z: 1.28      # 上面那条的置信界（1.28 = 单侧 90%）。判定用**区间**：
+                                # 上界 ≤ bar -> PRESENT（确认无区分力），下界 ≥ bar ->
+                                # ABSENT，夹在中间 -> UNKNOWN（灰区不硬判）。见 docs/20 §6.21。
     # 注：曾有的 `acc_tol`（policy.overcorrection 的配对判据容差）已随判据一并删除，
     # 见 docs/20 §6.15 —— 那个键现在没有 checker，只由 evaluator 判断。
 

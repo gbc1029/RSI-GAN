@@ -701,7 +701,7 @@ enum 是 import 时烘死的全量列表，**没有一个字告诉它这些键�
 | key | scope | 理由 |
 |---|---|---|
 | `policy.accept-bias` / `policy.reject-bias` | `paper_review` | accept/reject 是**一个域**的标签词表；`search_arena` 的"总说 model_a"是**位置偏置**，不是宽严偏置；4 级/0–7 域根本没有 accept |
-| `policy.under-discrimination` | `paper_review` | 语义即写在 accept/reject 上（且 4 次实测全是别的键的重复上报，退役候选） |
+| `policy.under-discrimination` | **`any`（通用）** | 名字是**统计**词：区分力 = 判定能否把质量分开。主张是"与真值的一致性不高于随机基线，而标签仍在变化"。旧的措辞是内容层（需要逐条真值）不可判；现改为统计层并**有 checker**（§6.21） |
 | `policy.overcorrection` | **`any`（通用）** | 现象是"修复过头/过拟合 → 本来过的现在不过了"，**不是**"决策反转"——后者只是旧 checker 的判据措辞，却把键钉在了一个域。该 checker 已删除，此键只由 evaluator 判断（§6.15） |
 | `policy.constant-output` | **`any`（通用）** | "每个样本给同一输出"在所有域都成立（同一标签 / 同一 diff / 同一证明）。**checker 只在 label 域可判（读 `label_distribution`）是 checker 的局限，不是键的 scope**——别处答 `UNKNOWN` 才是三态该有的诚实结果 |
 | `delivery.contract-violation` | **`any`（通用）** | "交付物不是声明的形态"在每个域都成立（8 个域**全部**声明了 `output_contract`），但**判它的事实按家族不同**（label 域 `contract_ok`、补丁域 `delivery_audit`、freeform 域无 ⇒ UNKNOWN）。2026-11 把旧 `design.contract-format` 合并进来，一个键 + 按事实分派（§6.19） |
@@ -1077,6 +1077,64 @@ checker**），含义写明边界：**被评估的一代一定有完整归档**�
 **行为变化**：键表 live 不变（一进一出）；`process.*` 从此只装 agent 行为主张（新增断言 N10
 钉住）；12 次历史 raise 不再被携带（对 planner 本来就从不携带 framework-owned 键，对 evaluator
 是"病史"里去掉误报）。`by_owner` 记账不变（`owner_of` 仍答 framework）。
+
+### 6.21 `policy.under-discrimination`：语义定清 + 首个"统计型" checker
+
+日期：2026-11-23（紧接 §6.20）
+范围：`issue_keys.py`（含义 + scope）、`issue_checks.py`（Wilson + checker）、
+`issues.check.discrimination_*`。**不退役**（用户裁定：明确语义而不是删键）。
+
+**语义裁定**：`discrimination` 是统计词 —— **区分能力**。主张 = 「判定与真值的一致性
+**不高于随机基线**（`random_guess_accuracy` = `Σ p_gt²`），**而标签仍在变化**」。这是
+**常驻状态**，不是变化，也不是输入内容判断。
+
+**放弃的旧措辞**：`explicit reject signals present yet not acted on`。它是**内容层**主张：
+要判它必须逐条知道"这里应该 reject"（等于让 evaluator 拟合真值），轨迹通常也只显示"没读"而
+不显示"读了没用"；实测 4 次 raise **全是别的键的重述**（3 次"两个样本同一结论"、1 次
+"单发无推理段"）。
+
+**四向边界**（写进 issue_keys 注释，这是它以前被混用的根源）：
+
+| 键 | 形状 | 与本键的区别 |
+|---|---|---|
+| `policy.constant-output` | 单一标签占比 ≈1 | 输出**不变**；本键要求输出**在变**（变而无信息） |
+| `policy.accept-bias` / `reject-bias` | 单一标签占比 ≥0.65 | 偏斜仍可能**排序正确**；本键是**完全没有分离力**（可以很均衡） |
+| `policy.overcorrection` | 某次修复后更差 | 那是**变化**导致；本键是**常驻**无信号 |
+| 本键 | `acc` 不高于 chance（区间判定） | — |
+
+**判据（`_chk_under_discrimination`，单代）**
+
+```
+bar = random_guess_accuracy + discrimination_margin(0.05)
+PRESENT ⇔ wilson_hi(acc, n, z=1.28) ≤ bar
+ABSENT  ⇔ wilson_lo(acc, n, z=1.28) ≥ bar
+UNKNOWN ⇔ 区间跨过 bar / n < min_samples / 事实缺失
+```
+
+四个前置闸（都答 UNKNOWN）：① `overall_accuracy` 或 `random_guess_accuracy` 缺失（polyglot /
+freeform 域）；② `n < min_samples`（**当前 pilot 的 n=1–2 全部在此**）；③ **预测为单一标签**
+（该形状归 `policy.constant-output`，不双计）；④ **真值单标签**（此时 chance=1.0，"不高于
+随机"变成恒真，会把完美的常量策略判成缺陷）。
+
+**为什么用区间而不是阈值**：n=10–30 时标准误 0.09–0.16，`acc = chance + 0.05` 无法区分
+"真没信号"与"刚好偏乐观"。硬判会把诚实策略判成缺陷 —— 这正是被删除的配对判据犯过的错。
+区间让"说不清"落在 UNKNOWN（中性、不计 miss），n=40 实测：`acc=0.40` → 上界 0.50 ≤ 0.55 ⇒
+PRESENT；`acc=0.75` → 下界 0.65 ≥ 0.55 ⇒ ABSENT；`acc=0.50` → 灰区 ⇒ UNKNOWN。
+
+**这次改语义为什么不像 §6.17 那样会追溯改判历史**：旧 4 次 raise 在新判据下**全部落在
+UNKNOWN**（3 次常量输出、1 次薄轨迹），而 UNKNOWN 是**排除**，不是 miss。
+
+**行为变化**
+
+| 面 | 变化 |
+|---|---|
+| 键表 | live 18 不变（不退役）；`paper_review` 的域专属键 3 → **2**（只剩 accept/reject-bias） |
+| checker | 10 → **11**；`policy.*` 第一次有"统计型"判据 |
+| 语料 | 在 `--num_samples ≥ 10` 出现之前该 checker 恒答 UNKNOWN —— 它把"现在判不了"从沉默变成**显式可诊断**，不是新增 verified |
+
+**校验**：`test_issue_vocabulary` 222 → **231**（新增 P1–P9：n=2 不可判 / 低于随机 PRESENT /
+明显优于随机 ABSENT / 灰区 UNKNOWN / 常量输出让位 / 退化真值 / 无基线 / 不均衡题集抬高门槛 /
+判定基于区间）。B4/B7/B11/I9/K1 按新 scope 重写。
 
 ---
 

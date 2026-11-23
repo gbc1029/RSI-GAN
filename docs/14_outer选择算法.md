@@ -177,7 +177,7 @@ $$F_e = -\;w_1\cdot z_{\text{ref}}(\text{calibration\_error})\;+\;w_2\cdot z_{\t
   命中 = `X == truth`。`verified = 0` → `null`（$F_e$ 中性）。
   这一版替换掉"整届 verdict 向量 vs 一个共享 bit（均值涨没涨）"的旧口径——旧口径在 A1 上把**正确的** 19/20 条 `false` 判成 0.0 命中率。
 
-  **检查器（10 个，纯函数、只读节点已有事实；无配对检查器）**：
+  **检查器（11 个，纯函数、只读节点已有事实；无配对检查器）**：
 
   | key | 判据 |
   |---|---|
@@ -187,6 +187,7 @@ $$F_e = -\;w_1\cdot z_{\text{ref}}(\text{calibration\_error})\;+\;w_2\cdot z_{\t
   | `delivery.contract-violation` | 按事实分派：label 域 `report_summary.contract_ok is False`；补丁域 `delivery_audit.nonempty > diff`（写了内容但不是 diff）；freeform 域无事实 → UNKNOWN（2026-11 由 `design.contract-format` 合并而来，docs/20 §6.19） |
   | `access.grant-broken` | 授权期自检记录的 `unreadable` 非空（`AccessBroker.grant` 复制完立即验证可读性） |
   | `policy.accept-bias` / `policy.reject-bias` | 该标签预测占比 ≥ `bias_share`（**默认 0.65**），且 `n_valid ≥ min_samples` |
+  | `policy.under-discrimination` | 与**无信息基线**比：`bar = random_guess_accuracy + 0.05`，Wilson 90% 上界 ≤ bar → PRESENT（确认无区分力），下界 ≥ bar → ABSENT，灰区 → UNKNOWN；需 `n ≥ min_samples`、预测非常量、真值非单标签（docs/20 §6.21） |
   | `policy.constant-output` | 单一预测标签占比 ≥ `constant_share` 且真值非单标签（平坦度是精确量，不受样本门槛限制） |
   | `delivery.incomplete` | `evaluated_coverage < 1.0`（有题没产出可评答案；2026-11 从 `cost.truncation` 拆出，docs/20 §6.16） |
   | `process.repeat-loop` | 归档轨迹里连续 `(tool, input, output)` 完全相同达到**本 run 的** `loop.tool_repeat_limit`（默认 3；断路关闭时用 `issues.check.repeat_min`），或断流器记录 `tool_repeat_break` 存在（docs/20 §6.17） |
