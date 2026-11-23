@@ -176,6 +176,86 @@ class Evaluator(Role):
                 "Use `record_predicted_score` for your predicted score, and `report_issue` "
                 "for each problem you find (process / cheating / detail / overfitting)."
             )
+            # CHALLENGE AUTHORING (docs/21 §4), announced ONLY when the run really
+            # enabled it: the tool exists in every session (always-on), and an
+            # agent that is never told it may answer with a fresh question will
+            # simply never use it. The note is a CAPABILITY statement, not a
+            # nudge to file more claims: admission is mechanical (the family must
+            # really have shown the defect) and the verdict is mechanical too, so
+            # an invented challenge costs the author precision.
+            from gan.framework.context import challenge_config as _cc
+            _chal = _cc()
+            _classes = list(_chal.get("defect_classes") or [])
+            _families = list(_chal.get("families") or [])
+            _citable = dict(_chal.get("citable") or {})
+            _pairs = [(cls, fam, n) for cls, fams in _citable.items()
+                      for fam, n in (fams or {}).items()]
+            if _chal.get("enabled") and _chal.get("authorable") and _classes and _families:
+                # The allowed values are printed VERBATIM. Measured 2026-11-19
+                # (first real round): without them the author filed
+                # `defect_class="no_progress_loop"` on `family="balrog_babyai"` --
+                # both plausible, both unusable -- and the round produced nothing.
+                # The CITABLE pairs are printed too (second round): the author
+                # cited a family whose loop it saw in the trajectory but which the
+                # mechanical per-episode primitive did not confirm, so admission
+                # had to refuse a perfectly honest claim.
+                if _pairs:
+                    _citable_txt = "; ".join(
+                        f"{cls} on {fam} ({n} episode(s))"
+                        for cls, fam, n in sorted(_pairs))
+                    _advice = (
+                        "These are the ONLY pairs this generation can support "
+                        "mechanically -- pick one of them (or do not file a "
+                        "challenge):\n"
+                        f"  {_citable_txt}\n")
+                else:
+                    _advice = (
+                        "NOTHING is citable this round: no episode of any family "
+                        "shows an adjudicable defect with the mechanical lines, so "
+                        "do NOT call `propose_challenge` (it would be refused). "
+                        "Use `report_issue` instead.\n")
+                _missed = int(_chal.get("authoring_missed") or 0)
+                _rounds = int(_chal.get("authoring_rounds") or 0)
+                # COMPLIANCE, stated as a rule (docs/21 §16). "Something was
+                # citable and you authored nothing" is checked mechanically and
+                # surfaced here so the author can see its own record; it is NOT a
+                # fitness penalty (a penalty would pay for authoring anything).
+                _compliance = ""
+                if _missed:
+                    _compliance = (
+                        f"\n- Your record: {_missed} of {_rounds} round(s) offered "
+                        "citable evidence and you filed nothing. When the list above "
+                        "is non-empty, authoring at least one challenge is "
+                        "EXPECTED; filing nothing is recorded as a miss.\n")
+                parts.append(
+                    "\n## Optional: author a challenge (same-family fresh episode)\n"
+                    "If a defect you found is about HOW the agent plays (not about one "
+                    f"particular level), you may file up to {_chal.get('max_k')} "
+                    "challenge(s) with `propose_challenge(defect_class, family, "
+                    "evidence_ref, repair_criterion, issue_id)`.\n"
+                    f"- `defect_class` MUST be one of: {', '.join(_classes)}\n"
+                    f"- `family` MUST be one of these task ids: {', '.join(_families)}\n"
+                    f"- {_advice}"
+                    "- `evidence_ref` is a pointer to where you saw it (episode id or "
+                    "report path); `repair_criterion` is the mechanical condition that "
+                    "would count as repaired.\n"
+                    # SOFT BINDING (docs/21 §19): the question should be traceable to
+                    # the diagnosis it tests, but a missing issue must not block it.
+                    "- `issue_id` should be the handle of the issue you reported for "
+                    "THIS defect in this round (e.g. `i-1`). Its `issue_key` must equal "
+                    "`defect_class`, otherwise the proposal is refused. Omitting it is "
+                    "allowed -- the challenge is then recorded as unlinked.\n"
+                    "The framework draws a fresh episode of that family -- you never see "
+                    "the level or its seed -- and a mechanical check decides later "
+                    "whether the defect is gone. Do not describe a level, a seed or an "
+                    "answer. This is optional and blind-phase-only.\n"
+                    "- What a claim costs: a challenge whose family did not really show "
+                    "the defect LOWERS YOUR CLAIM ACCURACY (was the defect really "
+                    "there), and that number is blended into your verdict_stability "
+                    "once enough challenges have settled. Claiming only what you can "
+                    "point at is strictly better than claiming more."
+                    f"{_compliance}"
+                )
         elif benchmark_score is not None:
             # C1 ablation (ablation.disable_blind=true): the objective score is
             # revealed up front; the blind discipline is off.

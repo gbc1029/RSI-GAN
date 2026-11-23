@@ -24,11 +24,17 @@ from typing import Any, Dict, Tuple
 # Scope ids are generation ids. The main loop uses plain integers ("0","1",...);
 # the fixed-root evaluation (docs/14 §5.5, eval_on_root.eval_genid) uses the
 # isolated namespace "eval_outer<N>_s<M>" so its task rounds never collide with
-# a tree node. Both are alphanumeric + underscore only, so they are also safe as
-# a single path component under work/ (no '/', no '..').
+# a tree node; the CHALLENGE-VAL round (docs/21 §4.1) uses "cval_outer<N>" for
+# the same reason (one extra fixed round per outer). All three are alphanumeric
+# + underscore only, so they are also safe as a single path component under
+# work/ (no '/', no '..'). This allowlist is a SECURITY boundary, so a new
+# namespace is an explicit entry, never a loosened pattern: measured 2026-11-20,
+# the cval round's first real launch was refused here with "invalid task scope
+# id" -- the launcher checked the shape and the broker checked the allowlist.
 _SCOPE_RE = re.compile(
     r"(?:0|[1-9][0-9]{0,11}"
     r"|eval_outer(?:0|[1-9][0-9]{0,11})_s(?:0|[1-9][0-9]{0,11})"
+    r"|cval_outer(?:0|[1-9][0-9]{0,11})"
     r")\Z")
 _MAX_REQUEST_BYTES = 16 * 1024
 _MAX_OUTPUT_BYTES = 1024 * 1024
@@ -244,6 +250,7 @@ class _TaskBrokerState:
         _node_dir, run_dir = self._run_dir(scope_id)
         from gan.framework import llm_proxy
         from gan.framework import task_execution as tx
+        from gan.framework.loader import load_registry, resolve_domain
 
         domain = str(self.config["domain"])
         model = str(self.config["model"])
@@ -252,29 +259,41 @@ class _TaskBrokerState:
         # Fixed-root eval runners materialize their explicit question list
         # before asking the broker. Treat that scope like a parent-scored run
         # for input selection, including independent domains such as imo_proof.
-        fixed_eval = scope_id.startswith("eval_outer")
+        # CHALLENGE-VAL (docs/21 §4.1) is the SAME shape of round -- a pinned
+        # episode set, no questions.csv -- under its own scope prefix, so it is
+        # launched by the same fixed-plan path and cannot fall back to a rotating
+        # draw.
+        fixed_eval = scope_id.startswith(("eval_outer", "cval_outer"))
         questions_path = os.path.join(run_dir, "input", "questions.csv")
-        if (parent_scored or fixed_eval) and not os.path.isfile(questions_path):
-            raise RuntimeError(f"task questions file is missing: {questions_path}")
-
         launch_num_samples = int(self.config["num_samples"])
         grading_subset = str(self.config["subset"])
+        # The fixed-root evaluation's input shape (pinned question ids vs a
+        # frozen EPISODE plan) is decided in ONE place from the run seed file.
+        # Episode domains (balrog) have no questions.csv at all: their frozen
+        # ``<task>#<seed>`` list IS the episode set, and ``num_samples`` means
+        # "episodes per task" (the harness runs every declared task).
+        fixed_plan: Dict[str, Any] = {}
         if fixed_eval:
             seed_path = os.path.join(str(self.config["output_dir"]),
                                      "ckpt", "sample_seed.json")
             try:
                 with open(seed_path, "r", encoding="utf-8") as f:
                     seed_info = json.load(f)
-                eval_ids = list(seed_info.get("eval_anchor_ids") or [])
             except (OSError, TypeError, ValueError) as exc:
                 raise RuntimeError(
                     f"fixed-root eval seed is unavailable: {seed_path}") from exc
-            if not eval_ids:
-                raise RuntimeError("fixed-root eval has no eval_anchor_ids")
-            launch_num_samples = len(eval_ids)
-            grading_subset = str(
-                seed_info.get("eval_subset") or self.config["subset"]
-            )
+            try:
+                fixed_plan = tx.fixed_eval_launch_plan(
+                    seed_info, resolve_domain(load_registry(), domain),
+                    default_subset=str(self.config["subset"]), scope_id=scope_id)
+            except ValueError as exc:
+                raise RuntimeError(str(exc)) from exc
+            launch_num_samples = int(fixed_plan["num_samples"])
+            grading_subset = str(fixed_plan["subset"])
+        # A questions.csv launch and an episode launch are mutually exclusive.
+        question_input = parent_scored or bool(fixed_plan.get("questions_required"))
+        if question_input and not os.path.isfile(questions_path):
+            raise RuntimeError(f"task questions file is missing: {questions_path}")
 
         total_timeout = int(self.config["timeout"])
         stage_timeout = max(1, total_timeout // 2) if domain == "imo_proof" else total_timeout
@@ -358,7 +377,14 @@ class _TaskBrokerState:
             # from the run-persistent seed file written by the driver.
             sample_seed = None
             anchor_ids = None
-            if (not parent_scored and not fixed_eval
+            if fixed_plan.get("mode") in ("episodes", "challenge_val"):
+                # Fixed-root evaluation on an episode domain: the frozen
+                # evaluation list fills EVERY episode slot of every task
+                # (``plan_episodes`` takes anchors first), so there is no
+                # rotating half and ``sample_seed`` must stay None. The
+                # challenge-val round is the same shape with its own id list.
+                anchor_ids = list(fixed_plan["anchor_ids"])
+            elif (not parent_scored and not fixed_eval
                     and str(self.config.get("sampling_mode", "")) == "seeded"):
                 seed_path = os.path.join(str(self.config["output_dir"]),
                                          "ckpt", "sample_seed.json")
@@ -368,8 +394,20 @@ class _TaskBrokerState:
                     sample_seed = tx.derive_sample_seed(
                         int(seed_info["base_seed"]), scope_id)
                     anchor_ids = list(seed_info.get("anchor_ids") or [])
+                    # CHALLENGE train instances (docs/21 §4): the loop froze this
+                    # generation's challenge episodes into the SAME seed file, and
+                    # they join the anchor list -- ``plan_episodes`` fills slots
+                    # from anchors first, so a challenge takes a rotating slot of
+                    # its own family and the frozen anchor core is untouched.
+                    extra = ((seed_info.get("challenge_episodes") or {}) or {}).get(str(scope_id))
+                    if isinstance(extra, list) and extra:
+                        anchor_ids = anchor_ids + [str(x) for x in extra]
                 except (OSError, ValueError, KeyError):
                     sample_seed = None  # fall back to the legacy prefix slice
+            # The balrog harness needs ``dataset_root`` (it is also the signal
+            # that makes the harness build the SANDBOXED agent factory) and no
+            # questions file; the question domains need the file and must NOT
+            # see the label root.
             rc, output = tx._run_harness_and_report_local(
                 str(self.config["python"]),
                 run_dir,
@@ -380,8 +418,8 @@ class _TaskBrokerState:
                 model,
                 env,
                 stage_timeout,
-                questions_path=questions_path if (parent_scored or fixed_eval) else None,
-                dataset_root=None if (parent_scored or fixed_eval) else str(self.config["repo_root"]),
+                questions_path=questions_path if question_input else None,
+                dataset_root=None if question_input else str(self.config["repo_root"]),
                 proxy_socket=str(self.config["proxy_socket"]),
                 proxy_token_fd=proxy_token_fd,
                 expected_owner_uid=int(self.config["owner_uid"]),

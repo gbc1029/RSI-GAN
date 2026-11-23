@@ -73,9 +73,40 @@ pip install -r requirements.txt
 pip install -r requirements_dev.txt
 ```
 
-> `requirements.txt` contains a few `git+https://github.com/...` deps for the
-> `balrog`/`genesis` domains. If GitHub is not reachable these lines can be
-> dropped for a core install.
+> **Put the venv on a Linux-native filesystem when the repo is on a Windows
+> drive (WSL).** Every sandboxed child process (`domains/harness.py` spawns one
+> per task question — and one per ENVIRONMENT STEP for `balrog`) re-imports the
+> interpreter's site-packages from scratch, so the prefix's read latency is
+> multiplied by the number of children. Measured 2026-11-04 on this repo with a
+> byte-identical venv (`cp -a`):
+>
+> | `import agent.llm` | prefix | wall |
+> |---|---|---|
+> | native (ext4) | `~/venv_nat` | **3.0 s** |
+> | repo on `/mnt/d` (9p/drvfs) | `/mnt/d/.../venv_nat` | **67.5 s** |
+>
+> `python3 -m venv venv_nat` inside a repo that lives under `/mnt/...` therefore
+> adds ~60 s of pure I/O to EVERY step (a 10-episode × 128-step balrog
+> generation then spends hours before the model is called). Recommended:
+>
+> ```bash
+> python3.12 -m venv ~/venv_nat                 # native path
+> ~/venv_nat/bin/pip install -r requirements.txt -r requirements_dev.txt
+> ~/venv_nat/bin/python scripts/run_gan.py ...   # use the ABSOLUTE native path
+> ```
+>
+> A symlink `<repo>/venv_nat -> ~/venv_nat` keeps repo-relative tooling working,
+> but `sys.prefix` then reports the `/mnt/...` path and Python keeps resolving
+> site-packages through 9p (measured 20 s instead of 3 s): for long runs invoke
+> the interpreter by its native absolute path. The driver emits a loud
+> `WARNING` (and records `python_prefix_slow_fs` in the `driver_start` event)
+> whenever `sys.prefix` sits under `/mnt|/media|/net`, so a slow run is
+> diagnosable after the fact.
+
+> `requirements.txt` does NOT carry the `balrog`/`genesis` extras: `balrog` has
+> its own installer (see **3d** — the pins it needs cannot be expressed as
+> requirements lines), and the `genesis` deps stay commented out (GPU / WSL CUDA
+> is not configured). A core install needs nothing beyond this file.
 
 ### 3) LLM credentials (create `.env`, NOT committed)
 
@@ -153,6 +184,102 @@ Env vars: `GAN_TASK_SANDBOX_USER` has NO default and must be set explicitly;
 `GAN_PLANNER_SANDBOX_USER` / `GAN_EVALUATOR_SANDBOX_USER` default to
 `rsi_gan_planner` / `rsi_gan_evaluator` — pass all three explicitly to avoid
 deployment ambiguity.
+
+### 3d) balrog domain (optional)
+
+`balrog_babyai` / `balrog_babaisai` need an env stack that a plain
+`pip install -r requirements.txt` cannot produce. Install it with the domain's
+own script (it ends by verifying the stack and is idempotent):
+
+```bash
+bash domains/balrog/scripts/setup_balrog.sh            # babyai only
+bash domains/balrog/scripts/setup_balrog.sh --only all  # + babaisai
+bash domains/balrog/scripts/setup_balrog.sh --check     # verify, install nothing
+bash domains/balrog/scripts/setup_balrog.sh --uninstall # roll back
+```
+
+What it pins, and why (all measured 2026-11-03):
+
+| piece | pin | reason |
+|---|---|---|
+| Minigrid **fork** | `cf73dd148e51276bd675a37e3bfb0bf2b42329b2` (branch `babyai_text`), tarball | PyPI `minigrid==2.3.1` has neither `BabyAI-MixedTrainLocal-v0` nor `info["descriptions"]` — balrog's BabyAI text wrapper needs both |
+| `gymnasium` | `1.2.0` | minigrid's API base |
+| `pygame` | `>=2.5` | minigrid rendering (`get_pov_render`) |
+| `gym` | `0.23.0`, installed with **`--no-deps`** | `domains/balrog/environments` builds its `Strings` space on old gym; its own `pygame==2.1.0` pin has no cp312 wheel. Every env handed to `EnvWrapper` is adapted to the Gymnasium `reset/step` API in its own `make_*_env` (`GymV21CompatibilityV0`), and `scripts/local/verify_env_contract.py` asserts that contract for the wired domains |
+| `setuptools` | latest | old gym imports `distutils`, removed from the py3.12 stdlib |
+| `baba-is-ai` (`import baba`) | `40ae1b29dbc67f2ecea06cc161ed5ca51719e5e3`, tarball | babaisai env; git-only project (not on PyPI) |
+
+Known constraints:
+
+- GitHub `git+https` clones stall in restricted networks (`objects.githubusercontent.com`
+  blocked) — the script uses `codeload.github.com/<repo>/tar.gz/<sha>` tarballs and
+  checks their sha256. Point `BALROG_MINGRID_TARBALL` / `BALROG_BABA_TARBALL`
+  at local copies to install fully offline.
+- `pip check` stays clean; numpy/pandas are never touched (numpy 2.x is what the
+  venv already ships and what these pins were verified against).
+- Cost: one `balrog_babaisai` generation is 40 tasks x 100 steps = 4000 agent
+  sessions (the budgets in `gan/framework/domains.yaml` say so out loud). Trim
+  `domains/balrog/config/config.yaml` `babaisai_tasks` for cheap runs.
+- **Parallel episodes are DECLARED, not guessed** (`harness_episode_workers` in
+  `domains.yaml`): `balrog_babyai` runs 2 episodes at a time, `balrog_babaisai`
+  stays at 1 (40 tasks x 100 steps per unit — raise it only after a measured
+  round). The harness applies `min(--episode_workers, --num_workers)`, so a
+  domain that declares nothing keeps one episode at a time. Every env STEP is
+  its own sandboxed child, so this is a namespace-tree budget: measure with
+  `scripts/local/run_balrog_real_ext4.sh` (same frozen plan, workers 1 vs N)
+  before raising it. A worker that dies no longer stalls the round — the lost
+  episode is recorded as ABORTED and the denominator never shrinks.
+- **Per-episode cost attribution**: each episode's per-call audit rows
+  (`<transcript>.llm_calls.jsonl`) now survive the sandbox (stage → bind →
+  copy-back), are archived next to the transcript under
+  `agent_evals/chat_history_<env>__<task>__epNN.jsonl.llm_calls.jsonl`, and
+  `report.json` carries `episodes[].llm_calls` / `episodes_sidecar_missing` /
+  `llm_calls_total`. These are CALL COUNTS for attribution only — money and
+  tokens remain the root-side proxy audit's numbers; never sum the two.
+- **Every step of an episode now reaches the archive.** The task agent truncates
+  its transcript at construction, so a multi-step episode used to keep only its
+  LAST step (measured 2026-11-08: 10 episodes / 98 step children produced 10
+  transcript rows). The balrog step child now appends
+  (`_copy_back_transcript(..., "append")`), which is what lets the evaluator
+  read a whole episode instead of one step.
+- **The CSV / `prev_action` record the EXECUTED action.** They used to carry the
+  model's raw reply, so the agent was told "your previous action was <a
+  sentence>" while the env had executed `default_action`; the raw reply now
+  lives in the `Reasoning` column.
+- **Aborted rounds cannot masquerade as scores.** `domains.yaml
+  max_aborted_ratio: 0.25` (balrog): above that share of aborted episodes the
+  round's score is voided (`score: null`, `invalid_reason`, and a
+  `task_round_degraded` event) instead of letting infrastructure failures enter
+  the lineage as a depressed score.
+- **Cross-step memory** (`domains.yaml history_messages`, upstream
+  `agent.max_text_history` unit = messages, one step = 2): a step child has no
+  conversation, so the last N steps are re-rendered into every prompt
+  (`inputs["history"]`, `(observation as seen, executed action)` pairs).
+  BOTH wired balrog domains declare 16 (= the last 8 steps, the upstream
+  default); `balrog_babaisai` was 0 while the A/B was pending and was flipped
+  after it. Measured prompt cost on babyai: **+~1.1 KB / +275 tokens per step
+  (+14 %)**. Setting it to `0` restores the exact pre-window prompt (the A/B
+  switch). **A/B verdict (2026-11-10, real length, both arms on the same frozen
+  5-episode eval plan)**: ON 1/5 solved vs OFF 0/5, and the qualitative
+  difference was the decisive one — ON used `toggle`/`pick up` (75 of 397
+  steps) while OFF used NO interaction action at all in 384 steps (only
+  turn-left / turn-right / go-forward, ~1/3 each), i.e. without the window the
+  agent cannot tell "I am already facing / have already toggled this" and can
+  never solve a task that needs an interaction. Verify that the window really
+  reached the model with `scripts/local/check_history_delivery.py <run_dir>`
+  (greps the archived prompts for the marker; violations mean an evolved
+  `task_agent.py` stopped dumping `inputs`).
+- `balrog_minihack` / `balrog_nle` / `crafter` / `textworld` are **not** wired
+  into the GAN path and are not covered by this script (`post_install.py`
+  downloads their data from GitHub/Drive and needs network). This is now
+  **fail-closed**: `task_execution.domain_runnable_error` refuses a driver run on
+  any balrog domain other than the two above (and `domains/harness.py` refuses it
+  again), because without the per-step sandboxed agent factory the harness would
+  silently fall back to an in-process agent with no proxy token. Wiring one needs
+  three things together — a `_SANDBOXED_BALROG_MODULES` entry, a `domains.yaml`
+  section (`task_brief` / `episode_tasks` / `output_contract` / per-sample
+  budgets), and an installer path (NLE adds a C extension plus ~2 GB of game
+  data).
 
 ### 4) Docker (only needed for the original HyperAgents container flow)
 

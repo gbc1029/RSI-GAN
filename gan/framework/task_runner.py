@@ -571,6 +571,8 @@ class DomainTaskRunner:
         sample_seed_base: Optional[int] = None,
         anchor_ids: Optional[list] = None,
         fixed_question_ids: Optional[list] = None,
+        fixed_episode_ids: Optional[list] = None,
+        fixed_episodes_per_task: int = 0,
         token_budget_per_gen: Optional[int] = None,
         ledger_writer: Optional[Any] = None,
         task_repo: Optional[str] = None,
@@ -605,6 +607,21 @@ class DomainTaskRunner:
             # denominator and the broker call budget: it must match the set
             # actually run, and the fixed set is the authority.
             self.num_samples = len(self.fixed_question_ids)
+        # EPISODE domains (balrog): their fixed-root evaluation freezes a list of
+        # ``<task>#<seed>`` ids and replays it, but ``num_samples`` is the PER
+        # TASK episode count the harness runs for EVERY declared task -- so the
+        # authority is ``fixed_episodes_per_task``, never ``len(ids)`` (which is
+        # tasks x N). Keeping this distinct from the question-shaped branch is
+        # what stops the harness from being told "run len(ids) episodes of each
+        # task" (= a silently 5x/40x more expensive evaluation).
+        self.fixed_episode_ids = [str(q) for q in (fixed_episode_ids or [])]
+        self.fixed_episodes_per_task = int(fixed_episodes_per_task or 0)
+        if self.fixed_episode_ids:
+            if self.fixed_episodes_per_task <= 0:
+                raise ValueError(
+                    "fixed_episode_ids requires fixed_episodes_per_task > 0 "
+                    f"(got {self.fixed_episodes_per_task})")
+            self.num_samples = self.fixed_episodes_per_task
         # Thinking-intensity knob for the task child's every LLM call; rides
         # the stdin payload (explicit transport, never an env — same chain as
         # the budget fields; the CLI --reasoning_effort argument feeds it).
@@ -619,9 +636,27 @@ class DomainTaskRunner:
 
         reg = load_registry()
         self.domain_cfg = resolve_domain(reg, domain)
-        self.timeout = int(self.domain_cfg.get("harness_timeout_s") or timeout)
+        # THE shared formula (task_execution.harness_total_timeout) -- the SAME
+        # one the driver registers the root-side broker with. Reading
+        # ``harness_timeout_s`` directly here was a second, hand-copied rule: a
+        # flat constant cannot scale with ``num_samples``, and balrog's 3600s
+        # truncated generations that need ~600 agent sessions (harness rc != 0
+        # -> no report -> null score). The ``timeout`` argument is kept for
+        # API compatibility only; the declared/formula budget wins.
+        self.timeout = tx.harness_total_timeout(self.domain_cfg, self.num_samples)
         self.score_key = self.domain_cfg.get("score_key")
+        # Declared report scale (domains.yaml ``score_divisor``; the balrog family
+        # reports percentages in 0-100, everything else already scores 0-1).
+        # Passing it explicitly removes the hard-coded domain SET that used to
+        # live in ``extract_score`` (P1-7).
+        self.score_divisor = float(self.domain_cfg.get("score_divisor") or 1.0)
         self.output_contract = self.domain_cfg.get("output_contract") or {}
+        # FAIL-CLOSED at construction (docs/20 §4.1): a declared
+        # ``action_classes`` must be an exact PARTITION of ``allowed_labels``.
+        # A drifting partition would silently mis-attribute the action shares
+        # (``up`` reported as a forward move, an unlisted action dropped), so it
+        # is refused before the first harness run rather than reported wrong.
+        tx.validate_action_classes(self.output_contract, domain)
         self.task_brief = self.domain_cfg.get("task_brief") or ""
         # Framework-owned final-answer requirement (F4/C1): one derivation,
         # three consumers — the child's explicit output-contract section, the
@@ -723,13 +758,35 @@ class DomainTaskRunner:
 
     # -- runner ------------------------------------------------------------
     def __call__(self, plan: Optional[Dict[str, Any]] = None, parent: Optional[Node] = None,
-                 genid: Any = None, base: Optional[str] = None) -> Node:
+                 genid: Any = None, base: Optional[str] = None,
+                 fixed_episode_override: Optional[Dict[str, Any]] = None) -> Node:
+        """Run one generation / evaluation round.
+
+        ``fixed_episode_override`` (docs/21 §4.1) runs a DIFFERENT pinned episode
+        set than this runner's own ``fixed_episode_ids`` -- the challenge-val
+        round reuses the eval runner for one outer without touching its shared
+        state (two rounds of the same outer must not fight over one attribute).
+        Shape: ``{"episode_ids": [...], "per_task": n}``.
+        """
         plan = plan or {}
         records = plan.get("records", []) or []
         config = plan.get("config")
         if not isinstance(config, dict):
             config = {}
         patch_str = plan.get("patch", "") or ""
+        # The episode set THIS call pins (``override`` wins). Everything below
+        # reads the local variable, so a round can never inherit the other
+        # round's exam.
+        pinned_episode_ids = list(self.fixed_episode_ids)
+        pinned_per_task = int(self.fixed_episodes_per_task or 0)
+        if fixed_episode_override:
+            pinned_episode_ids = [str(x) for x in
+                                   (fixed_episode_override.get("episode_ids") or [])]
+            pinned_per_task = int(fixed_episode_override.get("per_task") or 0)
+            if pinned_episode_ids and pinned_per_task <= 0:
+                raise ValueError(
+                    "fixed_episode_override requires per_task > 0 "
+                    f"(got {pinned_per_task})")
 
         node_dir = paths.work_dir(self.output_dir, genid)
         os.makedirs(node_dir, exist_ok=True)
@@ -1001,7 +1058,33 @@ class DomainTaskRunner:
                               event_type="parent_scoring_failed", genid=str(genid))
         else:
             # Preserve independent harness/evaluator domains.
-            if self.fixed_question_ids:
+            _t_harness = time.time()
+            if pinned_episode_ids:
+                # Fixed-root evaluation on an EPISODE domain (balrog): the frozen
+                # ``<task>#<seed>`` list is the whole episode set, so there is no
+                # questions.csv and no per-genid draw -- the root-side broker
+                # reads ``eval_episode_ids`` from the run seed file for this
+                # ``eval_outer*`` scope and hands it to the harness as the anchor
+                # list (plan_episodes fills every slot from it). ``num_samples``
+                # is the PER-TASK count (see __init__).
+                # The CHALLENGE-VAL round (``fixed_episode_override``) uses the
+                # same branch with its own id list and per-task count: its plan
+                # lives in the seed file under ``challenge_val_episodes``.
+                sample_info = {
+                    "mode": ("challenge_val" if fixed_episode_override
+                             else "fixed_episodes"),
+                    "episode_ids": list(pinned_episode_ids),
+                    "anchor_ids": list(pinned_episode_ids),
+                    "episodes_per_task": pinned_per_task,
+                }
+                rc, _out = tx.run_harness_and_report(
+                    self.python, run_dir, self.domain, run_id, self.subset,
+                    pinned_per_task, model, env, self.timeout,
+                    dataset_root=self.repo_root, scope_id=str(genid),
+                    log_path=self.log_path,
+                    reasoning_effort=self.reasoning_effort,
+                )
+            elif self.fixed_question_ids:
                 # Fixed-root evaluation must use the same explicit question
                 # ids on every outer.  The broker receives this file through
                 # the eval scope and must not resample the training subset.
@@ -1026,10 +1109,21 @@ class DomainTaskRunner:
                 )
             if self.domain == "imo_proof":
                 self._event("task_harness_done", genid=str(genid), rc=rc,
+                            duration_s=round(time.time() - _t_harness, 1),
                             question_timeout_s=question_timeout_s,
                             harness_timeout_s=self.timeout,
                             sample_mode=sample_info.get("mode"),
                             sampled_ids=sample_info.get("sampled_ids"),
+                            anchor_ids=sample_info.get("anchor_ids"))
+            elif pinned_episode_ids:
+                # Same audit shape as the question domains: rc, wall clock and
+                # the episode set this evaluation round actually asked for.
+                self._event("task_harness_done", genid=str(genid), rc=rc,
+                            duration_s=round(time.time() - _t_harness, 1),
+                            question_timeout_s=question_timeout_s,
+                            harness_timeout_s=self.timeout,
+                            sample_mode=sample_info.get("mode"),
+                            episodes_per_task=sample_info.get("episodes_per_task"),
                             anchor_ids=sample_info.get("anchor_ids"))
             report = None
             if self.domain == "imo_proof":
@@ -1046,6 +1140,52 @@ class DomainTaskRunner:
                     soft_fail(f"existing-domain report failed for genid {genid}: {e}",
                               event_path=paths.events_path(self.output_dir),
                               event_type="existing_domain_report_failed", genid=str(genid))
+        # Episode plan audit (episode domains only: balrog). The harness writes
+        # what it actually ran to <output>/episode_plan.json BEFORE the first
+        # episode; folding it into events makes "did the frozen anchor core
+        # apply this generation" answerable without opening report.json. Only
+        # counts are recorded -- the seed VALUES stay in ckpt/sample_seed.json
+        # and the (unprojected) plan file, so no seed leaks into an agent face.
+        plan_path = os.path.join(output_path, "episode_plan.json")
+        # Tripwire for the fixed-root evaluation: the plan the harness actually
+        # ran MUST be the frozen list. Measured 2026-11-05 (balrog_feval_1105):
+        # ``--anchor_ids`` was emitted only inside the seeded branch, so the
+        # evaluation plan came out ``episodes=5 anchors=0 id:null`` -- five
+        # time-seeded RANDOM episodes that still produced rc=0, a report and a
+        # val_mean. A fixed evaluation on a different exam is worse than no
+        # evaluation, so this refuses the round (see below).
+        fixed_eval_plan_ok = None
+        if os.path.isfile(plan_path):
+            try:
+                with open(plan_path, "r", encoding="utf-8") as f:
+                    _plan = json.load(f)
+                _eps = [e for e in (_plan.get("episodes") or []) if isinstance(e, dict)]
+                self._event(
+                    "episode_plan_ready", genid=str(genid),
+                    sample_seed_present=_plan.get("sample_seed") is not None,
+                    episodes=len(_eps),
+                    anchors=sum(1 for e in _eps if e.get("anchor")),
+                    anchor_tasks={k: len(v) for k, v in
+                                  (_plan.get("anchor_seeds") or {}).items()},
+                )
+                if pinned_episode_ids:
+                    plan_ids = sorted(str(e.get("id")) for e in _eps)
+                    expected = sorted(pinned_episode_ids)
+                    fixed_eval_plan_ok = (
+                        plan_ids == expected
+                        and all(e.get("anchor") for e in _eps)
+                    )
+                    if not fixed_eval_plan_ok:
+                        self._event(
+                            "fixed_eval_plan_mismatch", genid=str(genid),
+                            expected=len(expected), got=len(plan_ids),
+                            anchors=sum(1 for e in _eps if e.get("anchor")),
+                            missing=len(set(expected) - set(plan_ids)),
+                            unexpected=sorted(set(plan_ids) - set(expected))[:10],
+                        )
+            except Exception as e:  # noqa: BLE001 -- audit only, never fatal
+                self._event("episode_plan_unreadable", genid=str(genid),
+                            error=str(e)[:200])
         # Context-management audit exit (docs/10 §11.5): fold the child's
         # seam events into events.jsonl on EVERY post-harness path (the child
         # may have run a seam session even when scoring later failed).
@@ -1134,7 +1274,8 @@ class DomainTaskRunner:
             from utils.soft_fail import soft_fail
             soft_fail(f"report.json exists but is unparseable for genid {genid} "
                       f"(score will read None/failed): {report_path}")
-        score = tx.extract_score(report, self.score_key, self.domain)
+        score = tx.extract_score(report, self.score_key, self.domain,
+                                 score_divisor=self.score_divisor)
         report_summary = tx.compute_report_summary(report, self.num_samples, self.output_contract)
         delivery_audit = _prediction_delivery_audit(predictions_path, self.domain)
         if delivery_audit is not None:
@@ -1147,6 +1288,27 @@ class DomainTaskRunner:
             if gate_by_q:
                 delivery_audit.update(gate_by_q)
             report_summary["delivery_audit"] = delivery_audit
+        # ABORTED-ROUND GUARD (P2-16b). Episode domains declare
+        # ``domains.yaml max_aborted_ratio``; when too many episodes died to
+        # infrastructure the mean is depressed by 0.0 rows, so the round must
+        # NOT enter the lineage as a real score. The report is kept (evidence
+        # copy below), the score is voided, and the reason is in events.jsonl
+        # so "why is this generation null" is greppable without opening
+        # report.json.
+        aborted_reason = tx.aborted_round_reason(report_summary, self.domain_cfg)
+        if aborted_reason:
+            if isinstance(report_summary, dict):
+                report_summary["aborted_round_reason"] = aborted_reason
+            try:
+                self._event("task_round_degraded", genid=str(genid), rc=rc,
+                            reason=aborted_reason,
+                            aborted=report_summary.get("episodes_aborted"),
+                            played=report_summary.get("episodes_played"),
+                            aborted_ratio=report_summary.get("aborted_ratio"),
+                            score_voided=score is not None)
+            except Exception as e:  # noqa: BLE001 -- audit write failure
+                print(f"[WARN] task_round_degraded event write failed: {e}")
+            score = None
         # polyglot patch-gate aggregate (counts only): one durable event per
         # generation so the repaired/rejected rates are greppable in
         # events.jsonl without opening report.json (the small_1028_0046
@@ -1178,7 +1340,7 @@ class DomainTaskRunner:
         try:
             evid = paths.runs_dir(self.output_dir, genid)
             os.makedirs(evid, exist_ok=True)
-            for name in ("report.json", "predictions.csv"):
+            for name in ("report.json", "predictions.csv", "episode_plan.json"):
                 src = os.path.join(os.path.dirname(report_path), name)
                 if os.path.isfile(src):
                     shutil.copy2(src, os.path.join(evid, name))
@@ -1212,8 +1374,14 @@ class DomainTaskRunner:
                 invalid_reason = fault_owner or "framework"
             else:
                 score_status = "failed"
-                invalid_reason = None if report is not None else (
-                    "harness_failed" if rc != 0 else "no_report"
+                # A voided round keeps its report on disk, so the fallback
+                # chain would say invalid_reason=None; name the real cause
+                # instead (the aborted-round guard's reason, P2-16b -- set
+                # when too many episodes died to infrastructure).
+                invalid_reason = aborted_reason or (
+                    None if report is not None else (
+                        "harness_failed" if rc != 0 else "no_report"
+                    )
                 )
         elif cov == 0:
             admission, fault_owner, failure_stage = _classify_zero_coverage(
@@ -1238,6 +1406,19 @@ class DomainTaskRunner:
 
         parent_score = parent.value.score if parent is not None else None
         delta = (score - parent_score) if (score is not None and parent_score is not None) else None
+
+        if pinned_episode_ids and not fixed_eval_plan_ok:
+            # FAIL CLOSED: a fixed-root evaluation that did NOT run the frozen
+            # episode set is incomparable with every other supernode's. Raising
+            # here (after the evidence copy above, so the artifacts survive)
+            # makes `run_eval_rounds` drop this round: n_valid falls to 0, the
+            # batch reports `supernode_eval_degraded`, and the PREVIOUS val_mean
+            # is preserved instead of being replaced by a different exam's score.
+            raise RuntimeError(
+                f"fixed-root evaluation plan mismatch for genid {genid}: the harness "
+                f"did not run the frozen episode set "
+                f"({len(pinned_episode_ids)} ids, "
+                f"{pinned_per_task}/task)")
 
         return Node(
             genid=genid,

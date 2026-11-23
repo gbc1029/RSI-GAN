@@ -38,6 +38,38 @@ _OUTPUT_SOURCE_MARKERS = frozenset({
     ".env", ".git", "agent", "baselines", "datasets", "domains", "gan",
 })
 
+# Filesystems that are NOT Linux-native: a WSL mount of a Windows drive (9p /
+# drvfs), plus the generic SMB/NFS-ish prefixes. Every sandboxed child process
+# re-imports the interpreter's site-packages from scratch, so the prefix's
+# read latency is multiplied by the number of child processes -- and a step-based
+# domain (balrog) spawns one child PER ENVIRONMENT STEP.
+_SLOW_FS_PREFIXES = ("/mnt/", "/media/", "/net/")
+
+# Measured 2026-11-04 on this repo, same venv (`cp -a` byte copy), same host:
+#   `import agent.llm`   ext4 3.0 s   vs   /mnt/d (drvfs) 67.5 s
+#   `import litellm`     ext4 4.5 s   vs   /mnt/d (drvfs) 67.5 s
+# Scripts: scripts/local/probe_import_cost.sh + probe_venv_fs.sh.
+_SLOW_FS_MEASURED = ("measured 2026-11-04: `import agent.llm` costs 3.0s from an "
+                     "ext4 prefix and 67.5s from the same venv under /mnt/d")
+
+
+def _slow_prefix_note(prefix: str) -> Optional[str]:
+    """Note when the interpreter prefix sits on a non-native filesystem.
+
+    Corollary: `python3 -m venv` inside the repo (which lives on /mnt/d in WSL)
+    puts ~1.3 GB of site-packages behind 9p, and every sandboxed child pays the
+    import again. Correctness is unaffected -- this is a pure cost warning, so
+    it never blocks a run.
+    """
+    real = os.path.realpath(prefix or "")
+    if not real or not real.startswith(_SLOW_FS_PREFIXES):
+        return None
+    return (f"python prefix {real} is on a host-shared filesystem "
+            f"({', '.join(_SLOW_FS_PREFIXES)}): every sandboxed child re-imports it "
+            f"from scratch [{_SLOW_FS_MEASURED}]. A step-based domain pays this per "
+            "STEP. Recreate the venv on a Linux-native path (e.g. /home/<user>/venv_nat, "
+            "see README 'Setup') and run the driver with it.")
+
 
 def _private_driver_umask(func: Any) -> Any:
     @wraps(func)
@@ -674,12 +706,28 @@ def _launch_budget(cfg: Any, inner: Optional[int]) -> tuple[int, int, int]:
     value the worker will actually use: ``--inner 4`` against a yaml of 2 would
     otherwise allocate 3 launches and kill the 4th main generation with the very
     error this budget exists to prevent.
+
+    The challenge-val round (``loop._challenge_val_round``, docs/21 §4.1) is a
+    THIRD launch family and it was starved by exactly the same mistake: with
+    ``inner_max: 2`` / ``eval_samples: 1`` the budget came out ``3`` and the cval
+    round was the 4th launch of the outer, refused 2026-11-20 (run #6: gener-
+    ations 0 and 1 consumed two, the core eval round the third, and
+    ``challenge_val_round_failed: task launch budget exhausted`` ended the outer
+    with a green main line and an empty ``challenge_val`` column). It costs at
+    most ONE launch per outer -- it fires once at the outer boundary and only
+    when that outer consumed a challenge -- so the term is ``1`` whenever the
+    feature is enabled and the round is skipped for free otherwise. A budget is
+    an UPPER bound, never an allocation: over-reserving one launch costs nothing
+    (no eval runner / no consumed challenge = the launch never happens), while
+    under-reserving silently kills the round.
     """
     inner_generations = (int(inner) if inner is not None
                          else int(cfg.get("loop.inner_max", 3)))
     eval_rounds = (max(0, int(cfg.get("eval.eval_samples", 3)))
                    if bool(cfg.get("outer_select.enabled", False)) else 0)
-    return inner_generations, eval_rounds, inner_generations + eval_rounds
+    challenge_rounds = 1 if bool(cfg.get("challenge.enabled", False)) else 0
+    return (inner_generations, eval_rounds,
+            inner_generations + eval_rounds + challenge_rounds)
 
 
 def _resolve_eval_subset(raw: str, domain_config: Any) -> tuple[str, str]:
@@ -778,6 +826,15 @@ def run_gan_driver(
         raise ValueError(
             f"domain {domain!r} has no registered sandbox profile; refusing secure launch"
         )
+    # Fail-closed on a domain the FRAMEWORK cannot serve end to end (P1-8): the
+    # upstream balrog config also names minihack / nle / crafter / textworld, but
+    # only babyai / babaisai have a sandboxed per-step agent factory, a
+    # domains.yaml section and an installer. Without this check the run passed
+    # validation and only failed later inside the harness -- or, with the package
+    # installed, fell back to an UNTOKENED in-process agent.
+    runnable_error = task_execution.domain_runnable_error(domain)
+    if runnable_error:
+        raise ValueError(runnable_error)
     domain_config = resolve_domain(reg, domain)
     sandbox_profile = task_execution.validate_domain_sandbox_profile(
         domain, domain_config.get("sandbox"), repo_root,
@@ -804,6 +861,18 @@ def run_gan_driver(
     eval_anchor_k = max(0, int(eval_section.get("anchor_k") or 0))
     eval_subset, eval_subset_source = _resolve_eval_subset(
         str(eval_section.get("subset") or ""), domain_config)
+    # Episode domains size their fixed-root evaluation DIFFERENTLY: there is no
+    # question dataset to hold out, so the evaluation set is a frozen list of
+    # (task, episode seed) pairs -- ``eval_episodes_per_task`` episodes for every
+    # declared task. ``eval.episodes_per_task`` is three-state like
+    # ``eval.subset``: null/absent = inherit ``domains.yaml
+    # eval_episodes_per_task``, 0 = explicitly off, >0 = explicit override.
+    _raw_eval_episodes = eval_section.get("episodes_per_task", None)
+    eval_episodes_per_task = task_execution.episode_eval_budget(
+        domain_config,
+        None if _raw_eval_episodes in (None, "", "auto")
+        else int(_raw_eval_episodes),
+    )
     # NOTE: the eval_subset_resolved EVENT is logged POST-drop, right after the
     # output_dir ownership check below. Every write into output_dir must belong
     # to the post-drop caller uid: logging it HERE (still root) created
@@ -812,7 +881,12 @@ def run_gan_driver(
     # 2026-10-29). The values stay in locals; the anchor_k refusal below stays
     # pre-drop so a bad pair never reaches the sandbox layer.
     eval_questions = eval_anchor_k if (eval_subset and eval_anchor_k) else 0
-    if eval_questions > int(num_samples):
+    # The evaluation launch must fit the SAME per-outer budgets as the main line;
+    # for an episode domain the evaluation's per-task episode count is its
+    # "question count" (see episode_eval_budget -- NOT capped by num_samples
+    # because nothing re-slices the list).
+    eval_questions = max(eval_questions, int(eval_episodes_per_task or 0))
+    if eval_questions > int(num_samples) and eval_subset and eval_anchor_k:
         raise ValueError(
             f"eval.anchor_k ({eval_questions}) exceeds --num_samples "
             f"({int(num_samples)}): the root-side task broker pins num_samples for "
@@ -857,6 +931,11 @@ def run_gan_driver(
         raise RuntimeError(f"trusted Python executable is not executable: {python_executable}")
     if os.path.commonpath([python_prefix, python_executable]) != python_prefix:
         raise RuntimeError("trusted Python executable is outside its canonical prefix")
+    # Cost warning only (never fatal): a slow prefix makes every sandboxed child
+    # pay the import again. See _slow_prefix_note for the measured numbers.
+    slow_prefix_note = _slow_prefix_note(python_prefix)
+    if slow_prefix_note:
+        print(f"WARNING: {slow_prefix_note}", flush=True)
 
     models = {
         "task": model_registry.resolve("gan.task"),
@@ -969,10 +1048,13 @@ def run_gan_driver(
         "proxy_socket": proxy_socket,
         "proxy_control_token": proxy_control_token,
         "sandbox_etc_dir": sandbox_etc_dir,
-        "task_llm_max_calls": (
-            max(1, int(questions_per_run)) *
-            task_llm_calls_per_question
-        ),
+        # THE shared budget formula (task_execution.task_llm_call_budget):
+        # a domain that spends many calls per sample unit (balrog: one agent
+        # session per episode AND per step) declares
+        # ``task_llm_calls_per_sample``; everything else keeps the historical
+        # num_samples x task_llm_max_calls_per_question exactly.
+        "task_llm_max_calls": task_execution.task_llm_call_budget(
+            domain_cfg, int(questions_per_run), task_llm_calls_per_question),
         "base_env": safe_broker_env,
     }
     try:
@@ -1062,7 +1144,8 @@ def run_gan_driver(
         _log_event(output_dir, {"type": "eval_subset_resolved", "domain": domain,
                                 "source": eval_subset_source,
                                 "subset": eval_subset or None,
-                                "anchor_k": eval_anchor_k or None})
+                                "anchor_k": eval_anchor_k or None,
+                                "episodes_per_task": eval_episodes_per_task or None})
 
         # Re-entry policy. Follow the newest completed attempt.
         newest = ckpt_mod.newest_outer_snapshot(output_dir)
@@ -1083,6 +1166,7 @@ def run_gan_driver(
         sample_seed_base: Optional[int] = None
         anchor_ids: list = []
         eval_anchor_ids: list = []
+        eval_episode_ids: list = []
         if sampling_mode == "seeded":
             # A FIXED base seed makes every ARM of an ablation matrix sample the
             # SAME questions (pairing / fairness); 0/absent keeps the old
@@ -1098,10 +1182,14 @@ def run_gan_driver(
                 # fixed, never mixed with a fresh draw).
                 eval_subset=eval_subset or None,
                 eval_anchor_k=eval_anchor_k,
+                # Episode domains: freeze the fixed-root evaluation's episode set
+                # (EVAL_KIND) alongside the main-line anchors. 0 = disabled.
+                eval_episodes_per_task=int(eval_episodes_per_task or 0),
             )
             sample_seed_base = int(seed_info["base_seed"])
             anchor_ids = list(seed_info.get("anchor_ids") or [])
             eval_anchor_ids = list(seed_info.get("eval_anchor_ids") or [])
+            eval_episode_ids = list(seed_info.get("eval_episode_ids") or [])
             _log_event(output_dir, {"type": "sampling_seed_ready",
                                     "mode": "seeded",
                                     "base_seed": sample_seed_base,
@@ -1111,7 +1199,10 @@ def run_gan_driver(
                                     "eval_subset": seed_info.get("eval_subset"),
                                     "eval_anchor_k": seed_info.get("eval_anchor_k"),
                                     "eval_anchor_ids": eval_anchor_ids,
-                                    "eval_anchor_alloc": seed_info.get("eval_anchor_alloc") or {}})
+                                    "eval_anchor_alloc": seed_info.get("eval_anchor_alloc") or {},
+                                    "eval_episodes_per_task": seed_info.get(
+                                        "eval_episodes_per_task") or 0,
+                                    "eval_episode_ids": eval_episode_ids})
         else:
             _log_event(output_dir, {"type": "sampling_seed_ready",
                                     "mode": sampling_mode})
@@ -1144,6 +1235,7 @@ def run_gan_driver(
             # scores measured on a different exam incomparable.
             "eval.subset": eval_subset,
             "eval.anchor_k": eval_anchor_k,
+            "eval.episodes_per_task": int(eval_episodes_per_task or 0),
             # Main-line anchor core size. It decides the resolution of the R4
             # stagnation metric (anchor correct-count), so a change here makes
             # two runs' inner-loop stopping behaviour incomparable -- the regime
@@ -1170,12 +1262,25 @@ def run_gan_driver(
                                 "resume": resume, "force": force,
                                 "latest_completed_outer": (newest["index"] if newest else None),
                                 "start_outer": start,
+                                # Recorded so a slow run is diagnosable after the
+                                # fact: the prefix's filesystem multiplies every
+                                # sandboxed child's startup cost.
+                                "python_prefix": python_prefix,
+                                "python_prefix_slow_fs": slow_prefix_note,
                                 "ablation": _ablation_active,
                                 "cfg_overrides": cfg_overrides or {},
                                 "effective": _effective,
                                 "task_launch_budget": int(task_launch_budget),
                                 "num_samples": num_samples,
-                                "subset": subset})
+                                "subset": subset,
+                                # Both per-launch budgets are records, not
+                                # derivations: a domain-shaped budget (balrog's
+                                # episode x step fan-out) must be checkable
+                                # afterwards without re-deriving the formula.
+                                "harness_timeout_s": int(harness_timeout),
+                                "task_llm_max_calls": task_execution.task_llm_call_budget(
+                                    domain_cfg, int(questions_per_run),
+                                    task_llm_calls_per_question)})
 
         if resume:
             if start > G:
@@ -1278,6 +1383,10 @@ def run_gan_driver(
                         cmd.extend(["--anchor-ids", ",".join(anchor_ids)])
                     if eval_anchor_ids:
                         cmd.extend(["--eval-anchor-ids", ",".join(eval_anchor_ids)])
+                    if eval_episode_ids:
+                        cmd.extend(["--eval-episode-ids", ",".join(eval_episode_ids)])
+                        cmd.extend(["--eval-episodes-per-task",
+                                    str(int(eval_episodes_per_task))])
                 # Overrides must reach the per-outer worker: it rebuilds its own
                 # loop config from loop.yaml + these overrides. Forwarding ONLY
                 # `ablation` silently reverted every other section (outer_select.*,
@@ -1305,6 +1414,12 @@ def run_gan_driver(
                 # the evaluation is off -- so loop.py and the seed file always
                 # agree (docs/15 §12.5, event eval_subset_resolved).
                 worker_overrides.setdefault("eval", {})["subset"] = eval_subset
+                # Same reasoning for the episode evaluation size: the worker
+                # re-loads loop.yaml, so pin the driver's RESOLVED per-task count
+                # (0 = off) to keep loop.py, the seed file and the broker in
+                # agreement.
+                worker_overrides.setdefault("eval", {})["episodes_per_task"] = \
+                    int(eval_episodes_per_task or 0)
                 if worker_overrides:
                     cmd.extend(["--cfg-overrides", json.dumps(worker_overrides)])
                 if inner is not None:

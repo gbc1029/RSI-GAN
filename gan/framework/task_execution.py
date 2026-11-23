@@ -23,6 +23,7 @@ import json
 import math
 import os
 import random
+from collections import Counter
 from pathlib import PurePosixPath
 import shutil
 import stat
@@ -34,9 +35,18 @@ from typing import Any, Dict, List, Optional, Tuple
 import pandas as pd
 
 from gan.design.store import DesignStore
+from gan.framework import defect_lines
 from gan.framework.sandbox_etc import SANDBOX_HOSTNAME, validate_sandbox_etc
 from gan.patch import apply_patch
 from gan.tools.assembly import assemble_tools_dir_reported
+from utils.episode_seed import (
+    ANCHOR_KIND,
+    EPISODE_RULE,
+    EVAL_KIND,
+    derive_episode_seed,
+    episode_id,
+    split_episode_id,
+)
 
 _PY_IGNORE = shutil.ignore_patterns(".env", "__pycache__", "*.pyc")
 # Benchmark labels / heavy assets must NOT be present in a task run (leakage
@@ -64,6 +74,17 @@ _PARENT_SCORED_DOMAINS = {
     "paper_review", "search_arena", "imo_grading", "polyglot",
 }
 _SANDBOXED_BALROG_DOMAINS = {"balrog_babyai", "balrog_babaisai"}
+# Balrog domains the UPSTREAM config names but this framework does NOT wire.
+# ``domains/balrog/config/config.yaml`` declares minihack/nle/crafter/textworld
+# tasks and ``domains/harness.py``'s argparse still accepts them, but nothing
+# else exists: no entry in ``_SANDBOXED_BALROG_MODULES`` (so the harness would
+# fall back to the IN-PROCESS ``AgentFactory`` -- no bwrap nesting, no scoped
+# proxy token), no ``domains.yaml`` section (task_brief / episode_tasks /
+# budgets), and no installer path. That silent downgrade violates the
+# "capability = existence" axiom, so they are REFUSED fail-closed by
+# ``domain_runnable_error`` until they are wired for real.
+_UNWIRED_BALROG_DOMAINS = ("balrog_minihack", "balrog_nle", "balrog_crafter",
+                           "balrog_textworld")
 _SANDBOXED_HARNESS_DOMAINS = _SANDBOXED_BALROG_DOMAINS | {
     "imo_proof", "imo_proof_grading",
 }
@@ -1138,6 +1159,42 @@ def uses_parent_scoring(domain: str) -> bool:
     return domain in _PARENT_SCORED_DOMAINS
 
 
+def domain_runnable_error(domain: str) -> Optional[str]:
+    """Why this domain cannot run in the secure driver, or ``None``.
+
+    Only the balrog family needs this today, but the check is phrased as a
+    general gate: a domain is RUNNABLE when the framework can give it the full
+    contract (sandboxed agent factory + ``domains.yaml`` section + installer).
+    Refusing early is the cheap half of P1-8: without it a driver run with
+    ``--domains balrog_minihack`` passes domain/sandbox validation and only
+    fails later inside the harness -- and, once the package is installed,
+    would fall back to an UNTOKENED in-process agent instead of failing.
+
+    Pure (no I/O): the driver and the offline tests share it.
+    """
+    name = str(domain or "")
+    if "balrog" not in name:
+        return None
+    if name in _SANDBOXED_BALROG_DOMAINS:
+        return None
+    if name in _UNWIRED_BALROG_DOMAINS:
+        return (
+            f"domain {name!r} is not wired yet: only "
+            f"{sorted(_SANDBOXED_BALROG_DOMAINS)} have a sandboxed per-step "
+            f"agent factory, a domains.yaml section (task_brief / "
+            f"episode_tasks / per-sample budgets) and an installer path. "
+            f"Running it would silently fall back to the IN-PROCESS agent "
+            f"factory (no bwrap, no scoped proxy token) -- refusing instead of "
+            f"degrading. Wire it first (P1-8), or use one of the two wired "
+            f"balrog domains."
+        )
+    return (
+        f"domain {name!r} is not a known balrog domain; the wired set is "
+        f"{sorted(_SANDBOXED_BALROG_DOMAINS)} (unwired upstream names: "
+        f"{list(_UNWIRED_BALROG_DOMAINS)})"
+    )
+
+
 def derive_sample_seed(base_seed: int, genid: str) -> int:
     """Per-generation seed derived deterministically from the run base seed.
 
@@ -1445,6 +1502,214 @@ def _stratified_sample(
     return sorted(picked), alloc
 
 
+def episode_anchor_budget(domain_cfg: Dict[str, Any], num_samples: int) -> int:
+    """Anchors PER TASK for an episode domain (``0`` = no episode plan).
+
+    ``domains.yaml anchor_episodes_per_task``: ``auto`` (the default) is
+    ``min(n, max(1, n // 2))`` -- the paper_review rule (half the budget stays
+    paired) with a FLOOR of one, because ``num_samples=1`` would otherwise give
+    ``1 // 2 == 0`` and silently disable the anchor core (and with it the LCB
+    parent selector). An explicit integer is clamped to ``[0, n]``.
+    """
+    tasks = domain_cfg.get("episode_tasks") or []
+    n = int(num_samples or 0)
+    if not tasks or n <= 0:
+        return 0
+    declared = domain_cfg.get("anchor_episodes_per_task", "auto")
+    if declared is None or str(declared).strip().lower() in ("", "auto"):
+        return min(n, max(1, n // 2))
+    return max(0, min(int(declared), n))
+
+
+def episode_eval_budget(domain_cfg: Dict[str, Any],
+                        override: Optional[int] = None) -> int:
+    """EVALUATION episodes PER TASK for an episode domain (``0`` = disabled).
+
+    The episode domain's analogue of ``eval.anchor_k``: the fixed-root
+    evaluation must run an episode set that no sampling rule can move, so the
+    run freezes ``eval_episodes_per_task`` episodes per task and every
+    evaluation round replays exactly those.
+
+    ``loop.yaml eval.episodes_per_task`` (``override``) is THREE-STATE, mirroring
+    ``eval.subset``: ``None`` = inherit the domain's declaration
+    (``domains.yaml eval_episodes_per_task``), ``0`` = explicitly OFF, ``>0`` =
+    an explicit per-task count.
+
+    Deliberately NOT capped by ``num_samples`` (unlike a question set): the
+    harness is told ``eval.num_episodes.<env> = N`` for the evaluation launch and
+    the frozen list carries exactly ``N`` ids per task, so there is no re-slice
+    that could silently truncate it. A count larger than the main line's simply
+    buys a tighter evaluation at proportionally higher cost.
+    """
+    tasks = domain_cfg.get("episode_tasks") or []
+    if not tasks:
+        return 0
+    if override is not None:
+        return max(0, int(override))
+    declared = domain_cfg.get("eval_episodes_per_task")
+    if declared is None or str(declared).strip() in ("", "auto"):
+        return 0
+    return max(0, int(declared))
+
+
+def episode_eval_launch(seed_info: Dict[str, Any],
+                        domain_cfg: Optional[Dict[str, Any]] = None
+                        ) -> Optional[Dict[str, Any]]:
+    """The fixed-root evaluation's EPISODE plan from the run seed file, or None.
+
+    A question-domain run has no ``eval_episode_ids``, so this returns ``None``
+    and the caller keeps the questions.csv path untouched. An episode run with a
+    frozen evaluation plan returns the ids plus the PER-TASK count, which is what
+    the harness needs (``eval.num_episodes.<env>``), NOT the id count: a balrog
+    launch runs every declared task, ``N`` episodes each.
+
+    Malformed ids RAISE (``ValueError`` from ``split_episode_id``) instead of
+    being skipped -- silently shrinking the evaluation set would corrupt exactly
+    the comparison it exists to enable.
+    """
+    ids = [str(x) for x in ((seed_info or {}).get("eval_episode_ids") or [])]
+    if not ids:
+        return None
+    per_task = int((seed_info or {}).get("eval_episodes_per_task") or 0)
+    if per_task <= 0:
+        raise ValueError(
+            "episode evaluation plan has ids but no eval_episodes_per_task; "
+            "the harness launch count cannot be derived")
+    tasks = [str(t) for t in ((domain_cfg or {}).get("episode_tasks") or [])]
+    for raw in ids:
+        split_episode_id(raw)  # refuses a malformed id instead of dropping it
+    if tasks and len(ids) != len(tasks) * per_task:
+        raise ValueError(
+            f"episode evaluation plan is inconsistent: {len(ids)} ids for "
+            f"{len(tasks)} tasks x {per_task} episodes")
+    return {"episode_ids": ids, "per_task": per_task, "tasks": tasks}
+
+
+def challenge_val_launch(seed_info: Dict[str, Any],
+                         domain_cfg: Optional[Dict[str, Any]],
+                         scope_id: Any) -> Optional[Dict[str, Any]]:
+    """The CHALLENGE-VAL round's episode plan for one outer (docs/21 §4.1), or None.
+
+    A challenge-val round is a fixed-root evaluation of its own scope
+    (``cval_outer<N>``): it plays the ``instances.eval`` sibling of every
+    challenge this outer's generations answered, and NOTHING else. It is
+    deliberately a SEPARATE round rather than extra slots in the frozen core
+    eval, for two reasons:
+
+    * the frozen core (``eval_episode_ids``) must stay byte-identical so
+      ``val_mean`` remains comparable across outers -- a challenge would
+      otherwise change the exam of the very number that selects parents;
+    * the sibling must be played by the SAME code (the supernode) but must not
+      disturb the core's per-task episode count.
+
+    Every declared task still runs, because the harness runs all of them: tasks
+    without a challenge get their FIRST frozen core episode as the single anchor,
+    so the plan is fully deterministic (no rotating draw, ``sample_seed`` stays
+    None) and the extra episodes are ordinary core measurements the loop simply
+    does not read as ``challenge_val``.
+
+    Returns ``None`` when this scope has no challenge episodes (the round is then
+    not launched at all).
+    """
+    table = ((seed_info or {}).get("challenge_val_episodes") or {})
+    row = table.get(str(scope_id)) if isinstance(table, dict) else None
+    if not isinstance(row, dict):
+        return None
+    ids = [str(x) for x in (row.get("episode_ids") or []) if str(x)]
+    if not ids:
+        return None
+    per_task = int(row.get("per_task") or 0)
+    if per_task <= 0:
+        raise ValueError(
+            f"challenge-val plan {scope_id!r} has ids but no positive per_task")
+    for raw in ids:
+        split_episode_id(raw)  # a malformed id is refused, never dropped
+    return {
+        "mode": "challenge_val",
+        "num_samples": per_task,
+        "anchor_ids": ids,
+        "sample_seed": None,
+        "questions_required": False,
+        "subset": str(row.get("subset") or ""),
+        "episode_ids": ids,
+        "per_task": per_task,
+    }
+
+
+def fixed_eval_launch_plan(seed_info: Dict[str, Any],
+                           domain_cfg: Optional[Dict[str, Any]],
+                           *, default_subset: str,
+                           scope_id: Any = None
+                           ) -> Dict[str, Any]:
+    """What a FIXED-ROOT EVALUATION launch feeds the harness (ONE decision point).
+
+    Three mutually exclusive shapes, all derived from the run seed file so the
+    evaluation set is identical in every outer:
+
+    ``challenge_val`` (episode domains, one extra round per outer)
+        The challenges' ``instances.eval`` siblings for THIS outer. Selected by
+        ``scope_id`` (``cval_outer<N>``) and checked FIRST: a challenge-val scope
+        must never fall into the frozen core plan, and the core scope must never
+        pick up a challenge episode.
+
+    ``episodes`` (episode domains, balrog)
+        ``eval_episode_ids`` -- a frozen ``<task>#<seed>`` list -- becomes the
+        harness ANCHOR list (``plan_episodes`` fills every slot from it, so the
+        round has no rotating half and ``sample_seed`` stays ``None``), and the
+        harness launch count is the PER-TASK count, not ``len(ids)`` (which is
+        tasks x N). No ``questions.csv`` exists for this shape.
+    ``questions`` (CSV / polyglot / imo domains)
+        ``eval_anchor_ids`` -- the pinned question ids -- was already materialized
+        into ``input/questions.csv`` by the eval runner, so the launch count is
+        exactly ``len(ids)`` and the file is REQUIRED.
+
+    Returned keys: ``mode``, ``num_samples``, ``anchor_ids``, ``sample_seed``,
+    ``questions_required``, ``subset``, ``episode_ids``, ``per_task``.
+    """
+    if scope_id is not None:
+        cval = challenge_val_launch(seed_info, domain_cfg, scope_id)
+        if cval:
+            if not cval["subset"]:
+                cval["subset"] = str(default_subset)
+            return cval
+        if str(scope_id).startswith("cval_"):
+            # FAIL CLOSED: a challenge-val scope with no registered plan must not
+            # fall through to the FROZEN CORE plan -- that would play the core
+            # exam and report it as a challenge generalization result, i.e. a
+            # wrong answer to a different question.
+            raise ValueError(
+                f"challenge-val scope {scope_id!r} has no challenge_val_episodes "
+                f"entry in the run seed file; refusing to fall back to the core "
+                f"evaluation plan")
+    episode = episode_eval_launch(seed_info, domain_cfg)
+    if episode:
+        return {
+            "mode": "episodes",
+            "num_samples": int(episode["per_task"]),
+            "anchor_ids": list(episode["episode_ids"]),
+            "sample_seed": None,
+            "questions_required": False,
+            "subset": str(default_subset),
+            "episode_ids": list(episode["episode_ids"]),
+            "per_task": int(episode["per_task"]),
+        }
+    ids = [str(x) for x in ((seed_info or {}).get("eval_anchor_ids") or [])]
+    if not ids:
+        raise ValueError(
+            "fixed-root eval has no eval_anchor_ids (question set) and no "
+            "eval_episode_ids (episode plan); nothing can be pinned")
+    return {
+        "mode": "questions",
+        "num_samples": len(ids),
+        "anchor_ids": [],
+        "sample_seed": None,
+        "questions_required": True,
+        "subset": str((seed_info or {}).get("eval_subset") or default_subset),
+        "episode_ids": [],
+        "per_task": 0,
+    }
+
+
 def ensure_sampling_seed(
     output_dir: str,
     domain: str,
@@ -1455,6 +1720,7 @@ def ensure_sampling_seed(
     base_seed: Optional[int] = None,
     eval_subset: Optional[str] = None,
     eval_anchor_k: int = 0,
+    eval_episodes_per_task: int = 0,
 ) -> Dict[str, Any]:
     """Create (or reload) the run-persistent sampling seed + anchor core.
 
@@ -1467,6 +1733,11 @@ def ensure_sampling_seed(
     used only by the fixed-root evaluation. Because the loader is
     skip-if-exists, both fields only materialize for a NEW run dir -- an old
     dir keeps its historical sampling and its historical (no-val) supernodes.
+
+    ``eval_episodes_per_task`` is the EPISODE domain's version of the same idea
+    (there is no question dataset to hold out): it freezes
+    ``eval_episode_ids`` from ``episode_tasks`` with ``EVAL_KIND``, used by every
+    fixed-root evaluation round of the run.
 
     BOTH cores draw PROPORTIONALLY across polyglot languages (largest
     remainder, ``proportional_allocate`` / ``_stratified_sample``): the frozen
@@ -1486,17 +1757,45 @@ def ensure_sampling_seed(
         base_seed = int.from_bytes(os.urandom(8), "big")
     anchor_ids: List[str] = []
     anchor_alloc: Dict[str, int] = {}
+    domain_cfg: Dict[str, Any] = {}
     try:
+        from gan.framework.loader import load_registry, resolve_domain
+        domain_cfg = resolve_domain(load_registry(), domain) or {}
+    except Exception as exc:  # noqa: BLE001 -- registry trouble must not kill sampling
+        _log_soft_sample_note(f"domain registry unavailable ({exc}); no episode plan")
+    episode_tasks = [str(t) for t in (domain_cfg.get("episode_tasks") or [])]
+    episode_anchor_per_task = 0
+    if episode_tasks:
+        # EPISODE domain (balrog): one "question" is one EPISODE, identified by
+        # ``<task>#<seed>`` (utils/episode_seed, measured reproducible through
+        # env.reset(seed=...)). The anchor core is therefore a frozen list of
+        # (task, seed) pairs -- the paired half of the main line, and the
+        # evidence the LCB parent selector reads back through report.json.
+        # ``sampling.anchor_k`` (a QUESTION count, default 10) deliberately does
+        # NOT apply here: it would stack 10 fixed episodes onto every task.
+        episode_anchor_per_task = episode_anchor_budget(domain_cfg, num_samples)
+        for task in episode_tasks:
+            for i in range(episode_anchor_per_task):
+                seed = derive_episode_seed(int(base_seed), ANCHOR_KIND, task, i)
+                anchor_ids.append(episode_id(task, seed))
+            anchor_alloc[task] = episode_anchor_per_task
+        if episode_anchor_per_task <= 0:
+            _log_soft_sample_note(
+                "episode domain with num_samples<=0: no anchor episodes drawn "
+                "(the run keeps its historical random seeds)")
+    try:
+        # Episode domains never consult a "question pool": their anchor core was
+        # already built above from ``episode_tasks`` (one seed per task slot).
         # polyglot: anchors come from the FULL metadata pool (a pinned
         # eval_task_list filters only the eval side, so anchors simply find
-        # no row when a pinned pool excludes them); balrog has no pool;
-        # CSV domains read their dataset. One resolver for all of them.
+        # no row when a pinned pool excludes them); CSV domains read their
+        # dataset. One resolver for all of them.
         # Draw is PROPORTIONAL across polyglot languages (largest remainder):
         # the anchor core is frozen for the whole run, so a small uniform id
         # draw bakes its language skew into every generation (k=9 uniform
         # anchors left cpp unanchored in ~32% of simulated runs). CSV domains
         # have no category column and keep the uniform draw.
-        pool = load_pool_ids(domain, dataset_root, subset)
+        pool = [] if episode_tasks else load_pool_ids(domain, dataset_root, subset)
         k = max(0, min(int(anchor_k), int(num_samples) // 2 if num_samples > 0 else 0))
         if pool and k > 0:
             rng = random.Random(f"{int(base_seed)}:anchor")
@@ -1519,7 +1818,28 @@ def ensure_sampling_seed(
     eval_alloc: Dict[str, int] = {}
     eval_subset_used = str(eval_subset or "")
     eval_k_used = max(0, int(eval_anchor_k or 0))
-    if eval_subset_used and eval_k_used > 0:
+    # EPISODE domains (balrog): the evaluation set is a frozen list of
+    # (task, episode seed) pairs drawn with EVAL_KIND, so it can never collide
+    # with the main-line anchor core or with a generation's rotating half. It is
+    # independent of ``eval.subset`` (there is no question dataset to hold out):
+    # ``domains.yaml eval_episodes_per_task`` declares it, ``loop.yaml
+    # eval.episodes_per_task`` overrides it. Wired into the fixed-root evaluation
+    # by ``fixed_eval_launch_plan`` (broker) + ``DomainTaskRunner.fixed_episode_ids``.
+    #
+    # Kept in its OWN list: ``eval_anchor_ids`` means "pinned QUESTION ids" and a
+    # non-empty value there would let the question-shaped eval runner claim an
+    # episode plan (``prepare_questions_by_ids`` against a dataset that has no
+    # such ids). The two shapes stay distinguishable in the seed file.
+    episode_eval_ids: List[str] = []
+    episode_eval_per_task = 0
+    if episode_tasks and int(eval_episodes_per_task or 0) > 0:
+        episode_eval_per_task = int(eval_episodes_per_task)
+        for task in episode_tasks:
+            for i in range(episode_eval_per_task):
+                seed = derive_episode_seed(int(base_seed), EVAL_KIND, task, i)
+                episode_eval_ids.append(episode_id(task, seed))
+            eval_alloc[task] = episode_eval_per_task
+    if not episode_eval_ids and eval_subset_used and eval_k_used > 0:
         try:
             if domain == "polyglot":
                 # eval.subset names a polyglot subset file (subsets/<name>.json
@@ -1558,7 +1878,17 @@ def ensure_sampling_seed(
             "eval_anchor_ids": eval_ids,
             "eval_anchor_alloc": eval_alloc,
             "eval_subset": eval_subset_used,
-            "eval_anchor_k": eval_k_used}
+            "eval_anchor_k": eval_k_used,
+            # Episode plan (balrog; empty for question domains). The seed file is
+            # the ONE place a run's episode identity is frozen: anchors here,
+            # rotating seeds re-derived per generation from base_seed+genid, the
+            # evaluation set (EVAL_KIND) used by every fixed-root evaluation, and
+            # the recipe string so a future rule change is detectable.
+            "eval_episode_ids": episode_eval_ids,
+            "eval_episodes_per_task": episode_eval_per_task,
+            "episode_tasks": episode_tasks,
+            "anchor_episodes_per_task": episode_anchor_per_task,
+            "episode_rule": EPISODE_RULE if episode_tasks else ""}
     os.makedirs(os.path.dirname(seed_path), exist_ok=True)
     tmp = seed_path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
@@ -1567,9 +1897,121 @@ def ensure_sampling_seed(
     return info
 
 
+def challenge_episodes_path(output_dir: str) -> str:
+    return os.path.join(output_dir, "ckpt", "sample_seed.json")
+
+
+def register_challenge_episodes(output_dir: str, genid: Any,
+                                episode_ids: Iterable[str]) -> List[str]:
+    """Freeze the CHALLENGE episodes of ONE generation into the run seed file.
+
+    WHY THE SEED FILE (and not a new transport): the sampling plan of a
+    generation is deliberately derived ROOT-SIDE from ``ckpt/sample_seed.json``
+    (``task_broker``) so no worker can choose which episodes it is graded on. A
+    challenge train instance therefore has to be registered HERE, before the task
+    run, and the broker appends it to the anchor list it already computes. The
+    transport stays unchanged and the audit trail is the same file that already
+    answers "which episodes did this run use".
+
+    Idempotent per genid: a resumed generation re-registers the same list (the
+    ledger's consumption is idempotent too), and a DIFFERENT list for the same
+    genid is REFUSED -- a generation cannot swap its exam mid-flight.
+    """
+    ids = [str(i) for i in (episode_ids or ()) if str(i)]
+    path = challenge_episodes_path(output_dir)
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            info = json.load(f)
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(
+            f"challenge episodes need the run seed file at {path} "
+            f"(challenge authoring requires seeded episode sampling): {exc}") from exc
+    if not isinstance(info, dict):
+        raise RuntimeError(f"run seed file at {path} is not an object")
+    table = info.get("challenge_episodes")
+    if not isinstance(table, dict):
+        table = {}
+    key = str(genid)
+    existing = table.get(key)
+    if existing is not None:
+        if [str(x) for x in existing] != ids:
+            raise RuntimeError(
+                f"challenge episodes for generation {key} are already "
+                f"{existing} and cannot be changed to {ids}")
+        return ids
+    if not ids:
+        return []
+    table[key] = ids
+    info["challenge_episodes"] = table
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(info, f, indent=2)
+    os.replace(tmp, path)
+    return ids
+
+
+def register_challenge_val_episodes(output_dir: str, scope_id: Any,
+                                    episode_ids: Iterable[str], *,
+                                    per_task: int = 1,
+                                    fallback_ids: Iterable[str] = (),
+                                    ) -> List[str]:
+    """Freeze ONE challenge-val round's episodes into the run seed file.
+
+    Same discipline as :func:`register_challenge_episodes` (root-side sampling,
+    idempotent per scope, a different list for the same scope is refused). The
+    ``fallback_ids`` are the frozen core eval episodes of the tasks that have no
+    challenge: they fill those tasks' single slot so the round stays fully
+    deterministic instead of drawing a rotating episode per task.
+    """
+    ids = [str(i) for i in (episode_ids or ()) if str(i)]
+    if not ids:
+        return []
+    path = challenge_episodes_path(output_dir)
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            info = json.load(f)
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(
+            f"challenge-val episodes need the run seed file at {path}: {exc}") from exc
+    if not isinstance(info, dict):
+        raise RuntimeError(f"run seed file at {path} is not an object")
+    per_task = int(per_task or 0)
+    if per_task <= 0:
+        raise RuntimeError("challenge_val per_task must be positive")
+    # ONE fallback per task that has no challenge id, in the caller's order: the
+    # harness runs EVERY declared task, so a task with no anchor would otherwise
+    # fall back to a time-seeded rotating episode (an exam nobody asked for).
+    fallback_by_task: Dict[str, str] = {}
+    for raw in (fallback_ids or ()):
+        task, _seed = split_episode_id(str(raw))
+        fallback_by_task.setdefault(task, str(raw))
+    have = {split_episode_id(i)[0] for i in ids}
+    full = list(ids) + [v for t, v in fallback_by_task.items() if t not in have]
+    counts = Counter(split_episode_id(i)[0] for i in full)
+    per_task = max(per_task, max(counts.values()) if counts else 1)
+    table = info.get("challenge_val_episodes")
+    if not isinstance(table, dict):
+        table = {}
+    key = str(scope_id)
+    payload = {"episode_ids": full, "per_task": int(per_task)}
+    existing = table.get(key)
+    if existing is not None:
+        if list(existing.get("episode_ids") or []) != full:
+            raise RuntimeError(
+                f"challenge-val episodes for scope {key} are already "
+                f"{existing.get('episode_ids')} and cannot change")
+        return full
+    table[key] = payload
+    info["challenge_val_episodes"] = table
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(info, f, indent=2)
+    os.replace(tmp, path)
+    return full
+
+
 def _log_soft_sample_note(message: str) -> None:
     print(f"[sample] {message}")
-
 
 def prepare_questions(
     dataset_root: str,
@@ -2277,14 +2719,28 @@ def _sandbox_runtime_preflight(
         )
 
 
+_HARNESS_TIMEOUT_SLACK_S = 900
+
+
 def harness_total_timeout(domain_cfg: Dict[str, Any], num_samples: int) -> int:
     """Total harness wall budget for one task run -- THE single formula.
 
-    Precedence: an explicit domains.yaml ``harness_timeout_s`` (independent
-    harness domains: imo_*/balrog) wins; otherwise the worst-case serial
-    bound -- every question running its full per-question wall budget
-    (``question_timeout_s``, 300s default) plus a fixed 900s slack for model
-    warm-up / first call / report writing.
+    Precedence:
+
+    1. ``harness_timeout_per_sample_s`` -- a SCALED budget, for domains whose
+       harness runs one agent SESSION per sample unit and fans every unit out
+       over a fixed task list (balrog: ``num_samples`` episodes per task x
+       #tasks episodes, each episode = #steps agent sessions). A flat constant
+       cannot fit both ``num_samples=1`` and ``num_samples=10``: balrog_babyai
+       declared 3600s while one generation is ~10 episodes x up to 60 steps,
+       i.e. 600+ LLM calls -- the run was cut mid-episode, the harness exited
+       non-zero, and (for the sandboxed balrog domains) NO report was written
+       at all. The value means "wall seconds per ONE ``--num_samples`` unit"
+       (all tasks' episodes at that episode count), slack added once.
+    2. ``harness_timeout_s`` -- an explicit absolute budget (imo_*).
+    3. the worst-case serial bound -- every question running its full
+       per-question wall budget (``question_timeout_s``, 300s default) plus a
+       fixed 900s slack for model warm-up / first call / report writing.
 
     Shared by BOTH launch sites -- the broker registration (driver, once per
     run) and the outer worker's per-generation harness wait (task_runner) --
@@ -2293,11 +2749,103 @@ def harness_total_timeout(domain_cfg: Dict[str, Any], num_samples: int) -> int:
     coincidence of config: no parent-scored domain declared
     ``harness_timeout_s``).
     """
+    per_sample = domain_cfg.get("harness_timeout_per_sample_s")
+    if per_sample:
+        return int(num_samples) * int(per_sample) + _HARNESS_TIMEOUT_SLACK_S
     declared = domain_cfg.get("harness_timeout_s")
     if declared:
         return int(declared)
     question_timeout_s = int(domain_cfg.get("question_timeout_s") or 300)
-    return int(num_samples) * question_timeout_s + 900
+    return int(num_samples) * question_timeout_s + _HARNESS_TIMEOUT_SLACK_S
+
+
+def task_llm_call_budget(domain_cfg: Dict[str, Any], num_samples: int,
+                         default_calls_per_sample: int) -> int:
+    """Task-proxy LLM call budget for ONE harness launch -- THE single formula.
+
+    ``domains.yaml`` ``task_llm_calls_per_sample`` replaces the per-QUESTION
+    default for domains whose harness spends many calls per ``--num_samples``
+    unit: balrog runs one agent session per EPISODE and every step is a fresh
+    session, so one proxy token covers ``episodes x #tasks x #steps`` calls.
+    Measured shape of the failure it fixes: with the per-question default
+    (64 x num_samples = 128 calls for ``num_samples=2``) the token ran dry a
+    few steps into the first episode, the sandboxed step child raised, the
+    harness died with rc != 0 and -- for balrog_babyai/balrog_babaisai -- the
+    report was skipped entirely, so the generation scored null for a reason
+    that looked like "the model played badly".
+
+    Domains without the declaration keep the historical
+    ``num_samples * task_llm_max_calls_per_question`` budget EXACTLY.
+    """
+    per_sample = domain_cfg.get("task_llm_calls_per_sample")
+    calls = int(per_sample) if per_sample else int(default_calls_per_sample)
+    return max(1, int(num_samples or 1)) * max(1, calls)
+
+
+def history_window(domain: str) -> Tuple[Optional[int], Optional[int]]:
+    """Declared cross-step memory window: ``(messages, max_chars)``.
+
+    Episode domains (balrog) re-render the last N steps into every step's
+    payload, because a step child is a fresh process with no conversation
+    (upstream kept the same window as real LLM messages). The depth is DECLARED
+    in ``domains.yaml`` (``history_messages``, upstream unit = messages; one
+    step = 2) so an A/B can turn it off with ONE number instead of a code edit.
+
+    ``(None, None)`` = the domain declares nothing: no CLI arg is sent at all and
+    the harness keeps its own in-repo default. Question domains are untouched by
+    construction.
+    """
+    from gan.framework.loader import load_registry, resolve_domain
+    domain_cfg = resolve_domain(load_registry(), domain) or {}
+
+    def _int(key):
+        raw = domain_cfg.get(key)
+        if raw is None:
+            return None
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            raise RuntimeError(
+                f"domains.yaml {key} for {domain!r} is not an integer: {raw!r}")
+        if value < 0:
+            raise RuntimeError(
+                f"domains.yaml {key} for {domain!r} must be >= 0 (got {value})")
+        return value
+
+    return _int("history_messages"), _int("history_max_chars")
+
+
+def episode_worker_limit(domain: str, requested: int) -> Optional[int]:
+    """Declared cap on PARALLEL EPISODES (``domains.yaml harness_episode_workers``).
+
+    An episode-based domain (balrog) spends one sandboxed child per ENVIRONMENT
+    STEP, so N concurrent episodes means N namespace trees at once. The harness
+    used to pin the sandboxed path to one episode, which made the evaluator's
+    parallel path unreachable; the number therefore belongs to the registry as a
+    DECLARATION, not to a hard-coded literal in the harness.
+
+    ``None`` = this domain declares no cap: ``--episode_workers`` is not sent at
+    all and the harness keeps its own default (one episode when sandboxed).
+    Question-based domains are untouched by construction.
+    """
+    from gan.framework.loader import load_registry, resolve_domain
+    domain_cfg = resolve_domain(load_registry(), domain) or {}
+    declared = domain_cfg.get("harness_episode_workers")
+    if declared is None:
+        return None
+    try:
+        cap = int(declared)
+    except (TypeError, ValueError):
+        raise RuntimeError(
+            f"domains.yaml harness_episode_workers for {domain!r} is not an integer: "
+            f"{declared!r}"
+        )
+    if cap < 1:
+        raise RuntimeError(
+            f"domains.yaml harness_episode_workers for {domain!r} must be >= 1 "
+            f"(got {cap})"
+        )
+    return max(1, min(cap, int(requested)))
 
 
 def effective_token_budget_per_gen(domain_cfg: Dict[str, Any],
@@ -2425,6 +2973,21 @@ def _run_harness_and_report_local(
         "--num_samples", str(num_samples),
         "--num_workers", str(num_workers),
     ]
+    # PARALLEL EPISODES (P2-16): the cap is DECLARED per domain in domains.yaml
+    # and crosses as an explicit CLI arg -- never as an env variable, and never
+    # as a literal inside the harness (that is what made the whole capability
+    # unreachable in the sandboxed path).
+    episode_workers = episode_worker_limit(domain, num_workers)
+    if episode_workers is not None:
+        harness_args.extend(["--episode_workers", str(episode_workers)])
+    # CROSS-STEP MEMORY (方案 a): same declared-budget pattern -- the depth is a
+    # registry declaration, crosses as an explicit CLI arg, never as a literal
+    # inside the domain harness.
+    history_messages, history_max_chars = history_window(domain)
+    if history_messages is not None:
+        harness_args.extend(["--history_messages", str(history_messages)])
+    if history_max_chars is not None:
+        harness_args.extend(["--history_max_chars", str(history_max_chars)])
     if reasoning_effort:
         # Explicit CLI transport (mirrors --model); never an env variable.
         harness_args.extend(["--reasoning_effort", str(reasoning_effort)])
@@ -2448,10 +3011,16 @@ def _run_harness_and_report_local(
         from gan.framework.loader import load_gan_loop_config as _load_cfg
         _calls_per_q = int(_load_cfg().get(
             "loop.task_llm_max_calls_per_question", 64))
+        # SAME formula the root-side broker uses (task_llm_call_budget): a
+        # domain that spends many calls per sample unit (balrog) declares
+        # ``task_llm_calls_per_sample``, so this local path cannot starve the
+        # run either -- the two launch sites must never disagree.
+        from gan.framework.loader import load_registry as _load_reg, resolve_domain as _resolve
+        _domain_cfg = _resolve(_load_reg(), domain)
         proxy_token = request_task_token(
             proxy_socket, control_token, str(scope_id), model,
             ttl_s=float(timeout) + 60.0,
-            max_calls=max(1, _calls_per_q) * max(1, int(num_samples or 1)),
+            max_calls=task_llm_call_budget(_domain_cfg, num_samples, _calls_per_q),
             peer_uid=int(_peer_uid))
     needs_sandbox_identity = questions_path is not None or (
         domain in _SANDBOXED_HARNESS_DOMAINS and dataset_root is not None
@@ -2476,8 +3045,16 @@ def _run_harness_and_report_local(
         harness_args.extend(["--dataset_root", child_path(dataset_root)])
         if sample_seed is not None:
             harness_args.extend(["--sample_seed", str(int(sample_seed))])
-            if anchor_ids:
-                harness_args.extend(["--anchor_ids", ",".join(str(a) for a in anchor_ids)])
+        # ANCHORS ARE INDEPENDENT OF THE ROTATING SEED. The fixed-root
+        # evaluation sends a frozen (task, seed) list with NO rotating half
+        # (``sample_seed`` None) and must still reach the harness. Nesting this
+        # inside the ``sample_seed is not None`` branch silently dropped EVERY
+        # evaluation episode: measured 2026-11-05 (balrog_feval_1105) the plan
+        # came out ``episodes=5 anchors=0`` with ``id: null``, i.e. five
+        # time-seeded random episodes -- an INCOMPARABLE evaluation round that
+        # still looked healthy (rc=0, report written, val_mean stamped).
+        if anchor_ids:
+            harness_args.extend(["--anchor_ids", ",".join(str(a) for a in anchor_ids)])
     if proofs_dname:
         harness_args.extend(["--proofs_dname", child_path(proofs_dname)])
     if proxy_token_fd is not None:
@@ -3076,8 +3653,17 @@ def read_report(report_path: str) -> Optional[Dict[str, Any]]:
 
 
 def extract_score(report: Optional[Dict[str, Any]], score_key: str,
-                  domain: Optional[str] = None) -> Optional[float]:
-    """Numeric objective score, or None when absent/NaN."""
+                  domain: Optional[str] = None,
+                  score_divisor: Optional[float] = None) -> Optional[float]:
+    """Numeric objective score, or None when absent/NaN.
+
+    ``score_divisor`` is the domain's DECLARED report scale
+    (``domains.yaml score_divisor``, e.g. 100 for a 0-100 percentage): the
+    framework must not hard-code a domain SET here, because a domain added
+    later would silently keep a 0-100 value where every other domain scores
+    0-1 (P1-7). ``domain`` stays as a deprecated fallback for callers that
+    still pass it without the divisor.
+    """
     if not isinstance(report, dict) or not score_key:
         return None
     val = report.get(score_key)
@@ -3089,8 +3675,15 @@ def extract_score(report: Optional[Dict[str, Any]], score_key: str,
         return None
     if math.isnan(f) or math.isinf(f):
         return None
-    if domain in _SANDBOXED_BALROG_DOMAINS:
-        f /= 100.0
+    divisor = score_divisor
+    if divisor is None:
+        divisor = 100.0 if domain in _SANDBOXED_BALROG_DOMAINS else 1.0
+    try:
+        divisor = float(divisor)
+    except (TypeError, ValueError):
+        divisor = 1.0
+    if divisor and divisor != 1.0:
+        f /= divisor
     return f
 
 
@@ -3135,12 +3728,136 @@ def derive_response_contract(domain: Optional[str],
         if labels:
             return ("The response must be exactly one of: "
                     + " / ".join(labels) + ".")
+    if contract.get("kind") == "action":
+        # EPISODE domains (balrog): the prediction is one environment ACTION per
+        # step, and the vocabulary is the env's ``language_action_space`` --
+        # declared in domains.yaml so this stays a framework-owned sentence
+        # (the loop never imports an env module). An unparseable action is
+        # defaulted by the env AND recorded as a contract violation, which is
+        # what `contract_ok` then reports.
+        labels = [str(a) for a in (contract.get("allowed_labels") or [])
+                  if str(a).strip()]
+        if labels:
+            return ("The response must be exactly one action, spelled as one "
+                    "of: " + " / ".join(labels) + ".")
     if domain == "polyglot":
         return ("Your written solution files are the deliverable - the response "
                 "only needs a 1-3 sentence summary. Do NOT paste code or diffs.")
     if domain == "imo_proof":
         return ("The response must contain the complete proof solution text.")
     return _UNIVERSAL_RESPONSE_CONTRACT
+
+
+def aborted_round_reason(report_summary: Optional[Dict[str, Any]],
+                         domain_cfg: Optional[Dict[str, Any]]) -> Optional[str]:
+    """Reason string when a round's ABORTED share exceeds its declaration.
+
+    Episode domains (balrog) declare ``max_aborted_ratio`` in ``domains.yaml``.
+    The evaluator already raises when EVERY episode dies; the dangerous middle
+    is a PARTIAL infrastructure failure: 2/5 aborted episodes are scored 0.0, so
+    the mean drops, the lineage records that lower number as a real result, and
+    nothing in the pipeline ever says "this round lost episodes".
+
+    ``None`` = no declaration, no episode facts, or within budget (the three
+    no-op cases that keep every question domain byte-identical).
+    """
+    if not domain_cfg or not isinstance(report_summary, dict):
+        return None
+    declared = domain_cfg.get("max_aborted_ratio")
+    if declared is None:
+        return None
+    try:
+        limit = float(declared)
+    except (TypeError, ValueError):
+        raise RuntimeError(
+            f"domains.yaml max_aborted_ratio is not a number: {declared!r}")
+    if not 0.0 <= limit <= 1.0:
+        raise RuntimeError(
+            f"domains.yaml max_aborted_ratio must be within [0, 1] (got {limit})")
+    ratio = report_summary.get("aborted_ratio")
+    if ratio is None:
+        return None
+    if float(ratio) <= limit:
+        return None
+    aborted = report_summary.get("episodes_aborted")
+    played = report_summary.get("episodes_played")
+    return (f"{aborted}/{played} episode(s) aborted "
+            f"({float(ratio):.0%} > limit {limit:.0%})")
+
+
+def validate_action_classes(contract: Optional[Dict[str, Any]],
+                            domain: Optional[str] = None) -> Dict[str, List[str]]:
+    """``output_contract.action_classes`` as a validated PARTITION.
+
+    Why this exists (docs/20 §4.1): the framework derives the action-class
+    SHARES (turn / forward / interact) from a domain's own declaration instead of
+    hard-coding action names, so the vocabulary stays in ``domains.yaml`` like
+    ``allowed_labels`` does. The declaration is only useful if it is EXACTLY a
+    partition of ``allowed_labels``: a label in two classes is double-counted, a
+    label in none silently disappears from the shares, and an unknown name makes
+    the reported buckets lie. All three are refused instead of reported wrong.
+
+    Returns ``{class_name: [labels]}``; empty when the contract declares nothing
+    (question domains, and every domain that has not adopted the field, stay
+    byte-identical).
+    """
+    contract = contract or {}
+    classes = contract.get("action_classes")
+    if not classes:
+        return {}
+    where = f" (domain {domain!r})" if domain else ""
+    if not isinstance(classes, dict):
+        raise RuntimeError(f"domains.yaml action_classes must be a mapping{where}")
+    labels = [str(a) for a in (contract.get("allowed_labels") or []) if str(a).strip()]
+    if not labels:
+        raise RuntimeError(
+            f"domains.yaml action_classes declared without allowed_labels{where}: "
+            "nothing to partition")
+    owner: Dict[str, str] = {}
+    normalized: Dict[str, List[str]] = {}
+    for raw_name, members in classes.items():
+        name = str(raw_name)
+        if not isinstance(members, (list, tuple)) or not members:
+            raise RuntimeError(
+                f"domains.yaml action_classes.{name} must be a non-empty list{where}")
+        bucket: List[str] = []
+        for raw in members:
+            label = str(raw)
+            if not label.strip():
+                raise RuntimeError(
+                    f"domains.yaml action_classes.{name} carries an empty label{where}")
+            if label in owner:
+                raise RuntimeError(
+                    f"domains.yaml action label {label!r} appears in two classes "
+                    f"({owner[label]!r}, {name!r}){where}")
+            owner[label] = name
+            bucket.append(label)
+        normalized[name] = bucket
+    missing = [label for label in labels if label not in owner]
+    extra = [label for label in owner if label not in labels]
+    if missing or extra:
+        raise RuntimeError(
+            "domains.yaml action_classes must PARTITION allowed_labels"
+            f"{where}: unclassified={missing or 'none'}, not-in-vocabulary={extra or 'none'}")
+    return normalized
+
+
+def _action_class_counts(dist: Any, classes: Dict[str, List[str]]) -> Tuple[Dict[str, int], Dict[str, int]]:
+    """``({class: n}, {unclassified action: n})`` from a raw action histogram."""
+    owner = {label: name for name, labels in (classes or {}).items() for label in labels}
+    per = {name: 0 for name in (classes or {})}
+    unclassified: Dict[str, int] = {}
+    for action, n in (dist or {}).items() if isinstance(dist, dict) else []:
+        try:
+            count = int(n)
+        except (TypeError, ValueError):
+            continue
+        cls = owner.get(str(action))
+        if cls is None:
+            unclassified[str(action)] = unclassified.get(str(action), 0) + count
+        else:
+            per[cls] += count
+    return per, unclassified
 
 
 def compute_report_summary(
@@ -3167,6 +3884,162 @@ def compute_report_summary(
         "random_guess_accuracy": None,
     }
     if not isinstance(report, dict):
+        return summary
+
+    # EPISODE domains (balrog): one "question" is one EPISODE, so the coverage
+    # denominator the runner passed (``num_samples`` = episodes PER TASK) is the
+    # wrong basis -- the real denominator is the number of PLANNED episodes
+    # (tasks x per_task). The report carries both counts itself, so the summary
+    # is derived from them instead (P1-9): without this every balrog generation
+    # reported coverage=None, which turned `cost.truncation` / `contract.format`
+    # / `policy.*` into UNKNOWN and left the evaluator with two usable checkers.
+    played = report.get("episodes_played")
+    planned = report.get("episodes_requested")
+    if isinstance(played, (int, float)) and planned not in (None, 0):
+        played = int(played)
+        planned = int(planned)
+        summary["episodes_requested"] = planned
+        summary["episodes_played"] = played
+        summary["episodes_solved"] = report.get("episodes_solved")
+        summary["mean_progression"] = report.get("mean_progression")
+        summary["invalid_action_rate"] = report.get("invalid_action_rate")
+        summary["action_distribution"] = report.get("action_distribution")
+        summary["sample_n_valid"] = played
+        # The runner's ``requested`` is the PER-TASK episode count, which is not
+        # a sample count in this shape: report the planned total instead so
+        # requested/valid/coverage tell one consistent story.
+        summary["sample_n_requested"] = planned
+        if planned > 0:
+            summary["coverage"] = played / planned
+            summary["invalid_rate"] = 1.0 - (played / planned)
+        if isinstance(summary["episodes_solved"], (int, float)) and played > 0:
+            # Solve rate is the episode-domain analogue of accuracy: the fraction
+            # of PLAYED episodes that reached full progression.
+            summary["overall_accuracy"] = float(summary["episodes_solved"]) / played
+        # Action share rides the SAME label_distribution channel the label
+        # domains use, so `policy.constant-output` and `policy.accept/reject-bias`
+        # work unchanged (a policy that answers "turn left" forever is a real
+        # balrog defect, and until now it was invisible).
+        dist = report.get("action_distribution")
+        if isinstance(dist, dict) and dist:
+            summary["label_distribution"] = {"prediction": dict(dist)}
+        # An ABORTED episode is a PLAYED (lost) episode: it must stay in the
+        # denominator, but "3 of 5 episodes died to an upstream 502" is an
+        # INFRASTRUCTURE fact, not a play-quality one -- and it was invisible
+        # here, so it silently depressed the generation's score (P2-16b).
+        aborted = report.get("episodes_aborted")
+        if isinstance(aborted, list):
+            summary["episodes_aborted"] = len(aborted)
+            if played > 0:
+                summary["aborted_ratio"] = len(aborted) / played
+        # L1 BEHAVIOUR FACTS (2026-11-11). The solved rate is the loop's only
+        # improvement criterion, and on a 10-episode generation its quantum is
+        # 0.1 -- measured: an IDENTICAL code+prompt+episode set scored 0.2 in
+        # one run and 0.3 in another, while a prompt patch moved the turn share
+        # from 80.5% to 91.4% (a real regression) with solved unchanged at 0.3.
+        # These are PROCESS measurements over hundreds of steps per generation
+        # (no ground truth, no answer structure), so they are safe for the
+        # BLIND phase and they let the evaluator quote a stable number instead
+        # of inferring "it is spinning" from an action histogram.
+        behavior = report.get("behavior")
+        if isinstance(behavior, dict):
+            # COPY: the derived shares below are added for the evaluator, not
+            # written back into the report the harness produced.
+            beh = dict(behavior)
+            # ACTION CLASS SHARES (docs/20 §4.1): a pure derivation from the
+            # report's own histogram + the domain's declared partition. EVIDENCE
+            # only -- deliberately NOT a checker input: measured, a low
+            # ``interact`` share is not a defect by itself (one arm solved 5-6 of
+            # 10 episodes at 7% interaction), so turning it into a threshold
+            # would manufacture findings the planner cannot act on.
+            #   action_class_shares        -- where the STEPS went
+            #   no_progress_class_counts   -- where the WASTED steps went
+            #                                 (blocked forward vs failed
+            #                                 interaction: different defects)
+            try:
+                classes = validate_action_classes(contract)
+            except RuntimeError:
+                raise
+            if classes:
+                dist = report.get("action_distribution")
+                if isinstance(dist, dict) and dist:
+                    per, unclassified = _action_class_counts(dist, classes)
+                    total = sum(per.values()) + sum(unclassified.values())
+                    if total:
+                        beh["action_class_shares"] = {
+                            name: n / total for name, n in per.items()}
+                    if unclassified:
+                        # Fail-OPEN but loud: an action outside the declared
+                        # vocabulary is drift, and it must be visible instead of
+                        # silently vanishing from the shares.
+                        beh["action_class_unclassified"] = unclassified
+                np_counts = beh.get("no_progress_action_counts")
+                if isinstance(np_counts, dict) and np_counts:
+                    per_np, np_unclassified = _action_class_counts(np_counts, classes)
+                    beh["no_progress_class_counts"] = per_np
+                    if np_unclassified:
+                        beh["no_progress_class_unclassified"] = np_unclassified
+            # DEFECT-LINE CROSS-CHECK (docs/21 §3.3). The per-episode cycle line
+            # (``episodes_degenerate_revisit_share``) is computed by the HARNESS
+            # from a constant in ``domains/balrog/utils.py`` -- it has to be,
+            # because a direct ``python -m domains.harness`` run has no framework
+            # at all. The DECLARED line lives in ``domains.yaml`` and is what the
+            # challenge adjudicator (and any future checker) uses, so the same
+            # episode can be judged by two numbers that were each maintained
+            # separately. This recomputes the aggregate from the report's own
+            # per-episode rows through ``defect_lines`` and, when it disagrees
+            # with the harness value, says so ONCE per generation
+            # (``defect_line_drift``) instead of silently preferring one.
+            #
+            # ABSENT when they agree, so a run with a consistent declaration is
+            # byte-identical to the pre-docs/21 report (stage-0 gate).
+            try:
+                declared_lines = defect_lines.declared(contract)
+            except RuntimeError:
+                raise
+            cycle_line = None
+            if declared_lines:
+                cycle_line = declared_lines.get("cycle_degenerate_revisit_share")
+            if cycle_line is not None:
+                rows = report.get("episodes")
+                if isinstance(rows, list) and rows:
+                    traced = 0
+                    degenerate = 0
+                    for ep in rows:
+                        if not isinstance(ep, dict):
+                            continue
+                        if ep.get("aborted"):
+                            continue
+                        share = ep.get("revisit_share")
+                        steps = ep.get("revisit_steps")
+                        if isinstance(steps, bool) or not isinstance(steps, int):
+                            continue
+                        traced += 1
+                        if isinstance(share, (int, float)) and not isinstance(share, bool) \
+                                and float(share) >= float(cycle_line):
+                            degenerate += 1
+                    if traced:
+                        derived = degenerate / traced
+                        harness = beh.get("episodes_degenerate_revisit_share")
+                        if harness is None:
+                            beh["episodes_degenerate_revisit_share_derived"] = derived
+                        elif abs(float(harness) - derived) > 1e-9:
+                            beh["defect_line_drift"] = {
+                                "key": "cycle_degenerate_revisit_share",
+                                "declared": float(cycle_line),
+                                "harness": float(harness),
+                                "derived": derived,
+                                "traced_episodes": traced,
+                            }
+            summary["behavior"] = beh
+        if contract.get("kind") == "action":
+            rate = report.get("invalid_action_rate")
+            # `contract_ok` = the agent actually produced a legal action on every
+            # step (an unparseable one is defaulted by the env and counted in
+            # ``failed_candidates``). This is what makes `design.contract-format`
+            # decidable for balrog.
+            summary["contract_ok"] = (None if rate is None
+                                      else bool(float(rate) == 0.0))
         return summary
 
     summary["overall_accuracy"] = report.get("overall_accuracy")

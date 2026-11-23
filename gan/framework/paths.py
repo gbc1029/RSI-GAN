@@ -134,6 +134,13 @@ def issues_observations_path(output_dir: str) -> str:
     ``issue_ledger.apply_round`` under the same ``WriterToken`` as the ledger.
     """
     return os.path.join(issues_dir(output_dir), "observations.jsonl")
+def challenges_dir(output_dir: str) -> str:
+    """Framework-owned challenge ledger directory (docs/21 §8.1)."""
+    return os.path.join(ckpt_dir(output_dir), "challenges")
+
+
+def challenge_ledger_path(output_dir: str) -> str:
+    return os.path.join(challenges_dir(output_dir), "ledger.json")
 
 
 def checkpoint_latest(output_dir: str) -> str:

@@ -13,7 +13,7 @@ import sys
 import threading
 import time
 import traceback
-from typing import Any, Dict, Optional, TextIO
+from typing import Any, Dict, List, Optional, TextIO
 
 from gan.framework.access import SourceAccessDisabled
 
@@ -176,6 +176,96 @@ def _exact_keys(value: Dict[str, Any], expected: set[str], label: str) -> None:
         )
 
 
+def _purge_dir_fd(fd: int, skipped: Optional[List[str]] = None,
+                  *, prefix: str = "") -> None:
+    """Best-effort recursive delete INSIDE one directory fd. Never raises.
+
+    WHY IT MUST NOT RAISE (measured 2026-11-22, 3-outer run): this runs in the
+    role worker's ``finally``, so an exception here REPLACED the method's real
+    result and the generation was voided as ``planner_failed``. The trigger was
+    an unopenable subdirectory (``gan/components/task/cm``, mode 0700, created
+    under the driver's umask) -- a CLEAN-UP problem destroyed work that had
+    already succeeded, in 2 of 9 generations.
+
+    So every step is individually guarded and the failures are COLLECTED, not
+    raised: an entry that cannot be removed is left in place and reported by the
+    caller. Deleting less than everything is always better than voiding a round.
+    """
+    grabbed = skipped if skipped is not None else []
+    try:
+        names = os.listdir(fd)
+    except OSError as exc:
+        grabbed.append(f"{prefix or '.'}: listdir: {exc}")
+        return
+    for name in names:
+        rel = f"{prefix}/{name}" if prefix else str(name)
+        try:
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        except OSError as exc:
+            grabbed.append(f"{rel}: stat: {exc}")
+            continue
+        if stat.S_ISDIR(info.st_mode):
+            child = None
+            try:
+                child = os.open(
+                    name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    dir_fd=fd,
+                )
+            except OSError as exc:
+                grabbed.append(f"{rel}: open: {exc}")
+                continue
+            try:
+                _purge_dir_fd(child, grabbed, prefix=rel)
+            finally:
+                try:
+                    os.close(child)
+                except OSError:
+                    pass
+            try:
+                os.rmdir(name, dir_fd=fd)
+            except OSError as exc:
+                grabbed.append(f"{rel}: rmdir: {exc}")
+        else:
+            try:
+                os.unlink(name, dir_fd=fd)
+            except OSError as exc:
+                grabbed.append(f"{rel}: unlink: {exc}")
+
+
+def _purge_role_workspace(output_dir: str, role: str, instance: str) -> List[str]:
+    """Clear one seat's workspace; returns the entries left behind (never raises).
+
+    The caller invokes this from a ``finally`` while a result is being returned,
+    so this function's ONLY job on the failure path is to say what it could not
+    remove. The report goes to stderr (the arm log) because a sandboxed worker
+    has no write path to ``logs/events.jsonl`` -- the trajectory write authority
+    belongs to the parent (docs/19 §12.28).
+    """
+    skipped: List[str] = []
+    root = os.path.join(output_dir, "workspaces", role, instance)
+    try:
+        if not os.path.exists(root):
+            return skipped
+        fd = os.open(
+            root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+        )
+        try:
+            _purge_dir_fd(fd, skipped)
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    except Exception as exc:  # noqa: BLE001 -- clean-up never sinks a result
+        skipped.append(f"{root}: {type(exc).__name__}: {exc}")
+    if skipped:
+        head = "; ".join(skipped[:5])
+        more = f" (+{len(skipped) - 5} more)" if len(skipped) > 5 else ""
+        print(f"[purge] {role}/{instance}: {len(skipped)} entr(y/ies) left in place: "
+              f"{head}{more}", file=sys.stderr)
+    return skipped
+
+
 def _dict_list(value: Any, label: str) -> None:
     if not isinstance(value, list) or not all(isinstance(v, dict) for v in value):
         raise RoleProcessError(f"{label} must be a list of objects")
@@ -188,7 +278,7 @@ def _validated_result(method: str, value: Any) -> Any:
         fields = {
             "predicted_score", "issues", "fix_verdicts", "penalties",
             "eval_point_results", "weaknesses", "token_budget_exhausted",
-            "truncated",
+            "truncated", "challenges",
         }
         _exact_keys(value, fields, "evaluate result")
         score = value["predicted_score"]
@@ -197,6 +287,7 @@ def _validated_result(method: str, value: Any) -> Any:
         _dict_list(value["issues"], "evaluate issues")
         _dict_list(value["fix_verdicts"], "evaluate fix_verdicts")
         _dict_list(value["eval_point_results"], "evaluate eval_point_results")
+        _dict_list(value["challenges"], "evaluate challenges")
         if not isinstance(value["penalties"], dict):
             raise RoleProcessError("evaluate penalties must be an object")
         if (not isinstance(value["weaknesses"], list)
@@ -211,11 +302,12 @@ def _validated_result(method: str, value: Any) -> Any:
             "patch_rejection", "attempts", "truncated", "patch_repeated",
             "patch_retries_spent",
             "token_budget_exhausted", "deep_probe_required",
-            "deep_probe_patch_proposed",
+            "deep_probe_patch_proposed", "challenge_responses",
         }
         _exact_keys(value, fields, "plan result")
         _dict_list(value["records"], "plan records")
         _dict_list(value["responses"], "plan responses")
+        _dict_list(value["challenge_responses"], "plan challenge_responses")
         if not isinstance(value["config"], dict):
             raise RoleProcessError("plan config must be an object")
     else:
@@ -575,7 +667,14 @@ class RoleProcess:
                                       "prompt_rewrite_min_survival": float(
                                           getattr(broker, "prompt_rewrite_min_survival", 0.0) or 0.0),
                                       "prompt_rewrite_max_growth": float(
-                                          getattr(broker, "prompt_rewrite_max_growth", 0.0) or 0.0)}
+                                          getattr(broker, "prompt_rewrite_max_growth", 0.0) or 0.0),
+                                      # CHALLENGE config (docs/21): the authoring tools
+                                      # gate on it, so it MUST cross the boundary -- an
+                                      # unmirrored key reads as the safe default
+                                      # (disabled) in the child and silently turns the
+                                      # whole mechanism off.
+                                      "challenge": (dict(broker.challenge)
+                                                    if getattr(broker, "challenge", None) else None)}
                                     if broker is not None else None),
                     "role_state": {
                         "attempt_id": self.attempt_id,
@@ -971,7 +1070,8 @@ class _RemoteBroker:
                  shallow_prompt_only: bool = False, disable_shallow: bool = False,
                  prompt_rewrite_min_similarity: float = 0.0,
                  prompt_rewrite_min_survival: float = 0.0,
-                 prompt_rewrite_max_growth: float = 0.0):
+                 prompt_rewrite_max_growth: float = 0.0,
+                 challenge: Optional[Dict[str, Any]] = None):
         self._reader = reader
         self._writer = writer
         self._call_id = call_id
@@ -990,6 +1090,10 @@ class _RemoteBroker:
         # silently 0.0 in the child = gate off, the B1 lesson).
         self.prompt_rewrite_min_survival = float(prompt_rewrite_min_survival or 0.0)
         self.prompt_rewrite_max_growth = float(prompt_rewrite_max_growth or 0.0)
+        # Challenge-authoring config (docs/21): read by `challenge_config()` in
+        # the child. `None` == authoring unavailable (the safe default).
+        self.challenge: Optional[Dict[str, Any]] = (
+            dict(challenge) if isinstance(challenge, dict) else None)
         self.last_result: Dict[str, Any] = {}
         # Last patch build's three-way-merge / conflict facts (mirrored).
         self.last_patch_report: Dict[str, Any] = {}
@@ -1395,7 +1499,7 @@ def _worker_main() -> None:
                         "shallow_prompt_only", "disable_shallow",
                         "prompt_rewrite_min_similarity",
                         "prompt_rewrite_min_survival",
-                        "prompt_rewrite_max_growth"}:
+                        "prompt_rewrite_max_growth", "challenge"}:
                     raise RoleProcessError("invalid broker info")
                 remote = _RemoteBroker(
                     reader, protocol_writer, call_id,
@@ -1409,7 +1513,9 @@ def _worker_main() -> None:
                     prompt_rewrite_min_survival=float(
                         info.get("prompt_rewrite_min_survival", 0.0) or 0.0),
                     prompt_rewrite_max_growth=float(
-                        info.get("prompt_rewrite_max_growth", 0.0) or 0.0))
+                        info.get("prompt_rewrite_max_growth", 0.0) or 0.0),
+                    challenge=(dict(info["challenge"])
+                               if isinstance(info.get("challenge"), dict) else None))
                 index = _BROKER_POSITION[method]
                 if len(args) > index:
                     args[index] = remote
@@ -1434,35 +1540,53 @@ def _worker_main() -> None:
                                   if k in sig.parameters}
                     result = sink(*args, **kwargs)
             finally:
-                # Workspace lifecycle is parent-owned (AccessBroker.end_session
-                # runs in RoleProcess.call's finally). The child no longer
-                # purges it: that required the role to delete parent-created
-                # directories whose ACL mask is r-x, the exact gen2
-                # PermissionError ('bash.py') failure.
-                #
-                # Settled CM session -> ONE summary record on the event
-                # channel (docs/10 §11 D11). Emitted on the failure path
-                # too: the turns that DID run are a fact worth recording,
-                # and the parent's cost ledger must not read "no session"
-                # for a session that existed and then failed.
+                purge_skipped: List[str] = []
                 try:
-                    if role.cm_session is not None:
-                        cm_wiring.emit_summary(
-                            role.cm_session, role=role_name,
-                            seat=expected_seat, genid=cm_genid,
-                            event_path=role_paths.events_path(
-                                init["output_dir"]))
-                except Exception as exc:  # noqa: BLE001 -- audit-only
+                    purge_skipped = _purge_role_workspace(
+                        init["output_dir"], role_name,
+                        f"{init['instance']}__{expected_seat}")
+                finally:
+                    # Settled CM session -> ONE summary record on the event
+                    # channel (docs/10 §11 D11). Emitted on the failure path
+                    # too: the turns that DID run are a fact worth recording,
+                    # and the parent's cost ledger must not read "no session"
+                    # for a session that existed and then failed.
+                    try:
+                        if role.cm_session is not None:
+                            cm_wiring.emit_summary(
+                                role.cm_session, role=role_name,
+                                seat=expected_seat, genid=cm_genid,
+                                event_path=role_paths.events_path(
+                                    init["output_dir"]))
+                    except Exception as exc:  # noqa: BLE001 -- audit-only
+                        try:
+                            role_trajectory_log.append(
+                                role_paths.events_path(init["output_dir"]),
+                                {"type": "cm_session_summary_failed",
+                                 "role": role_name, "seat": expected_seat,
+                                 "reason": f"{type(exc).__name__}: {exc}"[:200]})
+                        except Exception:  # noqa: BLE001 -- sink is down
+                            pass
+                    finally:
+                        role.cm_session = None
+                # PURGE REPORT (P2-3): a partial clean-up must be VISIBLE, not
+                # only audible. stderr carries it into the arm log, but a log is
+                # not an audit stream -- the same `events_path` append is
+                # forwarded to the parent (patched trajectory append) and lands
+                # in events.jsonl, so a scanner can count how often the seat
+                # tree survives. Emitted on the success path too: the leftover
+                # entries are the fact, and "it exited 0" must not hide them.
+                if purge_skipped:
                     try:
                         role_trajectory_log.append(
                             role_paths.events_path(init["output_dir"]),
-                            {"type": "cm_session_summary_failed",
+                            {"type": "workspace_purge_skipped",
                              "role": role_name, "seat": expected_seat,
-                             "reason": f"{type(exc).__name__}: {exc}"[:200]})
+                             "instance": init["instance"],
+                             "count": len(purge_skipped),
+                             "entries": purge_skipped[:20]})
                     except Exception:  # noqa: BLE001 -- sink is down
                         pass
-                finally:
-                    role.cm_session = None
             if dataclasses.is_dataclass(result):
                 result = dataclasses.asdict(result)
             _json_bytes(result)

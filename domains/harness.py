@@ -13,6 +13,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
@@ -66,6 +67,7 @@ def _audit_chain():
 import pandas as pd
 from hydra import compose, initialize_config_dir
 from utils.common import summarize_error
+from utils.trajectory_log import LLM_CALLS_SIDECAR_SUFFIX
 
 
 # Per-question wall budget. Default 300s; the GAN parent overrides it per
@@ -292,13 +294,20 @@ def _accepted_kwargs(cls, kwargs):
 
 class _SandboxedBalrogAgent:
     def __init__(self, model, chat_history_file, proxy_socket, proxy_token,
-                 reasoning_effort=None, cost_overrides=None):
+                 reasoning_effort=None, cost_overrides=None,
+                 cm_events_target=None):
         self.model = model
         self.chat_history_file = chat_history_file
         self.proxy_socket = proxy_socket
         self.proxy_token = proxy_token
         self.reasoning_effort = reasoning_effort
         self.cost_overrides = cost_overrides
+        # Host path of the ONE CM seam sidecar for this harness run. Question
+        # domains get theirs from ``run_agent`` (next to ``agent_evals``); the
+        # balrog path has no ``run_agent`` per episode of its own, so the
+        # harness hands it down through the factory. ``None`` keeps the legacy
+        # "no sidecar" behaviour of direct/legacy balrog runs.
+        self.cm_events_target = cm_events_target
 
     def forward(self, inputs):
         prediction = _run_sandboxed_agent(
@@ -310,6 +319,12 @@ class _SandboxedBalrogAgent:
             self.proxy_token,
             self.reasoning_effort,
             self.cost_overrides,
+            # ONE STEP of one multi-step episode: the episode transcript is
+            # appended by the parent-side telemetry sink, so this child's
+            # construction-time reset must NOT truncate the earlier steps
+            # (docs/19 §12.28 F5 P1 + balrog P2-18b).
+            trajectory_reset=False,
+            cm_events_target=self.cm_events_target,
         )
         return prediction, []
 
@@ -331,6 +346,23 @@ class _SandboxedBalrogAgentFactory:
         self.proxy_token = proxy_token
         self.reasoning_effort = reasoning_effort
         self.cost_overrides = _design_cost_overrides()
+        self.cm_events_target = None
+
+    def set_cm_events_target(self, path):
+        """Declare the run's CM seam sidecar (called by ``harness_balrog``).
+
+        A SETTER rather than a constructor argument on purpose: the factory has
+        to exist before ``harness_balrog`` runs, and only ``harness_balrog``
+        knows the FINAL output directory (``eval.resume_from`` or
+        ``eval.output_dir/<run_id>``). Routing the path through one setter keeps
+        that rule single-sourced in the balrog harness, so it cannot drift from
+        ``gan.framework.paths.task_cm_events_path`` -- the path ``task_runner``
+        ingests. Without it every balrog generation reported
+        ``cm_events_ingest_empty`` ("sidecar file missing") while the seam
+        events only ever existed in the harness's own
+        ``[f5] ... cm_events=N`` print.
+        """
+        self.cm_events_target = path or None
 
     def create_agent(self, chat_history_file):
         return _SandboxedBalrogAgent(
@@ -340,6 +372,7 @@ class _SandboxedBalrogAgentFactory:
             self.proxy_token,
             self.reasoning_effort,
             self.cost_overrides,
+            self.cm_events_target,
         )
 
 
@@ -390,6 +423,36 @@ def _add_empty_parents(command, path, created):
     for item in reversed(pending):
         command.extend(["--dir", item])
         created.add(item)
+
+
+def _telemetry_stream_target(msg, trajectory_source):
+    """Host file a telemetry message belongs to (transcript vs llm_calls).
+
+    The task child owns TWO audit streams and they have different audiences:
+    the transcript is the agent's EVIDENCE (rendered to the roles) and the
+    ``.llm_calls.jsonl`` sidecar is per-call ACCOUNTING. Untagged forwarding
+    flattened both into the transcript -- audit rows on the evidence surface,
+    and no host sidecar at all (every episode reported ``llm_calls: null``).
+    """
+    if (msg or {}).get("stream") == "llm_calls":
+        return trajectory_source + LLM_CALLS_SIDECAR_SUFFIX
+    return trajectory_source
+
+
+def _telemetry_reset_allowed(msg, trajectory_reset):
+    """May this telemetry message TRUNCATE its target stream?
+
+    ``trajectory_reset=False`` marks a child that is ONE STEP of a multi-step
+    episode (balrog): its construction-time ``trajectory_log.reset()`` must not
+    wipe the rows the earlier steps of the same episode already delivered.
+    The decision lives on the parent (trusted) side of the sink, so a child
+    that changed its own logging behaviour cannot re-enable the truncation.
+    """
+    if (msg or {}).get("type") != "traj_reset":
+        return False
+    if (msg or {}).get("stream") == "llm_calls":
+        return True
+    return bool(trajectory_reset)
 
 
 def _sandbox_command(run_root, agent_path, proxy_socket=None,
@@ -549,6 +612,15 @@ def _sandbox_command(run_root, agent_path, proxy_socket=None,
 # at all — no name is ever rebound, so no declaration can be forgotten.
 _CM_LATCH = {"assembly": False, "policy": False}
 
+# The CM seam sidecar is ONE file per harness run, but a balrog run puts
+# several EPISODE WORKERS in parallel (``harness_episode_workers``) and each of
+# them owns its own telemetry thread. The append therefore has to be serialized
+# here: two workers interleaving a partial line would make
+# ``task_runner._ingest_cm_events`` read back a torn JSON line (it skips those),
+# i.e. lose audit events silently. Question domains are sequential, so the lock
+# is uncontended there.
+_CM_SIDECAR_LOCK = threading.Lock()
+
 # kind -> the child env key that carries it (task_worker whitelists both).
 _CM_LATCH_ENV = {
     "assembly": "GAN_CM_ASSEMBLY_DISABLED",
@@ -597,9 +669,15 @@ def _cm_policy_latch_scan(staged_lines: str) -> bool:
 
 def _run_sandboxed_agent(model, inputs, agent_path, trajectory_path, proxy_socket=None, proxy_token=None,
                          reasoning_effort=None, cost_overrides=None,
-                         cm_events_target=None):
+                         cm_events_target=None, trajectory_reset=True):
+    # ``trajectory_reset=False`` marks a child that is ONE STEP of a
+    # multi-step episode (balrog): its construction-time
+    # ``trajectory_log.reset()`` must NOT truncate the host transcript that the
+    # earlier steps of the SAME episode already filled. The suppression lives
+    # on the parent (trusted) side of the telemetry sink, so a child that
+    # changed its own logging behaviour cannot re-enable the truncation.
     # (No ``global`` needed: the generation latch lives in the ``_CM_LATCH``
-    # holder, so this function never REBINDS a module-level name — the class
+    # holder, so this function never REBINDS a module-level name -- the class
     # of bug that killed every task question once docs/19 §12.54-A.)
     # Private run ancestors deliberately remain non-traversable to the
     # sandbox uid. Bubblewrap also cannot reliably open bind sources through
@@ -704,20 +782,35 @@ def _run_sandboxed_agent(model, inputs, agent_path, trajectory_path, proxy_socke
 
         def _on_telemetry(msg):
             mtype = msg.get("type")
+            # STREAM ROUTING (balrog P2-18 / A1): the child owns TWO audit
+            # streams -- its transcript and the per-call ``.llm_calls.jsonl``
+            # sidecar -- and flattening both into the transcript put the
+            # per-call rows on the EVIDENCE surface while the host sidecar was
+            # never created (every episode then reported ``llm_calls: null``).
+            # The stream tag keeps them apart; the chain is keyed by base path,
+            # so each stream keeps its own head (traj_chain docstring).
+            target = _telemetry_stream_target(msg, trajectory_source)
             if mtype == "traj_row" and isinstance(msg.get("record"), dict):
                 from utils import trajectory_log as _tlog
-                _tlog.append(trajectory_source,
-                             chain.stamp(trajectory_source, msg["record"]))
+                _tlog.append(target, chain.stamp(target, msg["record"]))
             elif mtype == "traj_reset":
+                if not _telemetry_reset_allowed(msg, trajectory_reset):
+                    # A multi-step episode keeps appending: dropping the reset
+                    # is what preserves every earlier step in the archive.
+                    return
                 from utils import trajectory_log as _tlog
-                _tlog.reset(trajectory_source)
+                _tlog.reset(target)
             elif mtype == "cm_event" and isinstance(msg.get("event"), dict):
                 cm_received.append(msg["event"])
                 if cm_events_target:
-                    with open(os.path.abspath(cm_events_target), "a",
-                              encoding="utf-8") as handle:
-                        handle.write(json.dumps(
-                            msg["event"], ensure_ascii=False, default=str) + "\n")
+                    line = json.dumps(msg["event"], ensure_ascii=False,
+                                      default=str) + "\n"
+                    # Serialized for the parallel-episode case; see
+                    # ``_CM_SIDECAR_LOCK``.
+                    with _CM_SIDECAR_LOCK:
+                        with open(os.path.abspath(cm_events_target), "a",
+                                  encoding="utf-8") as handle:
+                            handle.write(line)
 
         _telemetry = TelemetryServer(telemetry_socket, _on_telemetry)
         _telemetry.start()
@@ -1238,6 +1331,22 @@ if __name__ == "__main__":
         "--num_workers", type=int, default=5, help="Number of parallel workers"
     )
     parser.add_argument(
+        "--episode_workers", type=int, default=None,
+        help="Max PARALLEL EPISODES for episode-based domains that declare "
+             "domains.yaml harness_episode_workers (balrog). None = no declared "
+             "cap, which keeps the sandboxed path at one episode at a time.",
+    )
+    parser.add_argument(
+        "--history_messages", type=int, default=None,
+        help="Cross-step memory window in MESSAGES (upstream agent.max_text_history;"
+             " one step = 2). 0 disables the window. None = keep the in-repo "
+             "default from domains/balrog/config/config.yaml.",
+    )
+    parser.add_argument(
+        "--history_max_chars", type=int, default=None,
+        help="Cap on the rendered history block (oldest steps dropped first).",
+    )
+    parser.add_argument(
         "--resume_from",
         type=str,
         default=None,
@@ -1368,28 +1477,81 @@ if __name__ == "__main__":
     # Balrog game domains
     elif "balrog" in domain:
         env_name = domain.split("_")[-1]
+        # FAIL CLOSED on a balrog domain this framework does not wire (P1-8).
+        # ``config.yaml`` names minihack / nle / crafter / textworld and argparse
+        # accepts them, but only the domains below have a sandboxed per-step agent
+        # factory. Falling through used to build the IN-PROCESS ``AgentFactory``
+        # (no bwrap nesting, no scoped proxy token): with the package installed
+        # that silently runs an untokened agent instead of failing. This list is
+        # the harness-local copy of ``task_execution._SANDBOXED_BALROG_DOMAINS``
+        # (the task child cannot import ``gan``); the offline guard test asserts
+        # the two agree.
+        if domain not in _SANDBOXED_BALROG_MODULES:
+            raise RuntimeError(
+                f"{domain} is not wired for the sandboxed balrog harness: only "
+                f"{sorted(_SANDBOXED_BALROG_MODULES)} have a per-step agent "
+                f"factory and an installer path. Refusing instead of silently "
+                f"falling back to the in-process agent factory."
+            )
         agent_factory = None
-        if domain in _SANDBOXED_BALROG_MODULES and args.dataset_root is not None:
+        if args.dataset_root is not None:
             _require_sandboxed_balrog_runtime(domain)
+            # ``proxy_token`` (resolved above), NOT ``args.proxy_token``: in the
+            # secure broker path the credential arrives as a sealed memfd and is
+            # only visible through ``--proxy_token_file``, so ``args.proxy_token``
+            # is None there. Passing the raw arg made every driver-mode balrog
+            # launch die with "requires a scoped task proxy" (measured
+            # 2026-11-04, first real round).
             agent_factory = _SandboxedBalrogAgentFactory(
                 args.model,
                 args.proxy_socket,
-                args.proxy_token,
+                proxy_token,
                 args.reasoning_effort,
             )
         from domains.balrog.eval import harness_balrog
+        # Episode plan (the balrog analogue of question sampling). The framework
+        # ALREADY forwards both values for non-parent-scored domains
+        # (task_broker.launch -> --sample_seed/--anchor_ids), but this branch
+        # used to drop them, so every generation ran a fresh random episode set:
+        # child-vs-parent was unpaired and the LCB parent selector had no anchor
+        # evidence at all. ``anchor_ids`` are '<task>#<seed>' episode ids frozen
+        # in ckpt/sample_seed.json; ``sample_seed`` derives the rotating half.
+        episode_anchor_ids = [a for a in (args.anchor_ids or "").split(",") if a.strip()]
 
         config_dir = os.path.join(os.getcwd(), "./domains/balrog/config")
+        # PARALLEL EPISODES (P2-16). This used to be ``1 if agent_factory is not
+        # None else args.num_workers``: the sandboxed path was pinned to ONE
+        # episode, so the evaluator's parallel implementation existed but no
+        # deployment could reach it. The number is now DECLARED by the framework
+        # (domains.yaml ``harness_episode_workers`` -> ``--episode_workers``) and
+        # never exceeds ``--num_workers``; an undeclared cap still means 1, so a
+        # domain that says nothing gets the old, safe behaviour.
+        if agent_factory is None:
+            eval_workers = args.num_workers
+        elif args.episode_workers is None:
+            eval_workers = 1
+        else:
+            eval_workers = max(1, min(int(args.episode_workers), int(args.num_workers)))
         with initialize_config_dir(config_dir=config_dir, version_base="1.1"):
+            history_overrides = []
+            if args.history_messages is not None:
+                # 0 is a REAL value (window off), so this cannot be an `if value:`
+                # test -- that would silently re-enable the default.
+                history_overrides.append(
+                    f"agent.max_text_history={int(args.history_messages)}")
+            if args.history_max_chars is not None:
+                history_overrides.append(
+                    f"agent.history_max_chars={int(args.history_max_chars)}")
             cfg = compose(
                 config_name="config",
                 overrides=[
                     f"eval.output_dir={args.output_dir}",
-                    f"eval.num_workers={1 if agent_factory is not None else args.num_workers}",
+                    f"eval.num_workers={eval_workers}",
                     f"envs.names={env_name}",
                     f"eval.run_id={args.run_id if args.run_id is not None else 'null'}",
                     f"model={args.model}",
                 ]
+                + history_overrides
                 + (
                     [f"eval.num_episodes.{env_name}={args.num_samples}"]
                     if args.num_samples > 0
@@ -1401,7 +1563,12 @@ if __name__ == "__main__":
                     else []
                 ),
             )
-            output_folder = harness_balrog(cfg, agent_factory=agent_factory)
+            output_folder = harness_balrog(
+                cfg,
+                agent_factory=agent_factory,
+                sample_seed=args.sample_seed,
+                anchor_ids=episode_anchor_ids,
+            )
             # Save cfg in output folder
             from omegaconf import OmegaConf
             OmegaConf.save(config=cfg, f=os.path.join(output_folder, "config.yaml"))

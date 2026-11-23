@@ -92,6 +92,53 @@ DEFAULT_PARAMS: Dict[str, float] = {
     # inside the noise band -- the same ruling that made ``min_samples`` exist.
     "discrimination_margin": 0.05,
     "discrimination_z": 1.28,     # one-sided 90%
+    # `process.dead-end` (the balrog/step-based analogue of a spinning policy).
+    # Signal 1 -- `zero_displacement_share`: the episode never left its starting
+    # neighbourhood. CALIBRATED on the 2026-11-11 six-generation A0 round (same
+    # frozen plan), whose per-generation zero_displacement_share was
+    #   gen0 (0.60) gens1-2 (0.70/0.90)   <- dead end
+    #   gens3-4 (0.20/0.10)              <- moving, solved 6/10, 5/10
+    #   gen5   (0.10)                    <- moved but wasted its steps
+    # 0.5 sits between the two clusters with margin on both sides.
+    #
+    # Signal 2 was `obs_repeat_step_share >= 0.35` and it was WRONG IN SIGN
+    # (REMOVED 2026-11-17, docs/20). It counts steps whose action changed nothing
+    # observable, and the state key contains the FACING: a turning step always
+    # changes it, so the spinning generation scored 5.4% while a healthy agent
+    # that keeps trying and failing scored 36-53%. Measured over 31 archived
+    # generations: it fired on 12/12 generations of the BEST arm and 0/8 of the
+    # full arm. The replacement counts CYCLES instead -- the share of episodes
+    # whose steps mostly revisit a (state, action) pair already tried earlier in
+    # the same episode -- which a 4-step rotation hits on every lap (A0 gen8:
+    # 70% of its episodes degenerate) and a genuine attempt never does (A1:
+    # 0-20%).
+    #
+    # 0.40 is calibrated on TWO independent samples: the archived 3-arm round
+    # (A1 max 20%, A0 gen4/gen8 70%, A2 gen9/gen10 60%) and the stage-2 fresh-plan
+    # A1 run (3 generations, exactly 20% each). That is a 2x margin below the
+    # worst dead generation and 2x above the healthy ceiling -- and the
+    # calibration run used data the rule was NOT written on (docs/20 §8).
+    "dead_end_share": 0.5,
+    "dead_end_revisit_share": 0.4,
+    # A single episode counts as cycle-degenerate when this share of its steps
+    # revisit an already-tried (state, action) pair. Owned by the HARNESS
+    # (`domains/balrog/utils.py DEGENERATE_REVISIT_SHARE`) and mirrored here for
+    # the metric display only -- changing it here does NOT change the report.
+    "degenerate_revisit_share": 0.8,
+    # Traced episodes needed before a share claim is decidable (aborted episodes
+    # carry no trace, so the denominator is smaller than the episode count).
+    "behavior_min_episodes": 4,
+    # `process.observability` (2026-11-21). The archived task transcript must
+    # carry at least this many rows PER STEP: a step child writes its own
+    # assistant/tool rows, so one step never lands as one row.
+    #
+    # Measured on three healthy runs (rows / steps_total):
+    #   2.67, 2.02, 2.00 (run #8)  3.00 / 3.00 / 3.00 (run #7)  3.00 / 3.00 / 3.00 (run #6)
+    # A floor of 1.0 therefore has a 2x margin on the healthy side, and the
+    # historical failure it exists to catch (2026-11-08 `balrog_verify_1108a`:
+    # 10 episodes / 98 step children archived as 10 rows, i.e. ~0.1) sits an
+    # order of magnitude BELOW it.
+    "observability_min_rows_per_step": 1.0,
 }
 
 #: Reasons that can appear on a generation the EVALUATOR ACTUALLY SEES.
@@ -143,6 +190,12 @@ def generation_facts(node: Any) -> Dict[str, Any]:
         "harness_rc": meta.get("harness_rc"),
         "invalid_reason": meta.get("invalid_reason"),
         "toolset_report": meta.get("toolset_report"),
+        # The evaluator's own blind prediction for THIS generation, stamped on
+        # the node by the loop before the verdicts are judged. `score` above is
+        # the realized value, so the pair is {prediction, outcome} -- the facts
+        # the digest's blind-vs-actual line and `evaluator_stats` read (the
+        # `calibration.*` keys were retired 2026-11, docs/20 §6).
+        "predicted_score": meta.get("predicted_score"),
         # Grant health of the generation's outer (stamped by the loop from the
         # broker's audit): True = at least one granted path was NOT readable in
         # the workspace, False = every grant verified readable, None = no grant
@@ -153,6 +206,12 @@ def generation_facts(node: Any) -> Dict[str, Any]:
         # tool_calls, path}``. ``None`` = no archive for this generation ->
         # undecidable, never "the session ended normally".
         "stop": None,
+        # Observability of the generation's own trace (stamped by the loop from
+        # the archive + report): how many JSONL rows the evaluator can actually
+        # read, against how many steps the run claims to have taken. None = the
+        # archive or the report is absent -> `process.observability` undecidable.
+        "trajectory_rows": None,
+        "steps_total": None,
     }
 
 
@@ -822,6 +881,92 @@ def _chk_constant_output(facts: Dict[str, Any], p: Dict[str, float]) -> Check:
     return Check(STATE_PRESENT, True, f"one predicted label for {n} sample(s)")
 
 
+def _chk_dead_end(facts: Dict[str, Any], p: Dict[str, float]) -> Check:
+    """The generation spent its step budget going nowhere.
+
+    This is the checker ``process.dead-end`` never had, and its absence was
+    MEASURED: on the 2026-11-11 six-generation round the evaluator raised the
+    key in EVERY generation (6/6) and no generation ever carried a verdict,
+    even after zero-displacement episodes fell from 9/10 to 1/10 -- i.e. the
+    ledger kept charging an unfixable defect while the behaviour had already
+    improved (``verdict_stability`` stayed UNKNOWN, so nothing caught it).
+
+    Two shapes of "going nowhere", both read from the L1 ``behavior`` block:
+
+    * ``zero_displacement_share`` — half the traced episodes visited at most two
+      observable states (they never left their starting neighbourhood);
+    * ``episodes_degenerate_revisit_share`` — half the traced episodes spent 80%
+      of their steps re-trying a ``(state, action)`` pair the same episode had
+      already tried, i.e. it is CYCLING (docs/20 §4.2). Deliberately a cycle
+      detector, not a "wasted steps" counter: the latter was the previous second
+      signal and had an inverted sign (a turn always changes the observable
+      state, so the spinning generation scored 5.4% while the healthy arm scored
+      36-53% — it fired on 12/12 generations of the best arm and 0/8 of the full
+      arm).
+
+    ``UNKNOWN`` without a behaviour block (a report from before L1, or a
+    non-episode domain) or with too few TRACED episodes (aborted episodes carry
+    no trace, so the denominator is smaller than the episode count). The
+    thresholds are calibrated in ``DEFAULT_PARAMS`` against measured generations
+    on TWO independent samples; they are not round numbers picked in advance.
+    """
+    beh = facts["report_summary"].get("behavior")
+    if not isinstance(beh, dict) or not beh:
+        return _unknown("no behavior block (pre-L1 report or a question domain)")
+    n = beh.get("episodes")
+    if not isinstance(n, (int, float)) or isinstance(n, bool):
+        return _unknown("behavior block carries no traced-episode denominator")
+    n = int(n)
+    need = int(p.get("behavior_min_episodes", DEFAULT_PARAMS["behavior_min_episodes"]))
+    if n < need:
+        return _unknown(f"only {n} traced episode(s) (< behavior_min_episodes {need})")
+    zs = beh.get("zero_displacement_share")
+    rs = beh.get("obs_repeat_step_share")
+    vs = beh.get("episodes_degenerate_revisit_share")
+    zs = float(zs) if isinstance(zs, (int, float)) and not isinstance(zs, bool) else None
+    rs = float(rs) if isinstance(rs, (int, float)) and not isinstance(rs, bool) else None
+    vs = float(vs) if isinstance(vs, (int, float)) and not isinstance(vs, bool) else None
+    if zs is None and vs is None:
+        return _unknown("behaviour block carries neither zero_displacement nor "
+                        "degenerate-revisit share (pre-docs/20 report?)")
+    z_limit = float(p.get("dead_end_share", DEFAULT_PARAMS["dead_end_share"]))
+    v_limit = float(p.get("dead_end_revisit_share",
+                         DEFAULT_PARAMS["dead_end_revisit_share"]))
+    # A signal that is ABSENT cannot fire AND cannot be read as "fixed": the
+    # caller aggregates the pair, and None here means "no data", never ABSENT.
+    fired = [name for name, val, limit in (
+        ("zero_displacement", zs, z_limit),
+        ("degenerate_revisit", vs, v_limit)) if val is not None and val >= limit]
+    metric = {
+        "zero_displacement_share": zs,
+        "episodes_degenerate_revisit_share": vs,
+        # REPORT ONLY (never a verdict input since 2026-11-17): the sign is
+        # inverted -- see DEFAULT_PARAMS.
+        "obs_repeat_step_share": rs,
+        "revisit_step_share": beh.get("revisit_step_share"),
+        "traced_episodes": n,
+        "distinct_obs_states_mean": beh.get("distinct_obs_states_mean"),
+    }
+    if fired:
+        detail = (f"dead-end signals {fired} out of "
+                  f"[zero_displacement>={z_limit}, degenerate_revisit>={v_limit}]; "
+                  f"zero_displacement_share={zs}, "
+                  f"episodes_degenerate_revisit_share={vs}, "
+                  f"traced={n}")
+    else:
+        # Boundary teaching in the verdict itself (the key's wording narrowed
+        # at the 2026-11-26 merge): neither signal reached the line, so a
+        # no-progress claim that is really "fresh attempts until the step
+        # budget ran out" belongs to `process.step-exhaustion`, not here.
+        detail = (f"dead-end signals none out of "
+                  f"[zero_displacement>={z_limit}, degenerate_revisit>={v_limit}]; "
+                  f"zero_displacement_share={zs}, "
+                  f"episodes_degenerate_revisit_share={vs}, "
+                  f"traced={n}; if the claim is budget-exhaustion without "
+                  f"cycling, that is `process.step-exhaustion`")
+    return _flag(bool(fired), metric, detail)
+
+
 def _chk_grant_broken(facts: Dict[str, Any], p: Dict[str, float]) -> Check:
     """A granted source path was not readable in the role workspace.
 
@@ -854,6 +999,38 @@ def _chk_grant_broken(facts: Dict[str, Any], p: Dict[str, float]) -> Check:
 # criterion needs paired question ids + ``accuracy_by_ground_truth`` projected
 # into ``report_summary`` (both blind-protocol sensitive -> they must also join
 # ``trajectory._SENSITIVE``).
+def _chk_observability(facts: Dict[str, Any], p: Dict[str, float]) -> Check:
+    """The evaluator could NOT see the generation's own steps.
+
+    This is the defect that blinded the evaluator for a whole round before anyone
+    noticed (2026-11-08: the task agent truncates its transcript at construction,
+    so a multi-step episode kept only its LAST step; 10 episodes / 98 step
+    children archived as 10 rows). The framework-owned mitigation is the parent
+    dropping such a reset, but nothing MEASURED the outcome until now.
+
+    The rule is a ratio against the report's own step count, because a step child
+    writes several rows (its assistant/tool turns), never one:
+    ``rows < steps_total * observability_min_rows_per_step`` -> PRESENT.
+
+    Both facts are stamped by the loop (archive + report are I/O). Missing either
+    is UNKNOWN: a question-domain generation has no `steps_total`, and its
+    per-question transcript cannot be judged by this line.
+    """
+    rows = facts.get("trajectory_rows")
+    steps = facts.get("steps_total")
+    if not isinstance(rows, int) or not isinstance(steps, (int, float)) or steps <= 0:
+        return _unknown("needs the archived row count AND the report's steps_total")
+    floor = float(p.get("observability_min_rows_per_step",
+                        DEFAULT_PARAMS["observability_min_rows_per_step"]))
+    ratio = float(rows) / float(steps)
+    return _flag(ratio < floor, {"rows": int(rows), "steps": int(steps),
+                                 "rows_per_step": ratio, "floor": floor},
+                 f"{rows} rows for {int(steps)} steps ({ratio:.2f}/step, floor {floor:.2f})")
+
+
+
+
+
 _PAIR_CHECKERS: Dict[str, Callable[[Dict[str, Any], Dict[str, Any],
                                     Dict[str, float]], Check]] = {}
 
@@ -862,6 +1039,16 @@ _CHECKERS = {
     "cost.concentration": _chk_cost_concentration,
     "cost.truncation": _chk_cost_truncation,
     "harness.infra": _chk_harness_infra,
+    # process.dead-end: ADOPTED at the 2026-11-26 merge onto the narrowed
+    # key (the episode-layer mechanical evidence for "never backtracked";
+    # outside an episode domain it answers UNKNOWN).
+    "process.dead-end": _chk_dead_end,
+    # process.observability: FROZEN at the 2026-11-26 merge -- the key is
+    # RETIRED in issue_keys.py, so this registration is DEAD CODE (no raise
+    # can ever bind to it); kept pending the archive-layer ruling
+    # (dedicated agent-side key vs harness.trace-thin). Exempted from the
+    # checker-subset-of-live-vocabulary assertion.
+    "process.observability": _chk_observability,
     "delivery.contract-violation": _chk_contract_violation,
     "access.grant-broken": _chk_grant_broken,
     "policy.accept-bias": lambda f, p: _bias(f, p, "accept"),
@@ -900,6 +1087,8 @@ def check(key: object, facts: Dict[str, Any],
         return fn(facts or {}, {**DEFAULT_PARAMS, **(params or {})})
     except Exception as e:  # noqa: BLE001 -- a checker must never break a round
         return _unknown(f"checker error: {type(e).__name__}: {e}")
+
+
 
 
 # ---------------------------------------------------------------------------

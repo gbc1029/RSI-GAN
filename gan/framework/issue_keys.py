@@ -85,8 +85,11 @@ the framework can OBSERVE:
                         the domains by name is more verbose and more honest.
 
 **A domain may legitimately have ZERO domain-specific keys** (``imo_proof`` and
-both ``balrog_*`` today: only cost / process / harness / access / design-surface
-facts exist there). That is a supported outcome, not a gap to fill: the
+``imo_proof`` today: only
+cost / process / harness / access / design-surface facts exist there;
+``balrog_babyai`` / ``balrog_babaisai`` additionally carry
+``process.step-exhaustion`` -- the step budget is an env fact that does not
+exist elsewhere). That is a supported outcome, not a gap to fill: the
 evaluator is told so, and a domain-shaped defect with no key goes to
 ``other.new`` (which is exactly the signal that the vocabulary needs an entry).
 
@@ -216,15 +219,28 @@ ISSUE_KEYS: Dict[str, Tuple[str, str, Tuple[str, ...]]] = {
     "cost.truncation": (OWNER_PLANNER,
                         "budget/tool-call cap exhausted, run cut off mid-work",
                         (SCOPE_ANY,)),
-    # The JUDGEMENT half: "kept trying approaches that could not work". Measured
-    # at the split (docs/20 §6.17): 10 of 35 raises pointed at sessions with NO
-    # consecutive repeated call at all, so the claim is real but not mechanically
-    # decidable -- it has no checker on purpose, and a literal repeat belongs to
-    # `process.repeat-loop` below (never file both).
+    # The NO-PROGRESS half of the process family, narrowed to what its
+    # episode-layer mechanical evidence shows (docs/20 §6.17/§8). The MECHANICAL
+    # evidence for exactly this shape was calibrated on the outer-supernode
+    # line (zero_displacement_share >= 0.5 OR episodes_degenerate_revisit_share
+    # >= 0.4, thresholds fixed on two independent samples; the earlier
+    # obs_repeat_step_share signal had an INVERTED sign and was removed
+    # 2026-11-17) and is ADOPTED here as this key's checker (merged
+    # 2026-11-26) -- registered in gan/framework/issue_checks.py. Outside an
+    # episode domain the checker answers UNKNOWN and the claim stays a
+    # judgement. Two boundaries, neither an alias:
+    #   * a LITERAL repeated TOOL call (session-layer anti-thrash fact) is
+    #     `process.repeat-loop` below -- never file both;
+    #   * fresh attempts that merely exhaust the episode's step budget are
+    #     `process.step-exhaustion` below (different repair: plan/converge vs
+    #     stop spinning).
     "process.dead-end": (OWNER_PLANNER,
-                         "the run kept trying approaches that could not work and "
-                         "never backtracked (a LITERAL repeated call is "
-                         "`process.repeat-loop`)",
+                         "the run kept re-trying the same failing (state, "
+                         "action) region -- cycling or never leaving the "
+                         "start -- instead of changing strategy (a LITERAL "
+                         "repeated TOOL call is `process.repeat-loop`; "
+                         "fresh attempts that merely exhaust the step "
+                         "budget are `process.step-exhaustion`)",
                          (SCOPE_ANY,)),
     # The MECHANICAL half, split out rather than narrowing the key above (a
     # narrowed meaning would retroactively re-judge historical raises): the
@@ -267,6 +283,24 @@ ISSUE_KEYS: Dict[str, Tuple[str, str, Tuple[str, ...]]] = {
                             "the trajectory does not contain",
                             (SCOPE_ANY,)),
 
+    # The EPISODE mirror shape (adopted from outer-supernode at the
+    # 2026-11-26 merge): not re-trying (`dead-end`) but reaching NEW states
+    # every step and still running the whole step budget out (measured:
+    # putnext episodes that need 9-15 optimal steps burned 128). Distinct
+    # defect, distinct repair. NO issue-channel checker, DELIBERATELY:
+    # measured over 117 archived generations in 28 run/arms the
+    # generation-level share of step-exhausted episodes has a median of 0.40
+    # in EVERY arm (A0 0.66 vs A2 0.42, heavy overlap; family-skewed putnext
+    # 84% / goto 20%) -- a fixed-root pair test would be a coin flip and
+    # would poison `verdict_stability`; the PER-INSTANCE predicate lives in
+    # the challenge channel (domains/balrog/challenge_adjudication.py).
+    # Scoped to the two runnable episode domains: the step budget is an env
+    # fact; elsewhere the nearest claims are `cost.truncation` (a framework
+    # cap) / `delivery.incomplete`.
+    "process.step-exhaustion": (OWNER_PLANNER,
+                               "spent the whole step budget without finishing "
+                               "the task",
+                               (_d("balrog_babyai"), _d("balrog_babaisai"))),
     # -- task decision quality ---------------------------------------------
     # accept/reject is ONE domain's label vocabulary (paper_review). "Always
     # says model_a" (search_arena) is a POSITION bias, not leniency, and the

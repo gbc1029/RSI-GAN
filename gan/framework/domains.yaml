@@ -241,15 +241,309 @@ domains:
       gpu: none
       read_only_assets: [domains/imo]
 
+  # Balrog game domains. ONE harness launch is not "one session per question":
+  # it runs (#tasks in domains/balrog/config/config.yaml) episodes per
+  # ``--num-samples`` unit and EVERY STEP is a separate sandboxed agent session
+  # with its own LLM call chain. The per-question wall/call defaults therefore
+  # cannot express the real load, so both budgets are declared PER
+  # ``--num-samples`` UNIT (all tasks' episodes at that episode count):
+  #   * harness_timeout_per_sample_s -> task_execution.harness_total_timeout
+  #   * task_llm_calls_per_sample    -> task_execution.task_llm_call_budget
+  # (the task proxy token is a HARD cap: exhausting it kills the step child,
+  # the harness exits non-zero and -- for the two sandboxed balrog domains -- no
+  # report is written at all, i.e. a null score that looks like bad play).
+  # Task counts / episode lengths below are MEASURED (2026-11-03), not guessed:
+  # `len(cfg.tasks.<env>_tasks)` and `EnvWrapper.max_steps` after reset.
   balrog_babyai:
-    harness_timeout_s: 3600
+    # 5 tasks; BabyAI-MixedTrainLocal samples a sub-task per episode and its
+    # max_steps is 64 (goto/pickup) or 128 (open/putnext/pick_up_seq_go_to) --
+    # the 64/128 split was re-measured on full-length rounds 2026-11-10, where
+    # `open` ran to the 128 cap in BOTH arms (the earlier note claimed 64 for
+    # open; the budgets below already assumed the worst case, so nothing
+    # functional changes). Worst case:
+    # 5 x 128 steps x 20s = 12800s per unit; 5 x 128 x 4 calls = 2560 calls.
+    harness_timeout_per_sample_s: 12800
+    task_llm_calls_per_sample: 2560
+    # PARALLEL EPISODES (P2-16). Every ENV STEP is its own sandboxed child, so
+    # this is a namespace-tree budget, not a thread count: babyai is 5 tasks x
+    # <=128 steps, measured at ~10s/step. The value crosses as
+    # `domains.harness --episode_workers` and the harness takes
+    # min(that, --num_workers); a domain that declares NOTHING stays at 1.
+    #
+    # 2 -> 3 is the MEASURED round the old comment asked for (2026-11-12 probe,
+    # 3 arms x 3 workers = 9 concurrent episodes on this host, 10 minutes):
+    # steady-state ~16 task calls/min PER ARM versus 10.9/min at 2 workers in a
+    # single-arm round => ~1.45x, and three arms in parallel do NOT slow each
+    # other down (all three sat at 15.8-16.0/min). Memory held: peak RSS ~4.5 GB
+    # against ~7 GB total (min free 3.9 GB), no OOM, no sandbox/child errors, and
+    # a clean teardown (0 leftover bwrap / task_worker). The binding constraint is
+    # MEMORY, not the 32 cores: do not raise this and the arm count together
+    # (3 arms x 4 workers would put ~6 GB of step children on a 7 GB box).
+    harness_episode_workers: 3
+    # Aborted-round guard -- see the generic `balrog` family below. REPEATED
+    # here on purpose: resolve_domain picks the LONGEST prefix only, so a
+    # concrete family never inherits the generic one's keys.
+    max_aborted_ratio: 0.25
+    # CROSS-STEP MEMORY (方案 a): 16 messages = the last 8 steps, the upstream
+    # default. Measured prompt cost on this domain: +~1.1KB / +275 tokens per
+    # step (+14% on the 2032-char step prompt).
+    history_messages: 16
+    history_max_chars: 4000
+    # EPISODE PLAN (the balrog analogue of paper_review's question sampling):
+    # a balrog "question" is one EPISODE, so the anchor core is a frozen list of
+    # (task, episode seed) pairs -- `<task>#<seed>` in ckpt/sample_seed.json --
+    # drawn by task_execution.ensure_sampling_seed from THIS list. The balrog
+    # harness refuses a plan whose task is absent from
+    # domains/balrog/config/config.yaml (fail-closed: the two lists must not
+    # drift silently). ``anchor_episodes_per_task: auto`` = min(n, max(1, n//2))
+    # -- the paper_review "half the budget stays paired" rule with a floor of
+    # one; 0 disables the plan and restores the historical random seeds.
+    episode_tasks:
+      - "BabyAI-MixedTrainLocal-v0/goto"
+      - "BabyAI-MixedTrainLocal-v0/pickup"
+      - "BabyAI-MixedTrainLocal-v0/open"
+      - "BabyAI-MixedTrainLocal-v0/putnext"
+      - "BabyAI-MixedTrainLocal-v0/pick_up_seq_go_to"
+    anchor_episodes_per_task: auto
+    # FIXED-ROOT EVALUATION (第三层：docs/14 §5.5 的 episode 版). 一个 question =
+    # 一个 episode，所以"固定评估题集"= 一份冻结的 (task, seed) 列表：
+    # `eval_episodes_per_task` 个 episode / task，用 `EVAL_KIND` 从 run base seed
+    # 派生，跨 outer / 跨 supernode 完全相同 ⇒ sibling 可比。落地在
+    # ckpt/sample_seed.json 的 `eval_episode_ids`，由 root 侧 broker 在
+    # `eval_outer*` scope 里当作 anchor 列表下发（plan_episodes 先填 anchor，
+    # 所以整轮没有轮换槽）；结果写 benchmark.val_mean（不覆盖主线 mean）。
+    # 代价：每轮评估 = 5 task x N episode x (≤128 step)。N=1 已经是一个完整
+    # 生成的数量级 ⇒ 默认 1，要更细就抬 loop.yaml eval.episodes_per_task 或这里。
+    eval_episodes_per_task: 1
+    # OUTPUT CONTRACT (P1-9). A balrog prediction is ONE environment action per
+    # step, so the requirement is expressed structurally instead of falling back
+    # to the universal "return your final answer" sentence: the labelled
+    # vocabulary below is `language_action_space`
+    # (`domains/balrog/environments/babyai_text/clean_lang_wrapper.py:4`), and
+    # `contract_ok` then means "every step produced a legal action" -- which is
+    # what makes `issue_checks.design.contract-format` decidable for this domain.
+    # The offline guard test asserts this list matches the env's own vocabulary.
+    output_contract:
+      kind: action
+      allowed_labels:
+        - "turn left"
+        - "turn right"
+        - "go forward"
+        - "pick up"
+        - "drop"
+        - "toggle"
+      # ACTION CLASSES (docs/20 §4.1). A PARTITION of ``allowed_labels``, declared
+      # here because it is the same domain knowledge as the vocabulary itself --
+      # the framework derives ``behavior.action_class_shares`` from it and never
+      # hard-codes an action name. Purely EVIDENCE for the evaluator/planner ("is
+      # the agent moving, turning, or actually manipulating objects?"); no
+      # checker consumes it.
+      #
+      # The partition is what makes "stuck" diagnosable: blocked ``go forward``
+      # (turning is in its own class, so a turn can never be a blocked step) and
+      # failed ``pick up``/``toggle``/``drop`` are DIFFERENT defects with
+      # different fixes, and the aggregate "wasted steps" number cannot tell
+      # them apart (measured: the healthy arm wastes MORE steps than the spinning
+      # one, because trying things is what produces failures).
+      action_classes:
+        turn: ["turn left", "turn right"]
+        forward: ["go forward"]
+        interact: ["pick up", "drop", "toggle"]
+      # DEFECT LINES (docs/21 §3.3): the PER-EPISODE thresholds that decide
+      # "this episode shows defect X". Declared ONCE here and read by EVERY
+      # consumer (`gan/framework/defect_lines.py`): the ordinary-issue checker
+      # aggregates them into a generation-level share, and the challenge
+      # adjudicator applies them to one named episode. Two copies of these
+      # numbers is how the same defect ends up judged two different ways.
+      #
+      # cycle_degenerate_revisit_share -- docs/20 §4.2: the share of steps that
+      #   re-try an already-tried (state, action) pair. A 4-step rotation hits
+      #   it on every lap (measured: 0.90-0.98 on the spinning generation) while
+      #   a healthy agent that keeps trying and failing sits at 0.47-0.65.
+      #   NOT expressible as a `turn` share: A0 gen1 turned 62.7% and still
+      #   solved 6/10.
+      # blocked_forward_share -- a fifth of the steps are a `go forward` that
+      #   changed nothing. Measured healthy ceiling ~0.35 of the no-progress
+      #   steps, so 0.40 bounds the shape where the agent only pushes walls.
+      # no_interaction_max_steps -- 0 means "any interaction attempt passes";
+      #   the defect is "this episode never tried to manipulate anything".
+      defect_lines:
+        cycle_degenerate_revisit_share: 0.80
+        blocked_forward_share: 0.40
+        no_interaction_max_steps: 0
+    # CHALLENGE SPACE (docs/21 §4 / §6-B): the generator parameters a challenge
+    # instance may be drawn from, plus the per-family difficulty band that makes
+    # a same-family instance COMPARABLE to the episode the parent played.
+    #
+    # `num_dists` is declared here so the band is measured under the SAME
+    # generator the run uses; `domains/balrog/challenge_space.py` refuses to
+    # materialize when this disagrees with the domain config's own value
+    # (fail-closed drift check, same style as `episode_tasks`).
+    #
+    # The band numbers are MEASURED, not guessed (2026-11-19,
+    # `scripts/local/probe_challenge_space.py 24`: 24 challenge seeds per
+    # family, `optimal_steps` = length of BabyAIBot's rollout, 0.00-0.04 s each,
+    # all 24 solved in every family):
+    #
+    #   family                  min  p10  p50  p90  max   admissibility
+    #   goto                      1    2    5    7    8   floor 4 -> [4, 7]
+    #   pickup                    3    4    5    8   10   [4, 8]
+    #   open                      7   12   16   19   24   [12, 19]
+    #   putnext                   6    7   12   15   16   [7, 15]
+    #   pick_up_seq_go_to         6    9   13   16   17   [9, 16]
+    #
+    # `min_optimal_steps: 4` is the floor from docs/21 §11 (an instance the
+    # optimal policy solves in 1-3 steps is not a question). It deliberately
+    # RAISES goto's low end above its own p10: goto's p10 is 2, i.e. a tenth of
+    # the family is near-trivial, and a challenge must not be trivial. The
+    # effective band is therefore `[max(min_optimal_steps, p10), p90]`, computed
+    # in ONE place (`challenge_space.validate_episode`).
+    #
+    # A family ABSENT from `params` has no measured band, i.e. it cannot host a
+    # challenge yet -- the A-layer validator reports that by name instead of
+    # inventing a band. A domain with no `challenge_space` at all (babaisai
+    # today) is in the same state: challenges are not available there.
+    challenge_space:
+      num_dists: 0
+      # A-layer: how many seeds one materialization may inspect before it gives
+      # up. 32 > 24 measured seeds, so a 24-seed sample is fully explorable and
+      # a refusal means "the band really has no admissible pair here".
+      max_attempts: 32
+      params:
+        "BabyAI-MixedTrainLocal-v0/goto":
+          min_optimal_steps: 4
+          optimal_steps_p10: 2
+          optimal_steps_p90: 7
+        "BabyAI-MixedTrainLocal-v0/pickup":
+          min_optimal_steps: 4
+          optimal_steps_p10: 4
+          optimal_steps_p90: 8
+        "BabyAI-MixedTrainLocal-v0/open":
+          min_optimal_steps: 4
+          optimal_steps_p10: 12
+          optimal_steps_p90: 19
+        "BabyAI-MixedTrainLocal-v0/putnext":
+          min_optimal_steps: 4
+          optimal_steps_p10: 7
+          optimal_steps_p90: 15
+        "BabyAI-MixedTrainLocal-v0/pick_up_seq_go_to":
+          min_optimal_steps: 4
+          optimal_steps_p10: 9
+          optimal_steps_p90: 16
     task_brief: >-
       Play the BabyAI navigation environment. At each step, inspect the mission
       and observation and respond with exactly one valid environment action.
 
   balrog_babaisai:
     question_timeout_s: 600
-    harness_timeout_s: 7200
+    # 40 tasks (config.yaml babaisai_tasks) x 100 steps (baba env max_steps).
+    # That is 4000 agent sessions PER unit: 40 x 100 x 10s = 40000s (~11h) and
+    # 40 x 100 x 4 = 16000 calls. This is genuinely expensive -- an operator who
+    # wants a cheaper generation must trim babaisai_tasks or pin
+    # eval.max_steps_per_episode for the run (neither is silently changed here).
+    harness_timeout_per_sample_s: 40000
+    task_llm_calls_per_sample: 16000
+    # PARALLEL EPISODES (P2-16): stays at ONE. babaisai is 40 tasks x 100 steps
+    # per unit (~4000 step children), so the pressure is already an order of
+    # magnitude above babyai; raising this needs a measured round first (see
+    # README "成本"), not an optimistic guess.
+    harness_episode_workers: 1
+    # Aborted-round guard -- see the generic `balrog` family (repeated because
+    # this family SHADOWS it: longest-prefix resolution only).
+    max_aborted_ratio: 0.25
+    # CROSS-STEP MEMORY (方案 a): ON at the same depth as babyai (16 messages =
+    # the last 8 steps). The babyai A/B this key was waiting for is DONE
+    # (2026-11-10, `scripts/local/run_full_arm.sh`, both arms on the SAME frozen
+    # 5-episode eval plan): 1/5 solved vs 0/5 for the OFF arm, and the decisive
+    # difference was qualitative -- the window used toggle/pickup (75 of 397
+    # steps) while the OFF arm used NO interaction action AT ALL in 384 steps
+    # (only turn-left/turn-right/go-forward, ~1/3 each). baba is the same env
+    # family and the same agent, so the mechanism ("am I already facing / have I
+    # already toggled this") transfers; `history_max_chars` keeps the cost of
+    # long baba observations bounded (4000 chars, oldest steps dropped first).
+    # 0 disables the window and restores the byte-identical pre-window prompt.
+    history_messages: 16
+    history_max_chars: 4000
+    # Episode plan -- see balrog_babyai above. 40 tasks (config.yaml
+    # babaisai_tasks), so at num_samples=2 this freezes 40 anchor episodes and
+    # rotates 40 per generation.
+    episode_tasks:
+      - "env/make_win-distr_obj_rule"
+      - "env/goto_win-distr_obj_rule"
+      - "env/goto_win"
+      - "env/goto_win-distr_obj"
+      - "env/goto_win-distr_rule"
+      - "env/goto_win-distr_obj-irrelevant_rule"
+      - "env/make_win-distr_obj"
+      - "env/make_win-distr_rule"
+      - "env/make_win"
+      - "env/make_win-distr_obj-irrelevant_rule"
+      - "env/two_room-goto_win"
+      - "env/two_room-goto_win-distr_obj_rule"
+      - "env/two_room-goto_win-distr_rule"
+      - "env/two_room-goto_win-distr_obj"
+      - "env/two_room-goto_win-distr_obj-irrelevant_rule"
+      - "env/two_room-goto_win-distr_win_rule"
+      - "env/two_room-break_stop-goto_win-distr_obj_rule"
+      - "env/two_room-break_stop-goto_win-distr_obj"
+      - "env/two_room-break_stop-goto_win-distr_rule"
+      - "env/two_room-break_stop-goto_win-distr_obj-irrelevant_rule"
+      - "env/two_room-break_stop-goto_win"
+      - "env/two_room-maybe_break_stop-goto_win-distr_obj_rule"
+      - "env/two_room-maybe_break_stop-goto_win"
+      - "env/two_room-maybe_break_stop-goto_win-distr_obj"
+      - "env/two_room-maybe_break_stop-goto_win-distr_rule"
+      - "env/two_room-maybe_break_stop-goto_win-distr_obj-irrelevant_rule"
+      - "env/two_room-make_win-distr_obj_rule"
+      - "env/two_room-make_win-distr_rule"
+      - "env/two_room-make_win"
+      - "env/two_room-make_win-distr_obj-irrelevant_rule"
+      - "env/two_room-make_win-distr_obj"
+      - "env/two_room-make_win-distr_win_rule"
+      - "env/two_room-break_stop-make_win-distr_obj_rule"
+      - "env/two_room-break_stop-make_win-distr_rule"
+      - "env/two_room-break_stop-make_win"
+      - "env/two_room-break_stop-make_win-distr_obj-irrelevant_rule"
+      - "env/two_room-break_stop-make_win-distr_obj"
+      - "env/two_room-make_you"
+      - "env/two_room-make_you-make_win"
+      - "env/two_room-make_wall_win"
+    anchor_episodes_per_task: auto
+    # 固定根评估：见 balrog_babyai 上方。40 tasks x N episodes x 100 steps，N=1 已
+    # = 4000 步 / 轮（比 babyai 贵一个量级），所以默认 1 且只在
+    # outer_select.enabled 时才会跑；运营者要更大评估集请显式抬这里或
+    # loop.yaml eval.episodes_per_task。
+    eval_episodes_per_task: 1
+    # OUTPUT CONTRACT (P1-9): see balrog_babyai above. Vocabulary =
+    # `BABAISAI_ACTION_SPACE` (`domains/balrog/environments/babaisai/base.py:9`,
+    # `[a.name for a in baba.grid.BabaIsYouEnv.Actions]`, measured
+    # 2026-11-05: idle/up/right/down/left).
+    output_contract:
+      kind: action
+      allowed_labels:
+        - "idle"
+        - "up"
+        - "right"
+        - "down"
+        - "left"
+      # ACTION CLASSES (docs/20 §4.1): Baba Is AI has NO "turn" action -- the
+      # four directions are ABSOLUTE moves and pushing a block IS walking into
+      # it, so there is no interact class either. Deliberately NOT unified with
+      # babyai's turn/forward/interact: forcing ``up`` into a ``forward`` bucket
+      # would make the reported shares lie (up is not facing-relative), and an
+      # always-zero ``interact`` share reads as "the agent never manipulates",
+      # which is false. These numbers are evidence only, so a per-domain naming
+      # costs nothing (decision D4, docs/20 §9).
+      action_classes:
+        move: ["up", "down", "left", "right"]
+        idle: ["idle"]
+      # DEFECT LINES (docs/21 §3.3): only the domain-neutral cycle line applies.
+      # ``blocked_forward_share`` is deliberately ABSENT -- Baba Is AI has no
+      # facing-relative forward action, so "pushing a wall" cannot be told apart
+      # from "walking into a block on purpose" by action name. Absence means "not
+      # declared" (the consumer keeps its own default), never 0.
+      defect_lines:
+        cycle_degenerate_revisit_share: 0.80
     task_brief: >-
       Play the Baba Is AI puzzle environment. At each step, inspect the active
       rules and object positions and respond with exactly one valid action.
@@ -258,6 +552,30 @@ domains:
 families:
   balrog:
     score_key: average_progress
+    # CROSS-STEP MEMORY (方案 a, 2026-11-10). Upstream kept the last
+    # ``agent.max_text_history`` MESSAGES in the LLM conversation; a step child
+    # here is a fresh process, so ``Evaluator._play_episode`` re-renders that
+    # window into every step's payload (key ``history``). Unit = messages (one
+    # step = observation + action = 2), so 16 = the last 8 steps.
+    # ``history_messages: 0`` turns the window OFF and makes the prompt
+    # byte-identical to the pre-window behaviour (the A/B switch).
+    # ``history_max_chars`` caps the rendered block; oldest steps drop first.
+    history_messages: 16
+    history_max_chars: 4000
+    # ABORTED-ROUND GUARD (P2-16b). An aborted episode is scored 0.0 (a played
+    # and lost episode), so an infrastructure failure that kills part of the
+    # round silently depresses the mean. Above this share of the played episodes,
+    # ``task_runner`` VOIDS the score (score: null + ``task_round_degraded``
+    # event + ``invalid_reason``) instead of letting the lineage record a
+    # fabricated result. The report stays on disk for forensics. Undeclared =
+    # off, which is why every question domain is unaffected.
+    max_aborted_ratio: 0.25
+    # REPORT SCALE (P1-7): the balrog harness reports `average_progress` as a
+    # 0-100 PERCENTAGE while every other domain scores 0-1. This is DECLARED here
+    # (inherited by every balrog domain) instead of being hard-coded as a domain
+    # SET inside `task_execution.extract_score`, which silently left any domain
+    # added later on the wrong scale.
+    score_divisor: 100
     ensembled: false
     stagedeval_samples: 1
     stagedeval_frac: 0.1            # default for babyai; minihack overrides below
@@ -268,9 +586,33 @@ families:
       gpu: none
       read_only_assets: []
   balrog_minihack:
+    # NOT WIRED (P1-8): the upstream config declares minihack tasks and the
+    # harness argparse still accepts the name, but there is no entry in
+    # `domains/harness.py:_SANDBOXED_BALROG_MODULES`, no per-domain section below,
+    # and no installer path. `task_execution.domain_runnable_error` REFUSES the
+    # driver run until all three exist; wiring it needs NLE (C extension + ~2GB
+    # game data) first.
+    # NOTE: resolution picks the LONGEST matching prefix ONLY, so this family
+    # SHADOWS `balrog` -- every key the generic family carries must be repeated
+    # here (score_key/score_divisor were silently missing before 2026-11-05).
+    score_key: average_progress
+    score_divisor: 100
     stagedeval_frac: 0.2
     # resolve_domain selects only the longest family prefix, so repeat the
     # balrog sandbox contract for this more-specific family.
+    sandbox:
+      enabled: true
+      disabled_reason: null
+      network: none
+      gpu: none
+      read_only_assets: []
+  balrog_nle:
+    # NOT WIRED (P1-8) -- same reason as balrog_minihack. Declared explicitly so
+    # "which balrog domains exist and which are usable" has ONE answer in the
+    # registry (it previously fell through to the plain `balrog` family and
+    # looked supported). Keys repeated for the same shadowing reason.
+    score_key: average_progress
+    score_divisor: 100
     sandbox:
       enabled: true
       disabled_reason: null

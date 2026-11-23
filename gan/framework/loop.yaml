@@ -77,19 +77,22 @@ loop:
                                    # QUESTION_TIMEOUT via GAN_QUESTION_TIMEOUT_S; consumers:
                                    # task_runner env + harness-total scaling). domains.yaml
                                    # overrides per domain.
-  role_inactivity_timeout_s: 900  # CM-03 L2-01 + docs/19 §12.57 (P): seat-call
+  role_inactivity_timeout_s: 1200 # CM-03 L2-01 + docs/19 §12.57 (P): seat-call
                                    # INACTIVITY watchdog (role_process). It measures the
                                    # FRAME gap: the parent touches it on every child frame,
                                    # and the child frames each LLM call (its llm_call
-                                   # sidecar row + the output row) and each tool call — so
-                                   # the longest legitimate frame-free stretch is ONE call
-                                   # (llm_client_timeout_s=600 / tool_call_timeout_s=600),
-                                   # never two. gan/build.py DERIVES this default as
-                                   # max(600,600)+300 and REFUSES a configured value below
-                                   # that bound. A kill logs last_frame (the frame type it
-                                   # last saw) and converges as planner_failed/
-                                   # evaluator_failed; deliberately NOT a CM latch signal
-                                   # (load-in-budget removed the CM hang path).
+                                   # sidecar row + the output row, written AFTER the whole
+                                   # retry sequence) and each tool call — so the longest
+                                   # legitimate frame-free stretch is ONE call INCLUDING
+                                   # its retries: agent/llm.py retry budget (300s) + one
+                                   # attempt budget (600s). gan/build.py DERIVES this
+                                   # default as retry + max(llm, tool) + margin
+                                   # = 300+max(600,600)+300 = 1200 and REFUSES a
+                                   # configured value below that bound. A kill logs
+                                   # last_frame (the frame type it last saw) and converges
+                                   # as planner_failed/evaluator_failed; deliberately NOT
+                                   # a CM latch signal (load-in-budget removed the CM hang
+                                   # path).
   trajectory_expose_reasoning: true
                                    # trajectories ONLY (read_trajectory, role="task");
                                    # role sessions (read_session_trajectory, incl. its
@@ -236,14 +239,87 @@ issues:
                                 # ABSENT，夹在中间 -> UNKNOWN（灰区不硬判）。见 docs/20 §6.21。
     # 注：曾有的 `acc_tol`（policy.overcorrection 的配对判据容差）已随判据一并删除，
     # 见 docs/20 §6.15 —— 那个键现在没有 checker，只由 evaluator 判断。
+    # process.dead-end（episode 域）：两个信号任一命中即 PRESENT。
+    # 信号一 没离开原地：有轨迹的局里 >= 一半只访问过 <=2 个可观察状态。
+    dead_end_share: 0.5
+    # 信号二 绕圈子（2026-11-17 取代旧的 dead_end_repeat_share=0.35，docs/20）:
+    # "本局 80% 的步都在重复已试过的 (状态,动作) 对" 的局占比 >= 0.4。
+    # 旧信号方向是反的（状态含朝向，转向必然改变状态 ⇒ 转圈的人当年只有 5.4%，
+    # 而健康臂 36-53%，12/12 打在最好的臂上）。0.4 由**两份独立样本**定：
+    #   归档三臂（A1 最高 20%；A0 gen4/gen8 = 70%；A2 gen9/gen10 = 60%）
+    #   阶段 2 全新题集的 A1 三代（各 20%）—— 这一跑没有参与写规则。
+    dead_end_revisit_share: 0.4
+    # 单局退化线：已下沉到 domains.yaml 的 output_contract.defect_lines
+    # （gan/framework/defect_lines.py 是唯一读者）。此处保留一份只为显示，
+    # 一致性由 scripts/local/test_challenge_adjudication.py 断言；漂移则
+    # report 的 behavior.defect_line_drift 会显式报警（docs/21 §3.3）。
+    degenerate_revisit_share: 0.8   # 单局退化线（实测在 harness 侧；此处仅供显示）
+    behavior_min_episodes: 4        # 少于这个数的有轨迹局 ⇒ 判不了（UNKNOWN）
+
+# ---------------------------------------------------------------------------
+# CHALLENGE（出题式对抗，docs/21）—— 默认关闭。
+#
+# 设计：evaluator 不再只"判卷"，还可以为该代报告的缺陷出一道**同族新题**
+# （L1：模型只给 (defect_class, family)，实例由环境生成器采样，见
+# domains/balrog/challenge_space.py）；题目在**蒙眼期**锁定，planner 只能看到
+# train 实例、看不到 eval 实例；真值由**机械 adjudicator** 出（零 LLM），
+# 见 domains/balrog/challenge_adjudication.py。
+#
+# enabled: false 时整条链路不可达 —— 阶段 0 的硬门就是"默认关闭时报告逐字段
+# 不变"（与阶段 4 的 6 代真报告 diff 为空）。
+# ---------------------------------------------------------------------------
+challenge:
+  enabled: false               # 阶段 1 打开；关 = 零行为影响（硬门）
+  max_k: 2                     # 每代最多几道题（占旋转位；预算见下）
+  # 批次预算：train 批 = anchor 5 + challenge <= max_k + 随机 >= 1 = num_samples。
+  # 启动时 fail-closed 校验，违反即拒绝启动而不是静默截断（docs/21 §4.1）。
+  random_min: 1
+  # challenge_val（eval 批）只做泛化确认，单独成列：绝不进 val_mean、
+  # 不参与选父、不参与 stagnation。
+  eval_max_per_challenge: 1
+  # 结算用：修复判据 D3 的进度容差（0 = 同族同档下"不许降"）。
+  progression_tol: 0.0
+  # 两阶段激活（沿用 IMO 纪律）：settled 样本数达到 min_supported 且
+  # determinate_rate >= min_determinate_rate 才认为证据够（历史口径，仍记录）。
+  #
+  # ---- docs/21 §16：真正接进 fitness 的路径（2026-11-21）-------------------
+  # 三项里只接**第一项**，而且不作为独立权重轴：
+  #   claim_accuracy（= 旧 precision_smoothed，"我声称的缺陷真的存在吗"）
+  #   通过 blend_verdict_stability **混入 verdict_stability**，写入
+  #   evaluator_stats.verdict_stability_effective；fitness_e 优先读它。
+  # 不接的两项（决定，不是遗漏）：
+  #   actionability —— 分母是 planner 的响应，记在 evaluator 头上会奖励"挑好修的题"；
+  #   calibration   —— F_e 已经用 w1=0.6 读 calibration_error，同一潜在变量的第二份钱。
+  # 退火而非开关：w = weight_max * n/(n+shrink_n0)。n=4→0.029、n=30→0.075、
+  # n=100→0.091。样本不足时该值**逐位等于**未混合的 verdict_stability，
+  # 所以关闭 challenge 的运行与 §16 之前的运行 fitness 完全一致。
+  metrics:
+    diagnose: true             # 每 outer 把指标写进 supernode（观测，零行为影响）
+    min_supported: 30          # 旧门槛，只用于 fitness_legacy 审计列
+    min_determinate_rate: 0.8
+    fitness:
+      weight_max: 0.10         # claim_accuracy 对 verdict_stability 的权重上限
+      shrink_n0: 10            # 贝叶斯收缩尺度：w = weight_max * n/(n+n0)
+      min_outer: 3             # settled 题来自的**独立 outer** 少于此 → w=0
+      determinate_min: 0.8     # determinate_rate 低于此 → w=0
+    weights:                   # 旧三项权重：仅 fitness_legacy 审计列使用，不进 fitness
+      precision: 0.10
+      actionability: 0.05
+      calibration: 0.05
 
 eval:
   eval_base: eval_base          # 固定 root ref（初始 = initial task commit）
-  eval_samples: 1               # 每个 supernode 入档评估次数（docs/14 允许 2–3；
-                                # 1 = 显著性运行的成本取舍：固定 root 评估是每臂最大开销项，
-                                # 而消融显著性看的是主线最后一代分数、不用档案 fitness。
-                                # 代价：单轮评估使 benchmark.val_std 恒为 0 → F_p 的
-                                # -beta*z_std 退化为中性（方差项不生效），需在论文声明
+  # 每个 supernode 入档评估次数（docs/14 允许 2–3）。
+  #
+  # 2026-11-21 定回 **1**，理由从"纯成本"变成了结构性的：
+  # 外层选父的开关是 `len(archive.reference) >= mome.cold_start_min(3)`，也就是说
+  # **前 3 个 outer 根本不会触发选父**（第 1 个 outer 时参考集只有 0 个 supernode）。
+  # 短跑（outer < 4）里 `val_mean/val_std` 不参与任何决策，第二轮评估买不到东西。
+  # 真要跑 ≥4 个 outer 的选父实验，再改成 2（那时 `val_std` 才有人读，否则
+  # F_p 的 `-beta*z_std` 恒中性，等于没实现）。
+  # 代价关系：episode 域每多一轮评估 = 每 outer 多 5 局；`driver._launch_budget`
+  # 的口径是 inner + eval_samples + challenge 轮。
+  eval_samples: 1
   # 评测题集（docs/14 §5.5 修订）：评估不再"每轮换一套题"，而是在一个 run 内
   # 固定不变。eval.subset 指向 held-out val 子集，eval.anchor_k 是其中的锚点题数，
   # 由 ckpt/sample_seed.json 的 eval_anchor_ids 落地（每个 run 只抽一次，跨 outer
@@ -261,6 +337,14 @@ eval:
   anchor_k: 30                  # 0 = 不做固定锚点评估；建议 >= 20 才有区分度；
                                 # 必须 <= --num_samples（driver 启动 fail-fast，
                                 # 否则 broker 钉值会静默截断评估集）
+  # episode 域（balrog）的固定根评估尺寸：每个 task 固定跑 N 个 episode（第三层
+  # 采样，EVAL_KIND，冻结在 ckpt/sample_seed.json 的 eval_episode_ids）。
+  # 三态（同 eval.subset 的写法）：
+  #   null（默认）= 继承 domains.yaml 各域的 eval_episodes_per_task；
+  #   0           = 显式关闭 episode 固定评估（即使域声明了）；
+  #   >0          = 显式覆盖（不受 --num_samples 约束：episode 列表不会被重切，
+  #                 但 driver 会把评估开销计入每 outer 的 harness 预算）。
+  episodes_per_task: null
   eval_timeout_s: 1800          # 评估批次墙钟预算（轮次之间检查；0 = 不限）
 
 # ---------------------------------------------------------------------------
