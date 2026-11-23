@@ -61,7 +61,7 @@ A closed vocabulary is only useful to the agent that must pick from it, so the
 key set is partitioned by DOMAIN, not handed over as one flat list. The reason
 is measured, not aesthetic: on a polyglot-only corpus (79 runs / 243 issues) the
 two most-misused keys were ``policy.accept-bias`` (22 raises) and
-``design.contract-format`` (29 raises) -- both make a claim whose FACT does not
+``design.contract-format`` (29 raises, later MERGED away -- docs/20 §6.19) -- both make a claim whose FACT does not
 exist outside a label-valued domain (polyglot declares no ``output_contract``, so
 ``contract_ok`` is ``None`` and ``label_distribution`` is ``None``). The
 evaluator, given only bare key NAMES and no per-domain filter, filed every
@@ -169,9 +169,6 @@ ISSUE_KEYS: Dict[str, Tuple[str, str, Tuple[str, ...]]] = {
                             "until the anti-thrash breaker ended the session",
                             (SCOPE_ANY,)),
 
-    "process.observability": (OWNER_FRAMEWORK,
-                              "evaluator cannot see the task's turns/tool calls",
-                              (SCOPE_ANY,)),
     # -- task decision quality ---------------------------------------------
     # accept/reject is ONE domain's label vocabulary (paper_review). "Always
     # says model_a" (search_arena) is a POSITION bias, not leniency, and the
@@ -222,25 +219,23 @@ ISSUE_KEYS: Dict[str, Tuple[str, str, Tuple[str, ...]]] = {
     "design.prompt-ineffective": (OWNER_PLANNER,
                                   "prompt/knowledge edit produced no behaviour change",
                                   (SCOPE_ANY,)),
-    # The DEFECT CLASS is general ("the answer is not in the declared output
-    # form"), but the only fact that decides it is ``contract_ok``, which
-    # exists exactly where a domain declares a LABEL contract. Listing the four
-    # such domains by name (instead of a "label" class tag) keeps a future
-    # label domain from inheriting a key whose fact it may not produce; the
-    # patch-delivery domain gets its own key below.
-    "design.contract-format": (OWNER_PLANNER,
-                               "output contract violated (prose instead of the label)",
-                               (_d("paper_review"), _d("search_arena"),
-                                _d("imo_grading"), _d("imo_proof_grading"))),
-    # The patch-delivery domain spells the same defect differently: its
-    # deliverable is a workspace diff, so "the answer is not the required
-    # artifact form" has no label to point at. Giving it its own key is what
-    # lets ``design.contract-format`` be domain-listed without leaving the
-    # polyglot traffic (29/187 measured raises) with nowhere to go.
+    # UNIVERSAL: every registered domain DECLARES an ``output_contract`` (4 label,
+    # 4 freeform), so "the submission is not in the declared form" is observable
+    # everywhere. The deciding FACT is per-family -- ``contract_ok`` in a label
+    # domain, ``delivery_audit`` (non-empty but not a diff) / the solution gate's
+    # ``rejected`` count in the patch-delivery domain -- so the checker dispatches
+    # on the facts it finds instead of on the domain name. Freeform domains
+    # (``imo_proof`` / both ``balrog_*``) answer UNKNOWN: their only form-ish fact
+    # is emptiness, which is ``delivery.incomplete``.
+    #
+    # It replaces BOTH ``design.contract-format`` (retired, docs/20 §6.19) and the
+    # old polyglot-only ``delivery.contract-violation``: those two were the same
+    # claim split by which fact proved it, and the split is what let the
+    # evaluator file 29 polyglot raises under a label-only key.
     "delivery.contract-violation": (OWNER_PLANNER,
-                                    "the submission is not the required artifact "
-                                    "form (prose / missing diff where a patch is required)",
-                                    (_d("polyglot"),)),
+                                    "the submission is not in the declared output "
+                                    "form (prose where a label or a patch is required)",
+                                    (SCOPE_ANY,)),
     # The OTHER half of the delivery family, and a DIFFERENT fact: not "the form
     # is wrong" but "some questions produced nothing gradeable at all". UNIVERSAL
     # -- the reporting layer stamps ``questions_total`` / ``sample_n_completed``
@@ -275,6 +270,22 @@ ISSUE_KEYS: Dict[str, Tuple[str, str, Tuple[str, ...]]] = {
     "harness.infra": (OWNER_FRAMEWORK,
                       "gating/path/seat failure in the harness itself",
                       (SCOPE_ANY,)),
+    # The READ side of the harness, and a DIFFERENT claim from `harness.infra`
+    # (that one is a FAILURE; this one is "the view I got was too small"). It
+    # replaces `process.observability` (retired, docs/20 §6.20): the subject was
+    # never the task agent's process but the evaluator's reading machinery, and
+    # the old name invited exactly the misfiling it suffered (9 of 12 measured
+    # raises were filed on sessions that simply made no tool calls). An evaluated
+    # generation ALWAYS has an archive -- `trajectory.collect` failure invalidates
+    # the generation before evaluation -- so "the framework lost the trace" can
+    # never be the cause; a capped render, a redacted line, or asking for a
+    # generation outside the visible set are. No checker: the fact lives in the
+    # evaluator's own session, not on the child node.
+    "harness.read-surface": (OWNER_FRAMEWORK,
+                             "the evidence I was handed was not enough to judge "
+                             "(view capped / redacted / outside my visible set) -- "
+                             "the archive itself always exists",
+                             (SCOPE_ANY,)),
     OTHER_KEY: (OWNER_PLANNER,
                 "a real defect outside this vocabulary (log it: the set needs an entry)",
                 (SCOPE_ANY,)),
@@ -305,6 +316,19 @@ RETIRED_KEYS: Dict[str, Tuple[str, str]] = {
         (OWNER_EVALUATOR,
          "measured by the framework: evaluator_stats.bias / calibration_error "
          "(fitness_e term) + the feedback digest's blind-vs-actual line"),
+    # MERGED, not measured: same claim as a live key, only a different fact.
+    "design.contract-format":
+        (OWNER_PLANNER,
+         "merged into delivery.contract-violation (one universal key, fact "
+         "dispatch: contract_ok in label domains, delivery_audit / the solution "
+         "gate in polyglot; docs/20 §6.19)"),
+    # REHOMED: same phenomenon, wrong family (the subject is the read surface,
+    # not the task agent's process).
+    "process.observability":
+        (OWNER_FRAMEWORK,
+         "rehomed as harness.read-surface (docs/20 §6.20): the archive always "
+         "exists for an evaluated generation, so the claim is about the rendered "
+         "view being capped / redacted / out of the visible set"),
 }
 RETIRED_KEY_NAMES: Tuple[str, ...] = tuple(RETIRED_KEYS)
 

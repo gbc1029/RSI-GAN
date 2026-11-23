@@ -45,8 +45,12 @@
   一条你自己确认错误的发现（必须给理由，留审计）。上一轮的 issue 已冻结，只能 `judge_fix`；
   `judge_fix` 可重复调用，**后一次覆盖前一次**，交付的是最终值。
 - 词表里标 `framework` 的 key（`access.grant-broken` / `harness.infra` /
-  `process.observability`）不是 planner 能修的，仍应如实上报（它用于审计与账本统计），
+  `harness.read-surface`）不是 planner 能修的，仍应如实上报（它用于审计与账本统计），
   但不要把修复责任推给 planner。
+- **`harness.read-surface` 只在你拿到的证据不足时使用**（视图被 `max_chars` 截断、关键行被
+  脱敏、你要的那一代不在你的可见集里）。**"这一轮没做多少次工具调用"不是它**：被评估的
+  一代**一定有完整归档**（归档失败会让这一代直接判无效、根本不进评估），所以"轨迹丢了"
+  永远不成立；会话很薄就按你手里的事实判，而不是报可观测性缺陷。
 
 ## 对上一轮问题的修复判定（必填）
 对上一轮你提出的**每一个问题**，调用 `judge_fix(issue_id, fixed, evidence)`：

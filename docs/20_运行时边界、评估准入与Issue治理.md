@@ -1,4 +1,4 @@
-# 20. Workspace 清理、评估准入/计分拆分、工具参数别名
+# 20. 运行时边界、评估准入与 Issue 治理
 
 日期：2026-11-11
 状态：已实现（1/2/3）；§9 evaluate 席位工具调用预算统一（一处声明、零派生）；3.A 明确延后，未实现；第 6 项（issue board / 撤回 / 误报聚合）见 §6，同日追加；§7（patch 字段主语/二义、`accepted` 语义）随后追加；§8 为 split layout 两批：§8.1-§8.6 修「权威根 vs 派生视图」（第一批），§8.7 落地 P0-A（角色运行时投影按 owner 装配）、**默认布局切 split**、启动参数与 manifest 守卫、outer-select 的 design–code 对齐、离线分析器适配（第二批）。split 的端到端冒烟仍是未验证项（§8.7.8）。
@@ -502,7 +502,11 @@ scripts/local/test_frozen.py              PASSED
 - F3：只被撤回、从未 raise 的 key 不进 `carried_over`；
 - F6：同一 issue 被重复判 → ctx 只有一条 → ledger 只折叠一次（针对上面的双计缺陷）。
 
-### 6.9 未做 / 已知取舍
+### 6.9 已知取舍（2026-11-12 历史快照；保留追溯）
+
+> **历史口径，勿当作当前实现。** 本节中的 checker 数量、键清单及“待补 checker”判断记录的是 2026-11-12 状态；后续实现与现行词表见 §6.13–§6.18。保留本节原文用于解释当时的判断，不删除旧记录；若有冲突，以后续小节和当前代码为准。
+>
+> **后续实现标注：** 域作用域与语义交付见 §6.13；退役键见 §6.14；`overcorrection` 改为通用但无 checker 见 §6.15；delivery/truncation 拆分与新 checker 见 §6.16；`process.dead-end` 的可判部分拆为 `process.repeat-loop` 见 §6.17；ledger 当前状态、携带和排序契约见 §6.18。
 
 1. **补 checker（本轮不做，仅登记）**。`verdict_stability` 的分子/分母来自
    `gan/framework/issue_checks.py`：18 个 key 中 8 个有单代 checker、1 个配对 checker，
@@ -700,8 +704,7 @@ enum 是 import 时烘死的全量列表，**没有一个字告诉它这些键�
 | `policy.under-discrimination` | `paper_review` | 语义即写在 accept/reject 上（且 4 次实测全是别的键的重复上报，退役候选） |
 | `policy.overcorrection` | **`any`（通用）** | 现象是"修复过头/过拟合 → 本来过的现在不过了"，**不是**"决策反转"——后者只是旧 checker 的判据措辞，却把键钉在了一个域。该 checker 已删除，此键只由 evaluator 判断（§6.15） |
 | `policy.constant-output` | **`any`（通用）** | "每个样本给同一输出"在所有域都成立（同一标签 / 同一 diff / 同一证明）。**checker 只在 label 域可判（读 `label_distribution`）是 checker 的局限，不是键的 scope**——别处答 `UNKNOWN` 才是三态该有的诚实结果 |
-| `design.contract-format` | 四个 label 契约域**逐个列名** | 缺陷类别通用，但唯一能判它的事实是 `contract_ok`，只有声明 label 契约的域才有 |
-| `delivery.contract-violation` | `polyglot` | 补丁交付域用另一套说法（交付物是 diff，不是标签） |
+| `delivery.contract-violation` | **`any`（通用）** | "交付物不是声明的形态"在每个域都成立（8 个域**全部**声明了 `output_contract`），但**判它的事实按家族不同**（label 域 `contract_ok`、补丁域 `delivery_audit`、freeform 域无 ⇒ UNKNOWN）。2026-11 把旧 `design.contract-format` 合并进来，一个键 + 按事实分派（§6.19） |
 | `delivery.incomplete` | **`any`（通用）** | 另一件交付事实："有题没产出可评答案"（`evaluated_coverage<1`）。报表层在每个域都盖这三个计数，所以到处可观测；从 `cost.truncation` 里拆出来，因为**交付与预算互不蕴含**（§6.16） |
 
 - **"可空置"是受支持的结果**：`imo_proof` / `balrog_babyai` / `balrog_babaisai` 今天
@@ -892,7 +895,7 @@ checker、且不是退役键）/ K1–K4（配对机制仍在 + 父代硬编码�
 | `delivery.incomplete` | 新键（通用、有 checker）：各域都能报"有题没产出可评答案" |
 | `verdict_stability` | 两个键各自独立计 `verified`，不再互相污染 |
 | 键表 | live `<domain>.<facet>` 键 16 → **17**（`other.new` 另计）；checker 8 → **9**，且**没有**配对 checker |
-| 语义 | `delivery.contract-violation`（形态不对，polyglot）与 `delivery.incomplete`（覆盖不足，通用）是**两件不同的事**，不合并 |
+| 语义 | `delivery.contract-violation`（形态不对）与 `delivery.incomplete`（覆盖不足）是**两件不同的事**，不合并；两者都在 §6.19 之后为通用键，事实互斥 |
 
 **校验**：`test_coverage_accounting.py` 15 → **23**（旧那条 `evaluated_coverage` 断言迁到
 `delivery.incomplete`；新增三态 + "旧判据不再决定 truncation" + "断路器不是 truncation"）；
@@ -965,6 +968,115 @@ checker、且不是退役键）/ K1–K4（配对机制仍在 + 父代硬编码�
 **校验**：`test_issue_vocabulary` 新增 M1–M13（拆键不变量、剖面复算、输出变化即重置、
 脱敏不伪造、仅事件证据、0 次调用、空归档、无归档、阈值随政策走），共 **210** 条断言；
 并用**交付代码**在真实语料上复算过一遍（21 gens / 25 PRESENT / 10 ABSENT，与上表一致）。
+
+### 6.18 跨 outer ledger：现行身份、状态、携带与记账顺序
+
+本节补齐跨 outer issue continuity 的运行契约。此前 §6.1–§6.17 已分别记录 issue board、撤回/修改、审计留痕、域词表和机械判据；本节集中说明它们如何共同影响 ledger 与下一轮输入。
+
+#### 身份与 observation
+
+- `issue_id` 是单轮句柄；框架在每代将其限定为 `g<genid>/i-N`。角色回传裸 `i-N` 时，框架按父轮 issue 列表归一化。它用于关联同一轮的 raise、verdict 和 stance，不是跨 outer 的身份。
+- `issue_key` 是跨轮聚合身份，必须来自 `gan/framework/issue_keys.py` 的封闭词表；`other.new` 是唯一兜底。域范围与现行键语义见 §6.13–§6.17。
+- ledger 折叠五类 observation：`raised`、`judged_fixed`、`judged_unfixed`、`stance`、`retracted`。raise 来自交付给下游的 issue； verdict 与 planner stance 通过父子节点上的 `issue_id` 回连到 key。撤回只计 hygiene，不算 raise，也不改变状态。
+- `observations.jsonl` 是逐条结构化审计轨迹，字段、恢复替换规则和写入门见 §6.12；`ledger.json` 是聚合状态，不能替代该轨迹。
+
+#### 状态归约与停止携带
+
+每个 key 的状态由 ledger 计数确定（实现：`gan/framework/issue_ledger.py:_classify`）：
+
+- `not_actionable`：累计 `out_of_scope`/`disputed` stance 达到 `issues.not_actionable_stances`，至少被 raise 两次，且没有确认修复；不再作为待处理问题携带。
+- `fixed`：至少有一次确认修复，且最近一次 verdict 仍为 fixed。
+- `open`：其他情况。已 fixed 的 key 再次 raise 会重开；后续 unfixed verdict 也不会继续保持 fixed。
+
+配置位于 `gan/framework/loop.yaml`：`issues.ledger_enabled`（默认 true；关闭时停止写 ledger 和注入 carry-over）、`issues.carried_limit`（默认 6）、`issues.not_actionable_stances`（默认 2，运行时至少为 1）。携带列表只含 `open`、实际 raise 过且未退役的 key，并按重报次数、最近 outer 和 key 排序后限量。对 planner 排除 `owner=framework` 的 key；evaluator 可见这些框架问题。
+
+`carried_over` 只在实时 issue 通道为空且文本反馈未被 C2/C4 消融关闭时注入：planner 用作上下文，evaluator 只在 blind 阶段看到。它是无 `issue_id`、无旧 `description`、无 `suggested_fix` 的病史；由当前 evaluator 重新诊断并开新处方。这样既避免旧轮处方跨越已变化的 design/code，也不把框架无权修复的问题派给 planner。
+
+#### 机械真值与边界顺序
+
+`verdict_stability = hits / verified`：按 `issue_key` 对 parent/child 的框架事实做 `PRESENT`/`ABSENT`/`UNKNOWN` 配对；任一侧 `UNKNOWN` 不计入，parent 已 `ABSENT` 记为 `unsupported` 并排除。`verified=0` 时为 `None`，在 evaluator fitness 中中性。现行 checker、拆分键及阈值以 §6.13–§6.20、`gan/framework/issue_checks.py` 和 `loop.yaml` 为准；**§6.9 的 checker 候选表是更早的历史快照**。
+
+outer 边界的固定顺序：先 `_update_issue_ledger`，再 `_record_supernode`。后者从 ledger 读取刚写入的 `verdict_stability`；改动此顺序会让 supernode 读到旧值。ledger 是 advisory sink，读写故障应留事件，不得使一轮运行失败。
+
+### 6.19 合并 `design.contract-format` → `delivery.contract-violation`（一个键，按事实分派）
+
+日期：2026-11-23（紧接 §6.18）
+范围：`issue_keys.py`（scope + 含义 + 退役）、`issue_checks.py`（分派 checker）、种子与
+测试。**loop / 阈值零改动**。
+
+**判定**：两个键在说同一件事 —— 「交付物不是声明的形态」，只是**证明它的事实**不同
+（label 域 `contract_ok`，补丁域 `delivery_audit`）。同一个现象两个键，等于让 evaluator
+在两道门里猜，而且 4 个 label 域会出现"同一份 `contract_ok` 能填两个键"的双报。
+
+**为什么活下来的是 `delivery.`**（三条）：
+
+1. **主语**：`design.*` 说的是"planner 的设计面导致缺陷"（因果假设），而"形态不对"是**产物
+   事实**——成因可能是 prompt、框架注入的输出契约、agent 自己的选择，也可能是 polyglot 的
+   交付链。checker 明确**不做归因**（归因在 admission 的 `fault_owner`），所以名字不该预设因果。
+2. **家族一致性**：`delivery.incomplete`（没交）已是通用键，其事实来自报表层；形态不对的
+   同一层事实（`contract_ok` / `delivery_audit`）也来自报表层 ⇒ 两个 `delivery` 键构成**完整
+   划分**：没交 / 交了但形态不对。
+3. **名字是路由提示**：实测 `design.contract-format` 的 **29 次 raise 全部来自 polyglot**
+   （那里它已越域），**在它合法的 4 个域里 0 次**——误报磁铁正是名字教出来的。
+
+**判据（`_chk_contract_violation`，按事实分派，不看域名）**
+
+| 事实 | 判定 |
+|---|---|
+| `report_summary.contract_ok` 是 bool（label 域） | `not ok` → PRESENT |
+| `delivery_audit` 存在且非 `missing`（补丁域） | `nonempty > diff` → PRESENT（"写出了内容但不是 diff"） |
+| 两者都没有（`imo_proof` / 两个 `balrog_*`） | UNKNOWN（它们唯一与形态有关的事实是"空"，那属于 `delivery.incomplete`） |
+
+**刻意不读 `solution_patch_summary.rejected`**：被门拒绝的补丁是"**派发为空**"，会同时压低
+`evaluated_coverage` ⇒ 若把它算进形态，这个键就和 `delivery.incomplete` 变成同一个主张两次
+（即我们自己一直在修的别名）。"补丁存在但不可用"是另一件事（候选键 `delivery.patch-unusable`）。
+
+**行为变化**
+
+| 面 | 变化 |
+|---|---|
+| 键表 | live 19 → **18**（`design.contract-format` 退役）；retired 2 → **4** |
+| label 域 | evaluator 看到的是 `delivery.contract-violation`（原先是 `design.contract-format`），含义通用化；4 个 label 域**从此没有任何域专属键** |
+| polyglot | 该键由"专属"变通用（scope 变化对上报无影响，它本来就在此域可用），**第一次有 checker** |
+| `verdict_stability` | 该键第一次可计 verified（label 域用 `contract_ok`，polyglot 用 `delivery_audit`）；freeform 域恒 UNKNOWN |
+| 历史 | 29 次旧 raise 只保留可计数，不再被携带（它们本来全是越域误报） |
+
+**校验**：`test_issue_vocabulary` 新增 N1–N6（分派三态 + 缺失文件 UNKNOWN + "被拒补丁不算形态
+违规" + 与 `delivery.incomplete` 事实互斥），B8/B9/B10/B11/C4/D*/E*/F2/F4/I7/I8 按合并后重写，
+共 **222** 条断言。
+
+### 6.20 `process.observability` → `harness.read-surface`（换家族，不换现象）
+
+日期：2026-11-23（紧接 §6.19）
+范围：`issue_keys.py`（退役 + 新增）、evaluator/planner 种子文案。**无 checker（新旧都没有）。**
+
+**问题：主语错了。** `process.*` 现在装的是「**task agent 的工作过程病态**」（`dead-end` /
+`repeat-loop`，全 planner-owned、都靠改设计面修）；而旧键说的是「**evaluator 能看到什么**」
+（owner=framework）。家族名因此给 evaluator 教了一条错的路由规则："过程看不见 → 报 process.*"。
+
+**实测（12 次 raise / 10 个 generation）**
+
+| 形态 | gens | raises | 真实原因 |
+|---|---|---|---|
+| 归档完整（2–6 条记录）但**整轮 0 次工具调用**（全是 `paper_review` 的 CM 消融 run） | 7 | **9** | label 域**一次回答**就是正常形态，什么都没缺 |
+| 归档很厚（248–363 条记录、54–75 次调用，polyglot） | 3 | **3** | 读取面上限（默认 6000 字符 / 天花板 120000），视图里写着 `[render truncated at max_chars=N]` |
+| 归档缺失 / collect 失败 | 0 | 0 | **由构造不可能**：`trajectory.collect` 失败会让这一代 `_finalize_invalid_node` 并 `continue`，根本不进评估 |
+
+**结论：正常（无框架 bug）情况下它确实会出现，但 12 次里 0 次是框架故障。** 两个真实所指是
+「任务行为很薄」和「视图被限长」，都不该叫 `process.observability`。
+
+**做法**：退役旧名（保名可计数），新增 `harness.read-surface`（owner=framework、通用、**无
+checker**），含义写明边界：**被评估的一代一定有完整归档**；本键只指"交给我的证据不够"
+（视图被截断 / 行被脱敏 / 我可见集之外的那一代）。evaluator 种子同时加一句：会话很薄不是
+本键，按手里的事实判。
+
+**不做的两件事**：① 不新增 `process.no-trace` + checker —— 见上表第三行，那个 checker 永远
+不可能 PRESENT，是死键；② 不直接退役而不加新键 —— 会丢掉"读取面不足"这条真实且仍开着的
+通道（`docs/17` §15 的 offset/分页还没做）。真正的修法在那条线上，不在 issue 通道。
+
+**行为变化**：键表 live 不变（一进一出）；`process.*` 从此只装 agent 行为主张（新增断言 N10
+钉住）；12 次历史 raise 不再被携带（对 planner 本来就从不携带 framework-owned 键，对 evaluator
+是"病史"里去掉误报）。`by_owner` 记账不变（`owner_of` 仍答 framework）。
 
 ---
 

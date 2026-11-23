@@ -195,8 +195,8 @@ class Evaluator(Role):
             # `prompt_block`). Placed next to the `report_issue` instruction
             # because this is where the key is CHOSEN; the flat enum in the tool
             # schema is the whole closed set and says nothing about what applies
-            # here (measured: 22 `policy.accept-bias` + 29
-            # `design.contract-format` raises in a label-less domain).
+            # here (measured: 22 `policy.accept-bias` + 29 label-only contract
+            # raises in a label-less domain).
             parts.append(issue_glossary)
         parts.append(
             f"\n## Run artifacts (trajectory / results summary)\n```json\n"

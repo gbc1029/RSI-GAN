@@ -632,8 +632,8 @@ class GanLoop:
         # keys specific to this domain), and the evaluator is handed the
         # filtered list WITH meanings -- the flat tool enum says nothing about
         # applicability, which is how a label-less domain accumulated 22
-        # `policy.accept-bias` + 29 `design.contract-format` raises that no
-        # checker could ever settle. Resolution needs only the name; the
+        # `policy.accept-bias` + 29 label-only contract raises that no checker
+        # could ever settle. Resolution needs only the name; the
         # contract is resolved for the instruction TEXT (it explains why the
         # list looks like this). A domain with no key of its own is supported:
         # the list is then exactly the universal set.

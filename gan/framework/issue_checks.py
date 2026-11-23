@@ -274,11 +274,43 @@ def _chk_harness_infra(facts: Dict[str, Any], p: Dict[str, float]) -> Check:
     return _flag(bad, rc, f"harness_rc={rc} invalid_reason={reason}")
 
 
-def _chk_contract_format(facts: Dict[str, Any], p: Dict[str, float]) -> Check:
-    ok = facts["report_summary"].get("contract_ok")
-    if not isinstance(ok, bool):
-        return _unknown("no contract_ok")
-    return _flag(not ok, ok, f"contract_ok={ok}")
+def _chk_contract_violation(facts: Dict[str, Any], p: Dict[str, float]) -> Check:
+    """Did the submission come back in something other than the declared form?
+
+    ONE universal key, per-FAMILY fact (docs/20 §6.19) -- the checker dispatches
+    on the facts it finds, never on a domain name:
+
+    * label domain  -> ``contract_ok`` (a prediction outside ``allowed_labels``);
+    * patch delivery -> ``delivery_audit``: rows that came back non-empty but are
+      NOT a unified diff ("the delivery chain turned a workspace into prose");
+    * freeform domain -> neither fact exists -> ``UNKNOWN``. Their only form-ish
+      fact is emptiness, which is ``delivery.incomplete``.
+
+    It deliberately does NOT read ``solution_patch_summary.rejected``: a refused
+    patch is dispatched as nothing, so it also lowers ``evaluated_coverage`` and
+    would make this key and ``delivery.incomplete`` the same claim twice. A patch
+    that exists but cannot be used is a different defect (``delivery.patch-
+    unusable``, candidate), not a form violation.
+
+    The checker assigns NO blame: prose-instead-of-diff can be the agent's doing
+    or the delivery chain's; attribution lives in the admission layer
+    (``fault_owner``), exactly as for every other checker.
+    """
+    rs = facts["report_summary"]
+    ok = rs.get("contract_ok")
+    if isinstance(ok, bool):
+        return _flag(not ok, {"contract_ok": ok}, f"contract_ok={ok}")
+    audit = rs.get("delivery_audit")
+    if isinstance(audit, dict) and not audit.get("missing"):
+        nonempty, diff = audit.get("nonempty"), audit.get("diff")
+        if isinstance(nonempty, int) and isinstance(diff, int):
+            prose = nonempty - diff
+            return _flag(prose > 0,
+                         {"rows": audit.get("rows"), "nonempty": nonempty,
+                          "diff": diff, "prose": prose},
+                         f"{prose} of {nonempty} non-empty prediction(s) are not a "
+                         f"diff (rows={audit.get('rows')})")
+    return _unknown("no output-form fact for this domain")
 
 
 def _n_evaluated(facts: Dict[str, Any]) -> Optional[int]:
@@ -381,7 +413,7 @@ _CHECKERS = {
     "cost.tokens": _chk_cost_tokens,
     "cost.truncation": _chk_cost_truncation,
     "harness.infra": _chk_harness_infra,
-    "design.contract-format": _chk_contract_format,
+    "delivery.contract-violation": _chk_contract_violation,
     "access.grant-broken": _chk_grant_broken,
     "policy.accept-bias": lambda f, p: _bias(f, p, "accept"),
     "policy.reject-bias": lambda f, p: _bias(f, p, "reject"),
