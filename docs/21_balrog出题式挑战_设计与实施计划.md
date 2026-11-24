@@ -1013,3 +1013,89 @@ generation 级留空（`UNKNOWN`，`F_e` 里中性）。
 回归：13 套 challenge（40/36/39/tools/77/10/17/6/11/52/31/18/**44**）+
 balrog 12 套 + 框架 9 套 + `compileall` 全绿。`test_challenge_flow.py` 里
 "可判缺陷类必须只有 `process.dead-end`" 这条断言随词表一起更新为两类。
+
+## 22. 盲区泄漏 + challenge 记账修复（2026-11-24）
+
+### 22.1 盲区泄漏（最严重，且是历史性的）
+
+**症状**：从 `a0_o3i3n2` 的 evaluator 会话里直接读到（`trajectory/outer_1/roles/evaluator/evaluate/gen_0.jsonl`）：
+
+```
+"episodes_requested": 10, "episodes_played": 10,
+"episodes_solved": 8, "mean_progression": 80.0,
+...
+10 episodes requested, 10 played, 8 solved → 80% success rate
+```
+
+第二段是 **evaluator 自己写的**：它把解出率读出来、算成 80%、写进推理。
+
+**根因**：`loop._report_view_for_evaluator` 只按 `trajectory._SENSITIVE` 过滤**顶层精确键**（6 个），而 P1-9（2026-11-08）把 `episodes_solved` / `mean_progression` 加进了 `compute_report_summary` —— 它们不在名单里，于是直接进了盲阶段 prompt。**解出局数就是分数的分子，平均进度就是分数本身**，所以从那一天起 balrog 的盲阶段一直是破的。
+
+**修法**：敏感词表升级为**三层、单一来源**（`gan/framework/trajectory.py`）：
+
+| 层 | 用途 |
+|---|---|
+| `_SENSITIVE`（文本子串） | `redact()` 行级脱敏，保持原有行为 + 追加新名字 |
+| `_SENSITIVE_KEYS`（顶层精确键） | 原 6 个 + `episodes_solved`、`mean_progression` |
+| `_SENSITIVE_NESTED` | `behavior` → `step_exhausted_share` / `episodes_step_exhausted` / `stop_reason_counts` / `outcome_decided_episodes`（P1-B 新增，在此域上 ≈ 1 − 解出率） |
+
+**保留**（盲态安全，逐项确认）：`coverage`、`episodes_requested/played`、`sample_n_*`、`contract_ok`、`invalid_rate`、`aborted_ratio`、`action_distribution`（预测分布，非 ground truth）、`behavior` 的几何与动作类事实。**checker 不受影响**：它们读的是 `node.meta["report_summary"]` 完整对象，投影只作用于 prompt。
+
+**reveal 不受影响**：`_reveal_instruction` 只带一个数 `benchmark_score`，从不给分子/分母，也不重投 summary（有意：避免逐局拟合）。
+
+**连带结论（必须记录）**：`calibration.under/over-prediction` 的**历史命中不可再用** —— 那些"盲"预测是看着解出率做的，`calibration_tol=0.15` 需要在修复后的数据上重新标定。AGENTS.md 两处已改写。
+
+### 22.2 challenge 记账：consume 假警报
+
+**症状**：`challenge_consume_failed {genid:"4"|"5", error:"challenge was already consumed by another child"}`，9 代里出现 2 次。
+
+**根因**：`inner=3` 时**三个兄弟子代共用一个父代**，父代只有 1 个 challenge。第一个子代（gen3）消费后，gen4/gen5 的 `_challenge_available` 正确地返回 `[]`，但 `_challenge_consume` **无条件下调** `consume_for_child(parent, child)`（不带 id 过滤）→ `reserve_for_child` 撞到已消费行且 `consumed_child_node != 本子代` → 抛异常 → 记成"失败"。状态没坏，只是**被记成错误**。
+
+**修法**：`_challenge_available` 记住本子代**实际预留到**的 id（`loop._challenge_acquired[genid]`，`__init__` 初始化、release/consume 时清理）；`_challenge_consume` 列表为空直接返回，否则 `challenge_ids=acquired`。于是 `challenge_consume_failed` 重新变成真信号。
+
+### 22.3 challenge 记账：`generalized` 说了不该说的话
+
+**症状**：同一代同时出现
+
+```
+challenge_settled {outer:2, genid:3, state:UNDECIDABLE, reason:missing_or_unusable_grader_evidence}
+challenge_val_ready {outer:2, challenges:1, generalized:1, undecidable:0}
+```
+
+**真相**：**settle 是对的**。gen3 里父代 qid `putnext#926363658` 与 train 实例 `putnext#1238771772` **两行都是 `aborted: True`**（gen3 有 6/10 局 aborted），`_evidence_ok` 正确拒绝。
+
+**真正的 bug**：`generalized = not present_on_eval_instance`（只算 eval 侧）。这次的 eval 实例 `putnext#1786651718` 只是**不再绕圈**（putnext 的主流失败是步数耗尽 84%，不是 dead-end），于是谓词 False → 被读成"泛化了"。**"谓词为假"不是"已修复"**：train 侧没有任何支持判决时，没有东西可以"泛化"。
+
+**修法**：列计算抽成纯函数 `GanLoop._challenge_val_column(rows, epub, lines)`，并把 `generalized` 变成有条件的三值：
+
+| train_state | eval 侧 | generalized | generalized_reason |
+|---|---|---|---|
+| 非 `VERIFIED_REPAIR` | 任意 | `None` | `train_not_supported` |
+| `VERIFIED_REPAIR` | 谓词 False | `True` | `""` |
+| `VERIFIED_REPAIR` | 谓词 True | `False` | `""` |
+| `VERIFIED_REPAIR` | 行缺失 | `None` | `eval_undecidable` |
+
+原始事实保留在新键 `eval_defect_absent`，`train_state` 也落列；`challenge_val_ready` 增 `generalized_blocked` / `eval_defect_absent` 两个计数。
+
+**对历史结论的影响（撤回）**：用修复后的逻辑重放 `a0_o3i3n2/A0/runs/cval_outer2`：
+
+```
+defect_present: false   progression: 0.0   train_state: UNDECIDABLE
+generalized: null       generalized_reason: train_not_supported
+```
+
+→ 之前汇报里那句"outer 2 有一次真正泛化"**作废**。归档 supernode/事件里的旧值属于未门控口径，不可与今后比较。
+
+### 22.4 settle 事件自解释（顺带）
+
+`challenge_settled` 事件新增 `evidence {parent_row, child_row, parent_status, child_status}`——上一轮为了确认"两侧都是 aborted"不得不手工翻报告，现在一次读事件即可。
+
+### 22.5 验收与回归
+
+| 套件 | 断言 |
+|---|---|
+| `scripts/local/test_blind_view.py`（新） | **87** —— 合成 summary 的结果/过程分流、**数据未被删**（完整 summary 与 checker 仍读得到）、4 份归档真报告回归、文本通道 `redact` |
+| `scripts/local/test_challenge_bookkeeping.py`（新） | **19** —— 3 子代/1 父代：1 个 consumed、0 个假失败、真冲突仍报错；`generalized` 四种取值组合 |
+| `scripts/local/replay_cval_gated.py`（本地） | 用修复后逻辑重放归档 cval，验证 headline 翻转 |
+
+回归：challenge **15 套**（40/36/39/tools/77/10/17/6/11/52/31/18/44/19/87）+ balrog 12 套 + 框架 9 套 + `compileall` 全绿。

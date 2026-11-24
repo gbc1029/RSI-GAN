@@ -25,6 +25,20 @@ from gan.framework import paths
 from utils import trajectory_log
 
 # Keys / fields that must never reach planner/evaluator (benchmark leakage).
+#
+# THREE layers, ONE source (2026-11-24). Measured leak that forced the split:
+# `_report_view_for_evaluator` filtered only EXACT top-level keys, and a nested
+# or differently-named field rode straight through -- the evaluator's own blind
+# prompt was found to contain `"episodes_solved": 8, "mean_progression": 80.0`
+# and the model then WROTE "10 played, 8 solved → 80% success rate" into its
+# reasoning, i.e. the blind phase had been reading the score since P1-9 added
+# those summary fields. A denominator/numerator pair IS the score.
+#
+#   _SENSITIVE        -- text substrings: line-level redaction of rendered
+#                        trajectory text (`redact`). Deliberately broad.
+#   _SENSITIVE_KEYS   -- EXACT top-level keys dropped from any dict projection.
+#   _SENSITIVE_NESTED -- {dict key: {sub keys to drop}} for projections whose
+#                        outcome-bearing facts live one level down.
 _SENSITIVE = (
     "overall_accuracy",
     "random_guess_accuracy",
@@ -32,7 +46,44 @@ _SENSITIVE = (
     "report_summary",
     '"score"',
     "benchmark_score",
+    # score components / monotone proxies (added with the 2026-11-24 fix)
+    "episodes_solved",
+    "mean_progression",
+    "step_exhausted_share",
+    "stop_reason_counts",
 )
+
+#: Exact top-level keys a blind projection must drop. `report_summary` is here
+#: so a nested `report_summary` payload cannot smuggle the whole thing.
+_SENSITIVE_KEYS = frozenset({
+    "overall_accuracy",
+    "random_guess_accuracy",
+    "label_distribution",
+    "report_summary",
+    "benchmark_score",
+    "score",
+    # A count of solved episodes IS the score numerator; a mean progression is
+    # the score itself on a 0-100 scale.
+    "episodes_solved",
+    "mean_progression",
+})
+
+#: Outcome-bearing facts that live INSIDE an otherwise process-only block.
+#: `behavior` stays visible (its geometry facts are blind-safe and are what the
+#: evaluator reasons from); only these four are dropped:
+#:   step_exhausted_share / episodes_step_exhausted -- "ran out of budget" is
+#:     "did not solve" on this domain (measured: putnext 84% exhausted, goto
+#:     20%), so the share is ~1 - solve rate;
+#:   stop_reason_counts -- the env_done count tracks the solved count;
+#:   outcome_decided_episodes -- the denominator of that share.
+_SENSITIVE_NESTED = {
+    "behavior": frozenset({
+        "step_exhausted_share",
+        "episodes_step_exhausted",
+        "stop_reason_counts",
+        "outcome_decided_episodes",
+    }),
+}
 _REDACTION_MARK = "[REDACTED:sensitive]"
 
 # Rendered-view caps for trajectory reads (docs/17 §15). The tool-level

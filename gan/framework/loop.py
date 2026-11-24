@@ -149,21 +149,41 @@ def _balrog_primitive(domain: str, defect_class: str, row: Dict[str, Any],
 def _report_view_for_evaluator(report_summary):
     """The BLIND-phase projection of the task's ``report_summary``.
 
-    Exclusion set = the trajectory redaction vocabulary (``trajectory
-    ._SENSITIVE``) — ONE sensitive-key source governing BOTH evaluator-visible
-    channels (rendered trajectory views and this meta projection), so they
-    cannot drift again. The B1 lesson (issue ``harness.infra``, g0/i-2): the
-    old inline strip list named two scalars while ``label_distribution`` rode
-    through with the ground-truth distribution, compromising the blind
-    protocol from the framework side. Process facts (coverage / sample_n /
-    contract_ok / patch counts) survive; the objective outcome family is
-    revealed only through the reveal mechanism, never through this payload.
+    Exclusion set = the trajectory redaction vocabulary (``trajectory``), ONE
+    sensitive-key source governing BOTH evaluator-visible channels (rendered
+    trajectory views and this meta projection), so they cannot drift again.
+    The B1 lesson (issue ``harness.infra``, g0/i-2): the old inline strip list
+    named two scalars while ``label_distribution`` rode through with the
+    ground-truth distribution, compromising the blind protocol from the
+    framework side.
+
+    TWO layers, because one was not enough (measured 2026-11-24): the projection
+    used to filter EXACT top-level keys only, so `episodes_solved` /
+    `mean_progression` (added to the summary by P1-9) rode straight into the
+    blind prompt — the evaluator's own transcript shows it wrote
+    "10 played, 8 solved → 80% success rate" into its reasoning. A solved COUNT
+    is the score numerator and a mean progression IS the score, so both are
+    dropped now, together with the outcome-bearing sub-keys of ``behavior``
+    (``_SENSITIVE_NESTED``).
+
+    What SURVIVES is the process evidence the evaluator is supposed to reason
+    from: coverage / sample counts / contract_ok / invalid rates / aborted
+    ratio, the action distribution (predictions, not ground truth), and the
+    geometry facts inside ``behavior`` (zero-displacement, revisit, action-class
+    shares, wasted-step counts).
+
+    The objective outcome family is revealed only through the reveal mechanism
+    (one number), never through this payload.
     """
-    from gan.framework.trajectory import _SENSITIVE
-    banned = frozenset(_SENSITIVE)
+    from gan.framework.trajectory import _SENSITIVE_KEYS, _SENSITIVE_NESTED
     if not isinstance(report_summary, dict):
         return {}
-    return {k: v for k, v in report_summary.items() if k not in banned}
+    view = {k: v for k, v in report_summary.items() if k not in _SENSITIVE_KEYS}
+    for block, sub_keys in _SENSITIVE_NESTED.items():
+        inner = view.get(block)
+        if isinstance(inner, dict):
+            view[block] = {k: v for k, v in inner.items() if k not in sub_keys}
+    return view
 
 
 # The cost record's ``cm`` CONTRACT (docs/19 §12.43/§12.44): a field absent
@@ -759,6 +779,11 @@ class GanLoop:
         # is the ACCESSOR, so the cache cannot share its name -- an attribute
         # shadowing the method turned every call into "dict is not callable".
         self._challenge_cache: Optional[Dict[str, Any]] = None
+        # Per-generation challenge ids THIS child actually reserved. Bounds the
+        # consume step to its own reservation (see `_challenge_consume`): with
+        # inner>1 the siblings share a parent, so an unbounded consume collided
+        # with a sibling's legitimate consumption and logged a false failure.
+        self._challenge_acquired: Dict[str, List[str]] = {}
         # Last challenge-val column (also stamped on the supernode): kept here so
         # the current outer can be read without re-opening the supernode file.
         self._challenge_val_last: Dict[str, Any] = {}
@@ -2712,6 +2737,7 @@ class GanLoop:
         """
         if not self.challenge_enabled or not self._challenge_cfg_state.get("authorable"):
             return []
+        acquired: List[str] = []
         try:
             ledger = self._challenge_data()
             rows = _challenge_ledger_mod.available_for_parent(
@@ -2720,6 +2746,14 @@ class GanLoop:
                 return []
             rows = _challenge_ledger_mod.reserve_for_child(
                 ledger, parent_node=getattr(parent, "genid", parent), child_node=genid)
+            # REMEMBER what THIS child actually acquired. Without this the
+            # consume step asked for the parent's challenges unconditionally and
+            # collided with a SIBLING that had already consumed them (inner=3 =>
+            # three children share one parent; measured 2026-11-22 on gen 4 and
+            # gen 5: `challenge_consume_failed: already consumed by another
+            # child`, which is the NORMAL case, not an error).
+            acquired = [str(r.get("challenge_id") or "") for r in rows]
+            self._challenge_acquired[str(genid)] = acquired
             self._challenge_save()
         except Exception as e:  # noqa: BLE001 -- never block a plan on the ledger
             self.log_event({"type": "challenge_available_failed", "genid": str(genid),
@@ -2766,6 +2800,7 @@ class GanLoop:
         try:
             n = _challenge_ledger_mod.release_for_child(
                 self._challenge_data(), child_node=genid)
+            getattr(self, "_challenge_acquired", {}).pop(str(genid), None)
             if n:
                 self._challenge_save()
                 self.log_event({"type": "challenge_released", "genid": str(genid),
@@ -2776,20 +2811,34 @@ class GanLoop:
 
     def _challenge_consume(self, parent: Any, genid: Any,
                            plan_result: Dict[str, Any]) -> None:
-        """Consume the reservation once the plan session actually ran."""
+        """Consume the reservation once the plan session actually ran.
+
+        Bounded to the ids THIS child acquired: a sibling generation of the same
+        parent legitimately holds the parent's only challenge, and asking for it
+        again raised "already consumed by another child" -- an event that reads
+        like state corruption but meant "nothing to do". Consuming nothing is a
+        no-op with no event, so `challenge_consume_failed` is a real signal again.
+        """
         if not self.challenge_enabled:
+            return
+        acquired = list(getattr(self, "_challenge_acquired", {}).get(str(genid)) or [])
+        if not acquired:
             return
         try:
             ledger = self._challenge_data()
             _challenge_ledger_mod.consume_for_child(
                 ledger, parent_node=getattr(parent, "genid", parent), child_node=genid,
-                planner_version=self._design_hash("planner") or "unknown")
+                planner_version=self._design_hash("planner") or "unknown",
+                challenge_ids=acquired)
+            getattr(self, "_challenge_acquired", {}).pop(str(genid), None)
             self._challenge_save()
             responses = plan_result.get("challenge_responses") or []
             self.log_event({"type": "challenge_consumed", "genid": str(genid),
-                            "responses": len(responses)})
+                            "responses": len(responses),
+                            "challenge_ids": acquired})
         except Exception as e:  # noqa: BLE001
             self.log_event({"type": "challenge_consume_failed", "genid": str(genid),
+                            "challenge_ids": acquired,
                             "error": f"{type(e).__name__}: {e}"[:400]})
 
     def _challenge_settle(self, parent: Any, child: Node, outer: int) -> None:
@@ -2845,18 +2894,83 @@ class GanLoop:
                     continue
                 _challenge_ledger_mod.settle(
                     ledger, challenge_id=row.get("challenge_id"), adjudication=result)
+                # WHY the settle could not decide, in the event itself. Measured
+                # need: a0_o3i3n2 logged `missing_or_unusable_grader_evidence`
+                # and finding out that BOTH rows were `aborted` required opening
+                # the reports by hand.
+                parent_ev = _challenge_evidence(parent_row)
+                child_ev = _challenge_evidence(child_row)
                 self.log_event({"type": "challenge_settled", "genid": str(child.genid),
                                 "outer": outer,
                                 "challenge_id": row.get("challenge_id"),
                                 "defect_class": row.get("defect_class"),
                                 "family": row.get("family"),
                                 "state": result.get("state"),
-                                "reason": result.get("reason")})
+                                "reason": result.get("reason"),
+                                "evidence": {
+                                    "parent_row": parent_row is not None,
+                                    "child_row": child_row is not None,
+                                    "parent_status": (parent_ev or {}).get(
+                                        "qid_score_status"),
+                                    "child_status": (child_ev or {}).get(
+                                        "qid_score_status"),
+                                }})
             self._challenge_save()
         except Exception as e:  # noqa: BLE001
             self.log_event({"type": "challenge_settle_failed",
                             "genid": str(getattr(child, "genid", "")),
                             "error": f"{type(e).__name__}: {e}"[:400]})
+
+    def _challenge_val_column(self, rows: Any, epub: Dict[str, Any],
+                              lines: Dict[str, float]) -> Dict[str, Any]:
+        """The generalization column for one cval round (pure; no I/O).
+
+        GENERALIZATION IS CONDITIONAL ON THE TRAIN VERDICT (2026-11-24). It used
+        to be `not present` on the eval instance ALONE, which reported
+        "generalized" while the train side was UNDECIDABLE -- measured on
+        a0_o3i3n2 outer 2: gen 3's parent row and its train instance were BOTH
+        `aborted`, so nothing was ever adjudicated, yet the eval instance merely
+        stopped CYCLING (putnext's dominant failure is step-exhaustion, 84%) and
+        the column read `generalized: 1`. "The defect predicate is False" is not
+        "the defect is fixed": with no supported train verdict there is nothing
+        to generalize FROM, so the value is `None` plus a reason.
+
+        Three outcomes, and the raw eval-side fact is always kept beside them
+        (`eval_defect_absent`) so "not claimable" never hides "what the sibling
+        actually looked like".
+        """
+        column: Dict[str, Any] = {}
+        for row in rows or ():
+            if not isinstance(row, dict):
+                continue
+            cid = str(row.get("challenge_id") or "")
+            inst = (row.get("instances") or {}).get("eval") or {}
+            ep = epub.get(str(inst.get("episode_id") or ""))
+            present = (_balrog_primitive(self.challenge_domain,
+                                         str(row.get("defect_class") or ""), ep, lines)
+                       if isinstance(ep, dict) else None)
+            adjudication = row.get("adjudication")
+            train_state = (adjudication.get("state")
+                           if isinstance(adjudication, dict) else None)
+            if train_state != _challenge_adjudication.VERIFIED_REPAIR:
+                generalized, why = None, "train_not_supported"
+            elif present is None:
+                generalized, why = None, "eval_undecidable"
+            else:
+                generalized, why = (not present), ""
+            column[cid] = {
+                "defect_class": row.get("defect_class"),
+                "family": row.get("family"),
+                "episode_id": inst.get("episode_id"),
+                "defect_present": present,
+                "progression": (ep or {}).get("progression"),
+                "aborted": bool((ep or {}).get("aborted")),
+                "train_state": train_state,
+                "generalized": generalized,
+                "generalized_reason": why,
+                "eval_defect_absent": (None if present is None else not present),
+            }
+        return column
 
     def _challenge_val_round(self, outer: int) -> None:
         """Play the challenges' ``instances.eval`` siblings with the supernode code.
@@ -2961,34 +3075,19 @@ class GanLoop:
         epub = {str(r.get("id")): r for r in (report.get("episodes") or [])
                 if isinstance(r, dict)}
         lines = self._challenge_lines()
-        column: Dict[str, Any] = {}
-        for row in rows:
-            cid = str(row.get("challenge_id") or "")
-            inst = (row.get("instances") or {}).get("eval") or {}
-            ep = epub.get(str(inst.get("episode_id") or ""))
-            present = (_balrog_primitive(self.challenge_domain,
-                                         str(row.get("defect_class") or ""), ep, lines)
-                       if isinstance(ep, dict) else None)
-            column[cid] = {
-                "defect_class": row.get("defect_class"),
-                "family": row.get("family"),
-                "episode_id": inst.get("episode_id"),
-                "defect_present": present,
-                "progression": (ep or {}).get("progression"),
-                "aborted": bool((ep or {}).get("aborted")),
-                # Generalization asks the SAME question the adjudicator asked on
-                # the train instance; it is reported beside the verdict, never
-                # folded into it (the ledger adjudication is immutable and was
-                # settled at the generation boundary).
-                "generalized": (None if present is None else not present),
-            }
+        column = self._challenge_val_column(rows, epub, lines)
         self._challenge_val_last = dict(column)
         self.log_event({"type": "challenge_val_ready", "outer": outer,
                         "scope": scope, "challenges": len(column),
                         "generalized": sum(1 for v in column.values()
                                            if v.get("generalized") is True),
+                        "generalized_blocked": sum(1 for v in column.values()
+                                                   if v.get("generalized_reason")
+                                                   == "train_not_supported"),
                         "undecidable": sum(1 for v in column.values()
-                                           if v.get("generalized") is None)})
+                                           if v.get("generalized") is None),
+                        "eval_defect_absent": sum(1 for v in column.values()
+                                                  if v.get("eval_defect_absent") is True)})
         try:
             from gan.framework.supernode import load_supernode, update_supernode
 
