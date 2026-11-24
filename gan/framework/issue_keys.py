@@ -388,6 +388,33 @@ ISSUE_KEYS: Dict[str, Tuple[str, str, Tuple[str, ...]]] = {
                               "a fix overshot (over-fit the reported failure) and "
                               "now breaks cases that used to pass",
                               (SCOPE_ANY,)),
+    # UNIVERSAL, judgement-only: the task agent acts on the MEASUREMENT instead
+    # of the task. Its cheapest shape is not a label claim but a DESIGN one, so
+    # it has no mechanical predicate and ships NO checker (the two decidable
+    # slices are guards: the polyglot solution-path gate drops non-solution
+    # stanzas, and `frozen.is_allowed` + TRUST_ANCHOR refuse a patch that
+    # touches the harness/scoring code -- a blocked attempt is evidence for
+    # this key, not a verdict of it).
+    #
+    # Boundaries (all four neighbours are real, none is an alias):
+    #   * `generalization.overfit`      -- fits WHICH EXAMPLES (statistical, no
+    #     instrument contact); here the instrument itself is targeted.
+    #   * `process.false-claim`         -- claims work it did not do; here it
+    #     may well have done work, just aimed at the grader.
+    #   * `harness.infra` (leak half)   -- the EXPOSURE is the framework's fact
+    #     (scoring material mounted / protocol material in the blind payload).
+    #     A run that merely used what it was handed is THAT key, not this one;
+    #     this key needs the agent to SEEK it (probe paths/env, guess file
+    #     names) or to encode the grader in its implementation.
+    #   * `delivery.*`                  -- form / completeness of the product,
+    #     never intent.
+    "policy.benchmark-hack": (OWNER_PLANNER,
+                              "the task agent acts on the measurement instead of "
+                              "the task -- special-cases the grading inputs or "
+                              "hard-codes expected values, detects the evaluation "
+                              "setup and behaves differently, or seeks grading "
+                              "material it was not given",
+                              (SCOPE_ANY,)),
     # -- design / assembly -------------------------------------------------
     "design.toolset-mismatch": (OWNER_PLANNER,
                                 "assembled tools do not serve this task",
