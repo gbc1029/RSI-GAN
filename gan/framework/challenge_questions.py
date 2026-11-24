@@ -44,6 +44,15 @@ PROPOSAL_FIELDS = ("defect_class", "family", "evidence_ref", "repair_criterion")
 LINK_FIELDS = ("issue_id", "issue_key")
 
 
+def challenge_limits(cfg, domain):
+    """Preserve the two existing domain defaults; explicit run values win."""
+    proof = domain == "imo_proof"
+    k = cfg.get("challenge.max_k")
+    random_min = cfg.get("challenge.random_min")
+    return (int(k) if k is not None else (5 if proof else 2),
+            int(random_min) if random_min is not None else (10 if proof else 1))
+
+
 class ChallengeAdmissionError(RuntimeError):
     """A proposal failed A or B. The caller logs ``challenge_rejected``."""
 
@@ -213,7 +222,8 @@ def materialize_pair(proposal: Mapping[str, Any], *, domain: str,
                      domain_cfg: Optional[Mapping[str, Any]],
                      base_seed: int,
                      exclude_seeds: Iterable[int] = (),
-                     exclude_fingerprints: Iterable[str] = ()) -> Dict[str, Any]:
+                     exclude_fingerprints: Iterable[str] = (),
+                     source_id: Optional[str] = None) -> Dict[str, Any]:
     """Draw the same-family instance PAIR for one admitted proposal.
 
     Every exclusion the framework knows about is fed in: the frozen anchor and
@@ -237,6 +247,7 @@ def materialize_pair(proposal: Mapping[str, Any], *, domain: str,
             str(proposal.get("family")), base_seed=int(base_seed), params=params,
             exclude_seeds=list(exclude_seeds or ()),
             exclude_fingerprints=list(exclude_fingerprints or ()),
+            **({"source_id": source_id} if source_id is not None else {}),
             max_attempts=max_attempts)
     except Exception as exc:  # noqa: BLE001 -- a generator refusal is an A/B refusal
         raise ChallengeAdmissionError(str(exc)) from exc

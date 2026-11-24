@@ -37,11 +37,12 @@ def _evidence_ok(evidence: Optional[Mapping[str, Any]]) -> bool:
         return False
     if bool(evidence.get("imputed")):
         return False
-    # A generation may have PARTIAL coverage because an unrelated item failed.
-    # Adjudication is item-bound, so prefer the item's own evidence (docs/21 §5.2)
-    # instead of rejecting every item on that edge.
-    status = evidence.get("qid_score_status", evidence.get("score_status"))
-    if status not in {"ok"}:
+    # A generation may have partial coverage because an unrelated qid failed.
+    # Challenge settlement is qid-bound, so prefer the runner's per-qid
+    # evidence when it is available instead of rejecting every qid on that
+    # edge because of the generation-wide status.
+    score_status = evidence.get("qid_score_status", evidence.get("score_status"))
+    if score_status not in {"ok"}:
         return False
     if evidence.get("points") is None:
         return False
@@ -217,6 +218,13 @@ def supported_classes_for(domain: str) -> tuple:
         return ()
 
 
+def repair_obligation_for(domain: str) -> Optional[Any]:
+    """Optional renderer for the mechanical obligation actually adjudicated."""
+    module = _challenge_submodule(domain, "challenge_adjudication")
+    fn = getattr(module, "repair_obligation", None) if module is not None else None
+    return fn if callable(fn) else None
+
+
 def classes_without_lines_for(domain: str) -> tuple:
     """Classes the domain can decide WITHOUT a declared ``defect_lines`` entry.
 
@@ -241,5 +249,5 @@ __all__ = [
     "UNSUPPORTED_CHALLENGE", "REGRESSION_AFTER_FALSE_CHALLENGE",
     "adjudicate", "validate_result", "register_adjudicator", "adjudicator_for",
     "defect_scan_for", "domain_module", "supported_classes_for",
-    "classes_without_lines_for",
+    "classes_without_lines_for", "repair_obligation_for",
 ]

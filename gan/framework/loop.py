@@ -38,6 +38,7 @@ import inspect
 import hashlib
 import glob
 import json
+import math
 import os
 import random
 import re
@@ -104,26 +105,35 @@ def _challenge_val_scope(outer: Any) -> str:
 def _challenge_evidence(row: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """One episode row -> the ``_evidence_ok`` shape the contract validates.
 
-    ``qid_score_status`` is "ok" only for a PLAYED, non-aborted row: an aborted
-    episode carries ``progression: 0.0`` by construction (it was played and lost),
-    and reading that zero as evidence would manufacture "the defect is present in
-    the child" out of an infrastructure failure.
+    Only a played episode with valid progression is evidence. An infrastructure
+    abort must not be interpreted as a behavioral defect or its absence.
     """
-    if not isinstance(row, dict):
+    if not isinstance(row, dict) or not row.get("id"):
         return None
     points = row.get("progression")
-    try:
-        value = float(points) if points is not None else None
-    except (TypeError, ValueError):
-        value = None
-    aborted = bool(row.get("aborted"))
-    return {
-        "qid": str(row.get("id") or ""),
-        "points": value,
-        "qid_score_status": ("aborted" if aborted else "ok"),
-        "qid_coverage": (0.0 if value is None else 1.0),
-        "imputed": False,
-    }
+    if (type(points) not in (int, float) or not math.isfinite(points)
+            or not 0 <= points <= 1 or row.get("aborted") or row.get("imputed")
+            or row.get("stop_reason") == "aborted"):
+        return None
+    return {"qid": str(row["id"]), "points": points, "qid_score_status": "ok",
+            "qid_coverage": 1.0, "imputed": False}
+
+
+def _challenge_episode_rows(report: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    """Index episode evidence; a duplicate ID is ambiguous, even if one row looks valid."""
+    index = {}
+    seen = set()
+    for row in report.get("episodes") or []:
+        if not isinstance(row, dict) or not row.get("id"):
+            continue
+        eid = str(row["id"])
+        if eid in seen:
+            index.pop(eid, None)
+        else:
+            seen.add(eid)
+            if _challenge_evidence(row) is not None:
+                index[eid] = row
+    return index
 
 
 def _balrog_primitive(domain: str, defect_class: str, row: Dict[str, Any],
@@ -520,6 +530,10 @@ class GanLoop:
         self._attempt = uuid.uuid4().hex[:8]
         # role self-edit commits made by this run (audit)
         self._role_commits: Dict[str, str] = {}
+        # Frozen after role restoration at outer entry. Inner/challenge records
+        # must remain attributed to the design that actually ran them, even
+        # though self-improve mutates the live design before supernode write.
+        self._outer_versions: Dict[str, Optional[str]] = {}
         # -- outer-level selection (docs/14) ---------------------------------
         self.outer_select_enabled = bool(cfg.get("outer_select.enabled", False))
         self.tournament_k = int(cfg.get("outer_select.tournament_k", 3))
@@ -598,6 +612,20 @@ class GanLoop:
         self.lambda_novelty = float(cfg.get("fitness.lambda_novelty", 0.2))
         self.w1_calibration = float(cfg.get("fitness.w1_calibration", 0.6))
         self.w2_verdict_stability = float(cfg.get("fitness.w2_verdict_stability", 0.4))
+        self.challenge_fitness_enabled = bool(
+            cfg.get("challenge.fitness.enabled", False)) and bool(
+                self.domains and self.domains[0] == "imo_proof")
+        self.challenge_fitness_min_supported = int(
+            cfg.get("challenge.fitness.min_supported", 30))
+        self.challenge_fitness_min_determinate_rate = float(
+            cfg.get("challenge.fitness.min_determinate_rate", 0.8))
+        self.challenge_lambda_p = float(cfg.get("challenge.fitness.lambda_p", 0.10))
+        self.challenge_lambda_e = float(cfg.get("challenge.fitness.lambda_e", 0.05))
+        self.challenge_lambda_precision = float(
+            cfg.get("challenge.fitness.lambda_precision", 0.05))
+        self.challenge_val_min_delta = cfg.get("challenge.val_min_delta")
+        self.challenge_noop_repeats = max(0, int(
+            cfg.get("challenge.pilot_noop_repeats", 0) or 0))
         self._archive: Any = None
         self._outer_select_rng = random.Random()
         self.cooldown_window = int(cfg.get("outer_select.cooldown_window", 3))
@@ -652,8 +680,10 @@ class GanLoop:
         # exactly like one that was answered).
         # ------------------------------------------------------------------
         self.challenge_enabled = bool(cfg.get("challenge.enabled", False))
-        self.challenge_max_k = int(cfg.get("challenge.max_k", 0) or 0)
-        self.challenge_random_min = int(cfg.get("challenge.random_min", 1) or 0)
+        self.challenge_domain = (self.domains[0] if self.domains else "")
+        from gan.framework.challenge_questions import challenge_limits
+        self.challenge_max_k, self.challenge_random_min = challenge_limits(
+            cfg, self.challenge_domain)
         self.challenge_progression_tol = float(cfg.get("challenge.progression_tol", 0.0) or 0.0)
         self.challenge_metrics_cfg = {
             "min_supported": int(cfg.get("challenge.metrics.min_supported", 30) or 30),
@@ -680,7 +710,6 @@ class GanLoop:
             "determinate_min": float(
                 cfg.get("challenge.metrics.fitness.determinate_min", 0.8) or 0.0),
         }
-        self.challenge_domain = (self.domains[0] if self.domains else "")
         self._challenge_cfg_state = {"authorable": False, "reason": "disabled"}
         # Closed vocabularies the author may use (empty when authoring is off).
         self._challenge_defect_classes: List[str] = []
@@ -779,11 +808,6 @@ class GanLoop:
         # is the ACCESSOR, so the cache cannot share its name -- an attribute
         # shadowing the method turned every call into "dict is not callable".
         self._challenge_cache: Optional[Dict[str, Any]] = None
-        # Per-generation challenge ids THIS child actually reserved. Bounds the
-        # consume step to its own reservation (see `_challenge_consume`): with
-        # inner>1 the siblings share a parent, so an unbounded consume collided
-        # with a sibling's legitimate consumption and logged a false failure.
-        self._challenge_acquired: Dict[str, List[str]] = {}
         # Last challenge-val column (also stamped on the supernode): kept here so
         # the current outer can be read without re-opening the supernode file.
         self._challenge_val_last: Dict[str, Any] = {}
@@ -1134,6 +1158,34 @@ class GanLoop:
             return hashlib.sha256(data.encode("utf-8")).hexdigest()
         except Exception:  # noqa: BLE001 -- advisory stamp
             return None
+
+    def _capture_outer_versions(self, outer: int) -> Dict[str, Optional[str]]:
+        """Freeze active role design/code versions for one outer."""
+        from gan.framework import code_repo
+        roles_commit = None
+        roles_root = self._roles_root()
+        if roles_root:
+            try:
+                roles_commit = code_repo.current_commit(roles_root)
+            except Exception:  # noqa: BLE001 -- advisory metadata
+                roles_commit = None
+        self._outer_versions = {
+            "planner_design_hash": self._design_hash("planner"),
+            "evaluator_design_hash": self._design_hash("evaluator"),
+            "planner_commit": roles_commit,
+            "evaluator_commit": roles_commit,
+        }
+        self.log_event({"type": "outer_versions_frozen", "outer": outer,
+                        **self._outer_versions})
+        return dict(self._outer_versions)
+
+    def _frozen_role_version(self, role: str) -> str:
+        """Version identity required by challenge credit attribution (§2.10)."""
+        design = self._outer_versions.get(f"{role}_design_hash")
+        commit = self._outer_versions.get(f"{role}_commit")
+        if design and commit:
+            return f"{design}@{commit}"
+        return str(design or commit or "unknown")
 
     def _impute_score(self, parent: Optional[Node]) -> Optional[float]:
         """Impute a missing benchmark score: siblings' median, else parent score."""
@@ -2535,7 +2587,7 @@ class GanLoop:
                             "reason": "no issue cited by the author"})
             return "", ""
         target = issue_by_id.get(raw)
-        if target is None:
+        if target is None and raw == wanted:
             for qid, it in issue_by_id.items():
                 if bare(qid) == wanted:
                     target = it
@@ -2576,8 +2628,7 @@ class GanLoop:
             # nothing. Recorded before the early return (docs/21 §16).
             self._challenge_authoring_round(genid, 0, 0)
             return []
-        report = self._challenge_report(genid)
-        rows = [r for r in (report.get("episodes") or []) if isinstance(r, dict)]
+        rows = list(_challenge_episode_rows(self._challenge_report(genid)).values())
         if not rows:
             # NO usable report = this generation's evidence does not exist, so no
             # family can be citable and no question can be adjudicated. Say THAT,
@@ -2598,6 +2649,8 @@ class GanLoop:
         cfg = self._challenge_domain_cfg()
         admitted: List[Dict[str, Any]] = []
         qids: List[str] = []
+        pairs: List[Dict[str, Any]] = []
+        author_criteria: List[str] = []
         # ISSUE ↔ CHALLENGE JOIN (docs/21 §19). The tool already checked the
         # citation against the issues reported this round; it is re-checked HERE
         # because the loop owns the ledger, the tool is agent-reachable code, and
@@ -2610,8 +2663,32 @@ class GanLoop:
                 issue_by_id[str(it["issue_id"]).strip()] = it
         try:
             ledger = self._challenge_data()
+            evaluator_version = self._design_hash("evaluator") or "unknown"
             seen_instances = [row for row in (ledger.get("challenges") or {}).values()
                               if isinstance(row, dict)]
+            previous = {
+                (row.get("defect_class"), row.get("family")): row
+                for row in seen_instances
+                if str(row.get("producer_node")) == str(genid) and row.get("outer") == outer
+                and row.get("producer_evaluator_version") == evaluator_version
+            }
+            used_seeds, used_prints = [], []
+            from utils.episode_seed import split_episode_id
+            seed_path = paths.ckpt_dir(self.output_dir)
+            with open(os.path.join(seed_path, "sample_seed.json"), encoding="utf-8") as stream:
+                seed_info = json.load(stream)
+            fixed_ids = (list(seed_info.get("anchor_ids") or [])
+                         + list(seed_info.get("eval_episode_ids") or []))
+            used_seeds.extend(split_episode_id(eid)[1] for eid in fixed_ids)
+            for other in seen_instances:
+                for side in ("train", "eval"):
+                    instance = (other.get("instances") or {}).get(side) or {}
+                    if instance.get("seed") is not None:
+                        used_seeds.append(int(instance["seed"]))
+                    if instance.get("grid_sha1"):
+                        used_prints.append(str(instance["grid_sha1"]))
+            base_seed = int(seed_info["base_seed"]) + int(genid)
+            lines = self._challenge_lines(cfg)
             for proposal in proposals:
                 defect_class = str(proposal.get("defect_class") or "")
                 link_id, link_key = self._challenge_resolve_issue(
@@ -2636,77 +2713,68 @@ class GanLoop:
                                     "family": str(proposal.get("family") or ""),
                                     "reason": str(e)[:400]})
                     continue
-                # The framework picks WHICH episode the claim is about: the first
-                # cited-family episode where the defect primitive actually fired.
-                qid = ""
-                for r in rows:
-                    if str(r.get("task") or "") != row["family"]:
-                        continue
-                    present = _balrog_primitive(self.challenge_domain, defect_class, r,
-                                                self._challenge_lines(cfg))
-                    if present:
-                        qid = str(r.get("id") or "")
-                        if qid:
-                            break
-                if not qid:
+                old = previous.get((defect_class, row["family"])) or {}
+                pair = old.get("instances")
+                qid = str(old.get("qid") or "")
+                if not pair:
+                    # Freeze only after both generated instances AND the old
+                    # diagnosis episode can be placed in the same difficulty band.
+                    for evidence in rows:
+                        if (evidence.get("task") != row["family"]
+                                or _balrog_primitive(self.challenge_domain, defect_class,
+                                                     evidence, lines) is not True):
+                            continue
+                        qid = str(evidence["id"])
+                        try:
+                            generated = _challenge_questions.materialize_pair(
+                                row, domain=self.challenge_domain, domain_cfg=cfg,
+                                base_seed=base_seed, exclude_seeds=used_seeds,
+                                exclude_fingerprints=used_prints, source_id=qid)
+                        except _challenge_questions.ChallengeAdmissionError:
+                            continue
+                        pair = {key: generated[key] for key in ("source", "train", "eval", "band")}
+                        break
+                if not pair or not qid:
                     self.log_event({"type": "challenge_rejected", "genid": str(genid),
-                                    "defect_class": defect_class,
-                                    "family": row["family"],
-                                    "reason": "no_offending_episode_found"})
+                                    "defect_class": defect_class, "family": row["family"],
+                                    "reason": "no_comparable_source_and_instance_pair"})
                     continue
                 admitted.append(row)
                 qids.append(qid)
+                pairs.append(pair)
+                render = _challenge_adjudication.repair_obligation_for(self.challenge_domain)
+                author_criteria.append(row["repair_criterion"])
+                if render is not None:
+                    row["repair_criterion"] = render(
+                        defect_class, lines, self.challenge_progression_tol)
+                for side in ("train", "eval"):
+                    used_seeds.append(int(pair[side]["seed"]))
+                    used_prints.append(str(pair[side]["grid_sha1"]))
             if not admitted:
                 self._challenge_authoring_round(genid, len(proposals), 0)
                 return []
+
+            # Stage the entire admission. A failed materialization or a ledger
+            # conflict cannot leave an unplayable LOCKED row in the live cache.
+            staged = deepcopy(ledger)
             ids = _challenge_ledger_mod.lock(
-                ledger, domain=self.challenge_domain, outer=outer,
-                producer_node=genid,
-                evaluator_version=self._design_hash("evaluator") or "unknown",
-                challenges=admitted,
-                allowed_families=sorted({r["family"] for r in admitted}),
+                staged, domain=self.challenge_domain, outer=outer,
+                producer_node=genid, evaluator_version=evaluator_version,
+                challenges=admitted, allowed_families={r["family"] for r in admitted},
                 max_k=self.challenge_max_k, qids=qids)
-            # Materialize NOW (still blind): the instance pair is framework-chosen
-            # and its seeds must not collide with the frozen anchor / eval core or
-            # with each other.
-            used_seeds: List[int] = []
-            used_prints: List[str] = []
-            for other in seen_instances:
-                inst = other.get("instances") or {}
-                for side in ("train", "eval"):
-                    row_i = inst.get(side) if isinstance(inst, dict) else None
-                    if isinstance(row_i, dict):
-                        used_seeds.append(int(row_i.get("seed") or 0))
-                        used_prints.append(str(row_i.get("grid_sha1") or ""))
+            for cid, pair, criterion in zip(ids, pairs, author_criteria):
+                record = staged["challenges"][cid]
+                record.setdefault("author_repair_criterion", criterion)
+                if record.get("instances") != pair:
+                    _challenge_ledger_mod.attach_instances(staged, challenge_id=cid, instances=pair)
+            _challenge_ledger_mod.save(self.output_dir, staged, self.ledger_writer,
+                                       self.challenge_domain)
+            self._challenge_cache = staged
             for cid, row in zip(ids, admitted):
-                base_seed = int(self._run_base_seed() or 0) + int(genid) \
-                    if self._run_base_seed() is not None else int(genid)
-                pair = _challenge_questions.materialize_pair(
-                    row, domain=self.challenge_domain, domain_cfg=cfg,
-                    base_seed=base_seed, exclude_seeds=used_seeds,
-                    exclude_fingerprints=used_prints)
-                _challenge_ledger_mod.attach_instances(
-                    ledger, challenge_id=cid, instances={
-                        "train": pair["train"], "eval": pair["eval"],
-                        "band": pair.get("band"),
-                    })
-                used_seeds.extend([int(pair["train"]["seed"]), int(pair["eval"]["seed"])])
-                used_prints.extend([str(pair["train"]["grid_sha1"]),
-                                    str(pair["eval"]["grid_sha1"])])
-                self.log_event({
-                    "type": "challenge_locked", "genid": str(genid),
-                    "challenge_id": cid,
-                    "defect_class": row["defect_class"], "family": row["family"],
-                    "qid": qids[ids.index(cid)] if cid in ids else "",
-                    # linkage (docs/21 §19): "" = unlinked, already logged as
-                    # `challenge_unlinked`
-                    "issue_id": row.get("issue_id") or "",
-                    "issue_key": row.get("issue_key") or "",
-                    "train": pair["train"]["episode_id"],
-                    "eval": pair["eval"]["episode_id"],
-                    "band": pair.get("band"),
-                })
-            self._challenge_save()
+                self.log_event({"type": "challenge_locked", "genid": str(genid),
+                                "challenge_id": cid, "defect_class": row["defect_class"],
+                                "family": row["family"], "issue_id": row.get("issue_id"),
+                                "issue_key": row.get("issue_key")})
             self._challenge_authoring_round(genid, len(proposals), len(admitted))
             return ids
         except Exception as e:  # noqa: BLE001 -- challenge machinery never sinks a round
@@ -2715,17 +2783,6 @@ class GanLoop:
             # A framework failure is not an authoring miss: count the round only.
             self._challenge_authoring_round(genid, len(proposals), 0, judge=False)
             return []
-
-    def _run_base_seed(self) -> Optional[int]:
-        """The run-persistent base seed (challenge instance derivation root)."""
-        try:
-            with open(os.path.join(self.output_dir, "ckpt", "sample_seed.json"),
-                      "r", encoding="utf-8") as f:
-                info = json.load(f)
-            value = info.get("base_seed")
-            return int(value) if value is not None else None
-        except Exception:  # noqa: BLE001
-            return None
 
     def _challenge_available(self, parent: Any, genid: Any) -> List[Dict[str, Any]]:
         """Challenges the parent produced and this child must answer.
@@ -2737,23 +2794,18 @@ class GanLoop:
         """
         if not self.challenge_enabled or not self._challenge_cfg_state.get("authorable"):
             return []
-        acquired: List[str] = []
         try:
             ledger = self._challenge_data()
             rows = _challenge_ledger_mod.available_for_parent(
                 ledger, parent_node=getattr(parent, "genid", parent))
+            rows = [row for row in rows if all(
+                ((row.get("instances") or {}).get(side) or {}).get("episode_id")
+                for side in ("train", "eval"))]
             if not rows:
                 return []
             rows = _challenge_ledger_mod.reserve_for_child(
-                ledger, parent_node=getattr(parent, "genid", parent), child_node=genid)
-            # REMEMBER what THIS child actually acquired. Without this the
-            # consume step asked for the parent's challenges unconditionally and
-            # collided with a SIBLING that had already consumed them (inner=3 =>
-            # three children share one parent; measured 2026-11-22 on gen 4 and
-            # gen 5: `challenge_consume_failed: already consumed by another
-            # child`, which is the NORMAL case, not an error).
-            acquired = [str(r.get("challenge_id") or "") for r in rows]
-            self._challenge_acquired[str(genid)] = acquired
+                ledger, parent_node=getattr(parent, "genid", parent), child_node=genid,
+                challenge_ids=[row["challenge_id"] for row in rows])
             self._challenge_save()
         except Exception as e:  # noqa: BLE001 -- never block a plan on the ledger
             self.log_event({"type": "challenge_available_failed", "genid": str(genid),
@@ -2779,9 +2831,9 @@ class GanLoop:
                                 "genid": str(genid), "count": len(train_ids),
                                 "challenge_ids": [r["challenge_id"] for r in out]})
             except Exception as e:  # noqa: BLE001 -- refused registration = no question
+                self._challenge_release(genid)
                 self.log_event({"type": "challenge_episodes_unregistered",
-                                "genid": str(genid),
-                                "error": f"{type(e).__name__}: {e}"[:400]})
+                                "genid": str(genid), "error_type": type(e).__name__})
                 return []
         return out
 
@@ -2795,12 +2847,11 @@ class GanLoop:
         other child and its ``max_k`` slot spent for nothing. The next child now
         reserves and consumes the SAME materialized question.
         """
-        if not self.challenge_enabled:
+        if not self.challenge_enabled or not self._challenge_cfg_state.get("authorable"):
             return
         try:
             n = _challenge_ledger_mod.release_for_child(
                 self._challenge_data(), child_node=genid)
-            getattr(self, "_challenge_acquired", {}).pop(str(genid), None)
             if n:
                 self._challenge_save()
                 self.log_event({"type": "challenge_released", "genid": str(genid),
@@ -2809,37 +2860,54 @@ class GanLoop:
             self.log_event({"type": "challenge_release_failed", "genid": str(genid),
                             "error": f"{type(e).__name__}: {e}"[:300]})
 
-    def _challenge_consume(self, parent: Any, genid: Any,
-                           plan_result: Dict[str, Any]) -> None:
-        """Consume the reservation once the plan session actually ran.
-
-        Bounded to the ids THIS child acquired: a sibling generation of the same
-        parent legitimately holds the parent's only challenge, and asking for it
-        again raised "already consumed by another child" -- an event that reads
-        like state corruption but meant "nothing to do". Consuming nothing is a
-        no-op with no event, so `challenge_consume_failed` is a real signal again.
-        """
-        if not self.challenge_enabled:
-            return
-        acquired = list(getattr(self, "_challenge_acquired", {}).get(str(genid)) or [])
-        if not acquired:
-            return
+    def _challenge_consume(self, parent: Any, child: Node,
+                           challenges: List[Dict[str, Any]]) -> List[str]:
+        """Consume once the frozen train episode appears in the actual harness plan."""
+        if not challenges or not self._authored_challenges_enabled():
+            return []
+        ledger = self._challenge_data()
         try:
-            ledger = self._challenge_data()
+            with open(os.path.join(paths.runs_dir(self.output_dir, child.genid),
+                                   "episode_plan.json"), encoding="utf-8") as stream:
+                plan = json.load(stream)
+            planned = [str(item["id"]) for item in plan["episodes"]
+                       if isinstance(item, dict) and item.get("id")]
+        except (OSError, ValueError, TypeError, KeyError):
+            planned = []
+        ids = []
+        for item in challenges:
+            cid = item["challenge_id"]
+            row = ledger["challenges"][cid]
+            eid = row["instances"]["train"]["episode_id"]
+            if planned.count(str(eid)) == 1:
+                ids.append(cid)
+            else:
+                self.log_event({"type": "challenge_train_not_scheduled",
+                                "genid": str(child.genid), "challenge_id": cid})
+        if ids:
             _challenge_ledger_mod.consume_for_child(
-                ledger, parent_node=getattr(parent, "genid", parent), child_node=genid,
+                ledger, parent_node=parent.genid, child_node=child.genid,
                 planner_version=self._design_hash("planner") or "unknown",
-                challenge_ids=acquired)
-            getattr(self, "_challenge_acquired", {}).pop(str(genid), None)
+                challenge_ids=ids)
             self._challenge_save()
-            responses = plan_result.get("challenge_responses") or []
-            self.log_event({"type": "challenge_consumed", "genid": str(genid),
-                            "responses": len(responses),
-                            "challenge_ids": acquired})
-        except Exception as e:  # noqa: BLE001
-            self.log_event({"type": "challenge_consume_failed", "genid": str(genid),
-                            "challenge_ids": acquired,
-                            "error": f"{type(e).__name__}: {e}"[:400]})
+            self.log_event({"type": "challenge_consumed", "genid": str(child.genid),
+                            "challenge_ids": ids})
+        self._challenge_release(child.genid)
+        return ids
+
+    def _audit_authored_challenge_change(self, challenges, plan_result):
+        """Check submitted edits before running them; return only a public reason."""
+        if not challenges:
+            return None
+        records = self._challenge_data()["challenges"]
+        ids = []
+        for item in challenges:
+            row = records[item["challenge_id"]]
+            ids.append(row.get("qid") or "")
+            ids.extend(row["instances"][side]["episode_id"] for side in ("train", "eval"))
+        audit = _challenge_ledger_mod.audit_hardcoding(
+            ids, patch=plan_result.get("patch"), config=plan_result.get("config"))
+        return audit.get("reason") if audit.get("hard_gate") else None
 
     def _challenge_settle(self, parent: Any, child: Node, outer: int) -> None:
         """Adjudicate the challenges this generation was asked to answer.
@@ -2848,259 +2916,226 @@ class GanLoop:
         (``qid``), the child side from the fresh ``instances.train`` episode --
         no extra episode is ever run for this (decision D2 scheme b).
         """
-        if not self.challenge_enabled:
+        if not self.challenge_enabled or not self._challenge_cfg_state.get("authorable"):
             return
         adjudicate = _challenge_adjudication.adjudicator_for(self.challenge_domain)
         if adjudicate is None:
             return
-        try:
-            ledger = self._challenge_data()
-            rows = [r for r in (ledger.get("challenges") or {}).values()
-                    if isinstance(r, dict)
-                    and str(r.get("consumed_child_node")) == str(child.genid)]
-            if not rows:
-                return
-            cfg = self._challenge_domain_cfg()
-            lines = self._challenge_lines(cfg)
-            contract = cfg.get("output_contract") or {}
-            parent_report = self._challenge_report(getattr(parent, "genid", parent))
-            child_report = self._challenge_report(child.genid)
-            parent_rows = {str(r.get("id")): r for r in
-                           (parent_report.get("episodes") or []) if isinstance(r, dict)}
-            child_rows = {str(r.get("id")): r for r in
-                          (child_report.get("episodes") or []) if isinstance(r, dict)}
-            for row in rows:
-                inst = (row.get("instances") or {}).get("train") or {}
-                parent_row = parent_rows.get(str(row.get("qid") or ""))
-                child_row = child_rows.get(str(inst.get("episode_id") or ""))
-                item = {
-                    **row,
-                    "defect_lines": lines,
-                    "parent_row": parent_row,
-                    "child_row": child_row,
-                    "progression_tol": self.challenge_progression_tol,
-                    "patch": (child.meta or {}).get("patch") or "",
-                    "config": (child.meta or {}).get("config_dict") or {},
-                }
-                try:
-                    result = adjudicate(item,
-                                        _challenge_evidence(parent_row),
-                                        _challenge_evidence(child_row))
-                except Exception as e:  # noqa: BLE001 -- one bad row, not the batch
-                    self.log_event({"type": "challenge_settle_failed",
-                                    "genid": str(child.genid),
-                                    "challenge_id": row.get("challenge_id"),
-                                    "error": f"{type(e).__name__}: {e}"[:400]})
-                    continue
-                _challenge_ledger_mod.settle(
-                    ledger, challenge_id=row.get("challenge_id"), adjudication=result)
-                # WHY the settle could not decide, in the event itself. Measured
-                # need: a0_o3i3n2 logged `missing_or_unusable_grader_evidence`
-                # and finding out that BOTH rows were `aborted` required opening
-                # the reports by hand.
-                parent_ev = _challenge_evidence(parent_row)
-                child_ev = _challenge_evidence(child_row)
-                self.log_event({"type": "challenge_settled", "genid": str(child.genid),
-                                "outer": outer,
-                                "challenge_id": row.get("challenge_id"),
-                                "defect_class": row.get("defect_class"),
-                                "family": row.get("family"),
-                                "state": result.get("state"),
-                                "reason": result.get("reason"),
-                                "evidence": {
-                                    "parent_row": parent_row is not None,
-                                    "child_row": child_row is not None,
-                                    "parent_status": (parent_ev or {}).get(
-                                        "qid_score_status"),
-                                    "child_status": (child_ev or {}).get(
-                                        "qid_score_status"),
-                                }})
-            self._challenge_save()
-        except Exception as e:  # noqa: BLE001
-            self.log_event({"type": "challenge_settle_failed",
-                            "genid": str(getattr(child, "genid", "")),
-                            "error": f"{type(e).__name__}: {e}"[:400]})
+        ledger = self._challenge_data()
+        rows = self._consumed_episode_challenges(parent, child)
+        if not rows:
+            return
+        parent_rows = _challenge_episode_rows(self._challenge_report(parent.genid))
+        child_rows = _challenge_episode_rows(self._challenge_report(child.genid))
+        lines = self._challenge_lines()
+        checker_path = inspect.getsourcefile(adjudicate)
+        with open(checker_path, "rb") as stream:
+            checker_sha = hashlib.sha256(stream.read()).hexdigest()
+        for row in rows:
+            if row.get("adjudication") is not None:
+                continue  # A resumed generation cannot rewrite settled truth.
+            cid = row["challenge_id"]
+            pair = row.get("instances") or {}
+            source, train = pair.get("source") or {}, pair.get("train") or {}
+            source_id, train_id = row.get("qid"), train.get("episode_id")
+            parent_row, child_row = parent_rows.get(source_id), child_rows.get(train_id)
+            parent_ev, child_ev = _challenge_evidence(parent_row), _challenge_evidence(child_row)
+            band = pair.get("band") or {}
+            comparable = (
+                source.get("episode_id") == source_id
+                and all(instance.get("family") == row.get("family")
+                        and instance.get("solved") is True
+                        and bool(instance.get("grid_sha1"))
+                        and type(instance.get("num_dists")) is int
+                        and type(instance.get("optimal_steps")) is int
+                        and type(band.get("low")) is int and type(band.get("high")) is int
+                        and band["low"] <= instance["optimal_steps"] <= band["high"]
+                        for instance in (source, train))
+                and source.get("num_dists") == train.get("num_dists")
+                and source_id != train_id
+                and source.get("grid_sha1") != train.get("grid_sha1"))
+            reason = None
+            if not comparable:
+                reason = "source_and_train_difficulty_unverified"
+            elif (not parent_ev or not child_ev
+                  or parent_row.get("task") != row.get("family")
+                  or child_row.get("task") != row.get("family")):
+                reason = "missing_or_unusable_episode_evidence"
+            try:
+                if reason is None:
+                    result = _challenge_adjudication.validate_result(adjudicate(
+                        {**row, "defect_lines": lines, "parent_row": parent_row,
+                         "child_row": child_row,
+                         "progression_tol": self.challenge_progression_tol},
+                        parent_ev, child_ev))
+            except Exception:  # one malformed result must not leave the batch unsettled
+                reason = "mechanical_adjudication_failed"
+            if reason is not None:
+                result = {"state": _challenge_adjudication.UNDECIDABLE, "reason": reason}
+            result.update({
+                "adjudicator": "balrog_mechanical_v1",
+                "checker_sha256": checker_sha,
+                "evidence": {
+                    "parent_genid": str(parent.genid), "child_genid": str(child.genid),
+                    "parent_episode_id": source_id, "child_episode_id": train_id,
+                    "defect_lines": lines, "progression_tol": self.challenge_progression_tol,
+                    "source_train_comparable": comparable,
+                    "parent_row_sha256": hashlib.sha256(json.dumps(
+                        parent_row, sort_keys=True).encode()).hexdigest(),
+                    "child_row_sha256": hashlib.sha256(json.dumps(
+                        child_row, sort_keys=True).encode()).hexdigest(),
+                },
+            })
+            _challenge_ledger_mod.settle(ledger, challenge_id=cid, adjudication=result)
+            self.log_event({"type": "challenge_settled", "genid": str(child.genid),
+                            "outer": outer, "challenge_id": cid, "state": result["state"],
+                            "reason": result["reason"]})
+        self._challenge_save()
 
-    def _challenge_val_column(self, rows: Any, epub: Dict[str, Any],
-                              lines: Dict[str, float]) -> Dict[str, Any]:
-        """The generalization column for one cval round (pure; no I/O).
+    def _consumed_episode_challenges(self, parent: Node, candidate: Node) -> List[Dict[str, Any]]:
+        return [row for row in (self._challenge_data().get("challenges") or {}).values()
+                if isinstance(row, dict) and row.get("status") == "consumed"
+                and str(row.get("producer_node")) == str(parent.genid)
+                and str(row.get("consumed_child_node")) == str(candidate.genid)]
+
+    def _episode_validation_run(self, node: Node, outer: int, scope: str,
+                                **runner_kwargs) -> Optional[Node]:
+        """Run a persisted task snapshot in a private evaluation scope."""
+        from gan.framework import code_repo
+        meta = node.meta or {}
+        base = meta.get("task_code_commit") or meta.get("code_commit")
+        root = self._task_root()
+        config = meta.get("config_dict")
+        if str(node.genid) == "initial":
+            manifest = code_repo.read_manifest(self.output_dir)
+            base = base or ((manifest.get("task") or {}).get("commit")
+                            if manifest.get("layout") == "split" else manifest.get("commit"))
+            config = self._parent_config(node)
+        if not base or not root or not isinstance(config, dict):
+            self.log_event({"type": "challenge_eval_snapshot_missing", "outer": outer,
+                            "scope": scope, "genid": str(node.genid)})
+            return None
+        main_head = code_repo.current_commit(root)
+        try:
+            evaluated = self.eval_runner(
+                plan=self._empty_plan_result(config),
+                parent=node, genid=scope, base=base, **runner_kwargs)
+            if evaluated is not None and evaluated.meta.get("run_dir"):
+                try:
+                    trajectory.collect(evaluated.meta["run_dir"], f"gan_{scope}",
+                                       self.output_dir, f"{outer}_eval", scope)
+                except Exception as exc:
+                    self.log_event({"type": "challenge_eval_trajectory_failed", "scope": scope,
+                                    "error_type": type(exc).__name__})
+            return evaluated
+        finally:
+            code_repo.checkout(root, main_head)
+            self._rebuild_composed_view()
+            if not self.keep_workdirs:
+                prune.safe_rmtree(paths.work_dir(self.output_dir, scope),
+                                  label=f"challenge evaluation cleanup ({scope})",
+                                  event_path=paths.events_path(self.output_dir))
+
+    def _challenge_val_round(self, outer: int, candidate: Optional[Node] = None) -> None:
+        """Check the selected candidate on its own hidden siblings, separately from core val."""
+        if not self._authored_challenges_enabled() or candidate is None:
+            return
+        from gan.framework.supernode import load_supernode, update_supernode
+        if self.eval_runner is None or self.eval_runner is self.task_runner:
+            return
+        parent = self.task_tree.get(candidate.parent_genid)
+        if parent is None:
+            return
+        rows = self._consumed_episode_challenges(parent, candidate)
+        if not rows:
+            self.log_event({"type": "challenge_val_skipped", "outer": outer,
+                            "reason": "candidate_has_no_consumed_challenge",
+                            "candidate_genid": str(candidate.genid)})
+            return
+
+        hidden = {row["challenge_id"]: (row.get("instances") or {}).get("eval") or {}
+                  for row in rows}
+        ids = [item["episode_id"] for item in hidden.values() if item.get("episode_id")]
+        scope = _challenge_val_scope(outer)
+        evaluated = None
+        if ids:
+            try:
+                pinned = tx.register_challenge_val_episodes(
+                    self.output_dir, scope, ids, per_task=1,
+                    fallback_ids=self.eval_runner.fixed_episode_ids)
+                from utils.episode_seed import anchor_seeds_by_task
+                per_task = max(map(len, anchor_seeds_by_task(pinned).values()))
+                evaluated = self._episode_validation_run(
+                    candidate, outer, scope,
+                    fixed_episode_override={"episode_ids": pinned, "per_task": per_task})
+            except Exception as exc:
+                self.log_event({"type": "challenge_val_round_failed", "outer": outer,
+                                "scope": scope, "error_type": type(exc).__name__})
+        episodes = _challenge_episode_rows(self._challenge_report(scope)) if evaluated else {}
+        lines = self._challenge_lines()
+        column = {}
+        for row in rows:
+            cid = row["challenge_id"]
+            ep = episodes.get(hidden[cid].get("episode_id"))
+            present = (_balrog_primitive(self.challenge_domain, row["defect_class"], ep, lines)
+                       if ep is not None and ep.get("task") == row.get("family") else None)
+            column[cid] = self._challenge_val_entry(row, ep, present)
+            column[cid]["candidate_genid"] = str(candidate.genid)
+            column[cid]["parent_genid"] = str(parent.genid)
+        self._challenge_val_last = dict(column)
+        self.log_event({"type": "challenge_val_ready", "outer": outer, "scope": scope,
+                        "candidate_genid": str(candidate.genid), "challenges": len(column),
+                        "generalized": sum(v["generalized"] is True for v in column.values()),
+                        "generalized_blocked": sum(
+                            1 for v in column.values()
+                            if v.get("generalized_reason") == "train_not_supported"),
+                        "undecidable": sum(v["generalized"] is None for v in column.values()),
+                        "eval_defect_absent": sum(
+                            1 for v in column.values()
+                            if v.get("eval_defect_absent") is True)})
+        sn = load_supernode(self.output_dir, outer)
+        if sn:
+            sn.setdefault("benchmark", {})["challenge_val"] = column
+            update_supernode(self.output_dir, outer, sn, writer=self.ledger_writer)
+
+    def _challenge_val_entry(self, row: Dict[str, Any], ep: Optional[Dict[str, Any]],
+                             present: Optional[bool]) -> Dict[str, Any]:
+        """One cval column entry — pure, so the gating below is testable.
 
         GENERALIZATION IS CONDITIONAL ON THE TRAIN VERDICT (2026-11-24). It used
         to be `not present` on the eval instance ALONE, which reported
         "generalized" while the train side was UNDECIDABLE -- measured on
-        a0_o3i3n2 outer 2: gen 3's parent row and its train instance were BOTH
-        `aborted`, so nothing was ever adjudicated, yet the eval instance merely
-        stopped CYCLING (putnext's dominant failure is step-exhaustion, 84%) and
-        the column read `generalized: 1`. "The defect predicate is False" is not
-        "the defect is fixed": with no supported train verdict there is nothing
-        to generalize FROM, so the value is `None` plus a reason.
+        a0_o3i3n2 outer 2: the parent row and the train instance were BOTH
+        `aborted`, so nothing was ever adjudicated, yet the sibling instance
+        merely stopped CYCLING (putnext's dominant failure is step-exhaustion,
+        84%) and the column read `generalized: 1`. "The defect predicate is
+        False" is not "the defect is fixed": with no supported train verdict
+        there is nothing to generalize FROM.
 
-        Three outcomes, and the raw eval-side fact is always kept beside them
-        (`eval_defect_absent`) so "not claimable" never hides "what the sibling
-        actually looked like".
+        Three outcomes; the raw eval-side fact is always kept beside them
+        (`eval_defect_absent`), so "not claimable" never hides what the sibling
+        actually looked like.
         """
-        column: Dict[str, Any] = {}
-        for row in rows or ():
-            if not isinstance(row, dict):
-                continue
-            cid = str(row.get("challenge_id") or "")
-            inst = (row.get("instances") or {}).get("eval") or {}
-            ep = epub.get(str(inst.get("episode_id") or ""))
-            present = (_balrog_primitive(self.challenge_domain,
-                                         str(row.get("defect_class") or ""), ep, lines)
-                       if isinstance(ep, dict) else None)
-            adjudication = row.get("adjudication")
-            train_state = (adjudication.get("state")
-                           if isinstance(adjudication, dict) else None)
-            if train_state != _challenge_adjudication.VERIFIED_REPAIR:
-                generalized, why = None, "train_not_supported"
-            elif present is None:
-                generalized, why = None, "eval_undecidable"
-            else:
-                generalized, why = (not present), ""
-            column[cid] = {
-                "defect_class": row.get("defect_class"),
-                "family": row.get("family"),
-                "episode_id": inst.get("episode_id"),
-                "defect_present": present,
-                "progression": (ep or {}).get("progression"),
-                "aborted": bool((ep or {}).get("aborted")),
-                "train_state": train_state,
-                "generalized": generalized,
-                "generalized_reason": why,
-                "eval_defect_absent": (None if present is None else not present),
-            }
-        return column
-
-    def _challenge_val_round(self, outer: int) -> None:
-        """Play the challenges' ``instances.eval`` siblings with the supernode code.
-
-        Shape A of docs/21 §4.1: a dedicated fixed round whose episode plan is
-        the sibling instance of every challenge this outer's generations
-        answered. Why not extra slots in the core eval round: the frozen core must
-        stay byte-identical (``val_mean`` selects parents), and the harness runs
-        EVERY declared task, so squeezing in two episodes would change the core's
-        per-task count. Why a round at all (instead of the same batch): the
-        sibling is the GENERALIZATION check -- it must be played by the code
-        under evaluation and it must not be part of the exam the generation was
-        tuned on.
-
-        Result: ``benchmark.challenge_val`` per challenge id, never inside
-        ``val_mean``, never an input to fitness or parent selection.
-        """
-        if not self.challenge_enabled or not self._challenge_cfg_state.get("authorable"):
-            return
-        if self.eval_runner is None or self.eval_runner is self.task_runner:
-            # No dedicated evaluation runner = no fixed-root evaluation infra in
-            # this run; the sibling needs it. Recorded, never guessed.
-            self.log_event({"type": "challenge_val_skipped", "outer": outer,
-                            "reason": "no dedicated eval runner"})
-            return
-        eval_base = self._resolve_eval_base()
-        if eval_base is None:
-            self.log_event({"type": "challenge_val_skipped", "outer": outer,
-                            "reason": "no evaluation base"})
-            return
-        ledger = self._challenge_data()
-        rows = [r for r in (ledger.get("challenges") or {}).values()
-                if isinstance(r, dict) and r.get("status") == "consumed"
-                and (r.get("instances") or {}).get("eval")]
-        if not rows:
-            return
-        scope = _challenge_val_scope(outer)
-        ids: List[str] = []
-        for row in rows:
-            eid = str(((row.get("instances") or {}).get("eval") or {})
-                      .get("episode_id") or "")
-            if eid:
-                ids.append(eid)
-        if not ids:
-            return
-        # One fallback (frozen core) episode per task with NO challenge, so the
-        # harness's per-task launch stays deterministic instead of drawing a
-        # rotating episode for that task.
-        fallback = [str(x) for x in (getattr(self.eval_runner, "fixed_episode_ids", []) or [])]
-        try:
-            # The REGISTERED plan is what the broker pins for the harness, and it
-            # is the challenge episodes PLUS one fallback per task without one.
-            # The per-call override below must hand the runner THAT list, not the
-            # challenge-only one: `task_runner` compares the harness's actual plan
-            # against the override id-for-id and FAILS CLOSED on any difference
-            # ("the harness did not run the frozen episode set"). Measured
-            # 2026-11-21 (run #7, the first cval round that ever launched):
-            # `fixed_eval_plan_mismatch {expected: 1, got: 5, missing: 0}`, i.e.
-            # the exam was RIGHT and only the comparison list was short -- the
-            # round ran 5 correct episodes and was thrown away.
-            pinned = tx.register_challenge_val_episodes(
-                self.output_dir, scope, ids, per_task=1, fallback_ids=fallback)
-        except Exception as e:  # noqa: BLE001 -- registration refused = no round
-            self.log_event({"type": "challenge_val_unregistered", "outer": outer,
-                            "error": f"{type(e).__name__}: {e}"[:400]})
-            return
-        if not pinned:
-            return
-        initial = self.task_tree.get("initial")
-        plan_result = self._empty_plan_result(
-            self._parent_config(initial) if initial is not None else {})
-        if not (isinstance(self.eval_runner, DomainTaskRunner)
-                or self._accepts_kwarg(self.eval_runner, "fixed_episode_override")):
-            self.log_event({"type": "challenge_val_skipped", "outer": outer,
-                            "reason": "eval runner has no per-round episode override"})
-            return
-        # per_task must cover the largest per-task count actually pinned (a task
-        # with two challenges needs two slots); the fallback episodes fill the
-        # remaining tasks' single slot. Counted over the PINNED list so the
-        # number the runner checks is the number the harness used.
-        per_task = 1
-        counts: Dict[str, int] = {}
-        for raw in pinned:
-            task = str(raw).rsplit("#", 1)[0]
-            counts[task] = counts.get(task, 0) + 1
-        per_task = max([per_task] + list(counts.values()))
-        try:
-            node = self.eval_runner(
-                plan=plan_result, parent=initial, genid=scope, base=eval_base,
-                fixed_episode_override={"episode_ids": list(pinned),
-                                        "per_task": per_task})
-        except Exception as e:  # noqa: BLE001 -- advisory round
-            self.log_event({"type": "challenge_val_round_failed", "outer": outer,
-                            "scope": scope,
-                            "error": f"{type(e).__name__}: {e}"[:400]})
-            return
-        if node is None:
-            self.log_event({"type": "challenge_val_round_empty", "outer": outer,
-                            "scope": scope})
-            return
-        report = self._challenge_report(scope)
-        epub = {str(r.get("id")): r for r in (report.get("episodes") or [])
-                if isinstance(r, dict)}
-        lines = self._challenge_lines()
-        column = self._challenge_val_column(rows, epub, lines)
-        self._challenge_val_last = dict(column)
-        self.log_event({"type": "challenge_val_ready", "outer": outer,
-                        "scope": scope, "challenges": len(column),
-                        "generalized": sum(1 for v in column.values()
-                                           if v.get("generalized") is True),
-                        "generalized_blocked": sum(1 for v in column.values()
-                                                   if v.get("generalized_reason")
-                                                   == "train_not_supported"),
-                        "undecidable": sum(1 for v in column.values()
-                                           if v.get("generalized") is None),
-                        "eval_defect_absent": sum(1 for v in column.values()
-                                                  if v.get("eval_defect_absent") is True)})
-        try:
-            from gan.framework.supernode import load_supernode, update_supernode
-
-            sn = load_supernode(self.output_dir, outer)
-            if sn:
-                sn.setdefault("benchmark", {})["challenge_val"] = column
-                # Same ledger gate as every other supernode write (the token is
-                # threaded, never re-minted): a decision-grade artifact must not
-                # gain an unguarded writer just because the value is diagnostic.
-                update_supernode(self.output_dir, outer, sn, writer=self.ledger_writer)
-        except Exception as e:  # noqa: BLE001 -- the column is also in events
-            self.log_event({"type": "challenge_val_stamp_failed", "outer": outer,
-                            "error": f"{type(e).__name__}: {e}"[:300]})
+        adjudication = row.get("adjudication")
+        train_state = (adjudication.get("state")
+                       if isinstance(adjudication, dict) else None)
+        if train_state != _challenge_adjudication.VERIFIED_REPAIR:
+            generalized, why = None, "train_not_supported"
+        elif present is None:
+            generalized, why = None, "eval_undecidable"
+        else:
+            generalized, why = (not present), ""
+        return {
+            "defect_class": row.get("defect_class"),
+            "family": row.get("family"),
+            "defect_present": present,
+            "progression": (ep or {}).get("progression"),
+            "aborted": bool((ep or {}).get("aborted")),
+            "train_state": train_state,
+            "generalized": generalized,
+            "generalized_reason": why,
+            "eval_defect_absent": (None if present is None else not present),
+        }
 
     def _challenge_stats(self) -> Dict[str, Any]:
         """Cumulative challenge metrics -- OBSERVABILITY + the ONE wired term.
@@ -3120,7 +3155,7 @@ class GanLoop:
         generation whose published citable table was non-empty but which got no
         admitted challenge is recorded as ``challenge_authoring_missed``.
         """
-        if not self.challenge_enabled:
+        if not self.challenge_enabled or not self._challenge_cfg_state.get("authorable"):
             return {}
         try:
             ledger = self._challenge_data()
@@ -3220,6 +3255,267 @@ class GanLoop:
         except Exception:  # noqa: BLE001 -- advisory
             return []
 
+    def _authored_challenges_enabled(self) -> bool:
+        return bool(getattr(self, "challenge_enabled", False)
+                    and getattr(self, "_challenge_cfg_state", {}).get("authorable"))
+
+    def _proof_challenges_enabled(self) -> bool:
+        """Select the existing qid replay path, separate from authored episodes."""
+        domains = getattr(self, "domains", ["imo_proof"])
+        return bool(domains and domains[0] == "imo_proof")
+
+    def _available_parent_challenges(self, parent: Any) -> List[Dict[str, Any]]:
+        """Project unconsumed IMO challenges for the next planner session."""
+        if not getattr(self, "challenge_enabled", False) or not self._proof_challenges_enabled() or parent is None:
+            return []
+        from gan.framework import challenge_ledger
+        rows = challenge_ledger.available_for_parent(
+            challenge_ledger.load(self.output_dir), parent_node=parent.genid)
+        fields = ("challenge_id", "qid", "defect_type", "claim",
+                  "evidence_ref", "repair_criterion")
+        return [{key: row.get(key) for key in fields} for row in rows]
+
+    def _public_challenge_results(self, genids: Iterable[Any]) -> List[Dict[str, Any]]:
+        """Sanitized settled results; never projects private grader evidence."""
+        if not getattr(self, "challenge_enabled", False):
+            return []
+        from gan.framework import challenge_ledger
+        wanted = {str(genid) for genid in genids}
+        authored = self._authored_challenges_enabled()
+        fields = (("challenge_id", "defect_class", "family") if authored else
+                  ("challenge_id", "qid", "defect_type", "claim", "defect_class", "family"))
+        results = []
+        for row in (challenge_ledger.load(
+                self.output_dir, getattr(self, "challenge_domain", "imo_proof"))
+                    .get("challenges", {}).values()):
+            if (not isinstance(row, dict)
+                    or str(row.get("consumed_child_node")) not in wanted):
+                continue
+            adjudication = row.get("adjudication")
+            if not isinstance(adjudication, dict):
+                continue
+            results.append({
+                **{key: row.get(key) for key in fields},
+                "state": adjudication.get("state"),
+                "reason": (None if authored and adjudication.get("adjudicator") != "balrog_mechanical_v1"
+                           else adjudication.get("reason")),
+                "actionable": adjudication.get("actionable"),
+            })
+        return results
+
+    def _consume_parent_challenges(self, parent: Any, child: Any) -> List[str]:
+        """Bind and consume a parent's challenges on a successful direct child."""
+        if not getattr(self, "challenge_enabled", False) or not self._proof_challenges_enabled() or parent is None:
+            return []
+        from gan.framework import challenge_ledger
+        data = challenge_ledger.load(self.output_dir)
+        producer_rows = challenge_ledger.available_for_parent(
+            data, parent_node=parent.genid)
+        if not producer_rows:
+            return []
+        expected_qids = {str(row.get("qid")) for row in producer_rows}
+        actual_qids = {str(qid) for qid in (child.meta.get("sample_challenge_ids") or [])}
+        missing_qids = sorted(expected_qids - actual_qids)
+        if missing_qids:
+            raise challenge_ledger.ChallengeError(
+                "child train sample omitted parent challenge qid(s): "
+                + ", ".join(missing_qids))
+        rows = challenge_ledger.reserve_for_child(
+            data, parent_node=parent.genid, child_node=child.genid,
+            challenge_ids=[row.get("challenge_id") for row in producer_rows])
+        if not rows:
+            return []
+        challenge_ledger.save(self.output_dir, data, self.ledger_writer)
+        rows = challenge_ledger.consume_for_child(
+            data, parent_node=parent.genid, child_node=child.genid,
+            planner_version=self._frozen_role_version("planner"),
+            challenge_ids=[row.get("challenge_id") for row in producer_rows])
+        challenge_ledger.save(self.output_dir, data, self.ledger_writer)
+        return [str(row.get("challenge_id")) for row in rows]
+
+    def _lock_node_challenges(self, child: Any, ctx: Any, outer: int) -> List[str]:
+        """Lock evaluator proposals after the blind/reveal session completes."""
+        if not getattr(self, "challenge_enabled", False) or not self._proof_challenges_enabled():
+            return []
+        from gan.framework import challenge_ledger
+        data = challenge_ledger.load(self.output_dir)
+        ids = challenge_ledger.lock(
+            data,
+            outer=outer,
+            parent_node=child.genid,
+            evaluator_version=self._frozen_role_version("evaluator"),
+            challenges=list(getattr(ctx, "challenges", []) or []),
+            allowed_qids=list(child.meta.get("sampled_ids") or []),
+            max_k=self.challenge_max_k,
+        )
+        challenge_ledger.save(self.output_dir, data, self.ledger_writer)
+        return [str(value) for value in ids]
+
+    def _proof_challenge_evidence(self, node: Any, qid: Any) -> Dict[str, Any]:
+        archived_report = os.path.join(
+            paths.runs_dir(self.output_dir, node.genid), "report.json")
+        report_path = (archived_report if os.path.isfile(archived_report)
+                       else node.meta.get("report_path"))
+        points = self._read_per_question(node.genid).get(str(qid))
+        qid_evaluated = points is not None
+        return {
+            "qid": str(qid),
+            "points": points,
+            # Coverage/status are normally generation-wide.  Challenge
+            # adjudication must use the challenged qid's own evidence so an
+            # unrelated missing proof cannot make this edge undecidable.
+            "qid_coverage": 1.0 if qid_evaluated else 0.0,
+            "qid_score_status": "ok" if qid_evaluated else "missing",
+            "coverage": node.value.coverage,
+            "score_status": node.value.score_status,
+            "imputed": bool(node.meta.get("imputed")),
+            "report_path": report_path,
+        }
+
+    def _record_challenge_response_audit(
+            self, child: Any, parent: Any, challenges: List[Dict[str, Any]],
+            plan_result: Dict[str, Any], parent_cfg: Dict[str, Any]) -> None:
+        """Record planner stance separately from independently judged repair."""
+        expected = [str(row.get("challenge_id")) for row in challenges]
+        by_id: Dict[str, Dict[str, Any]] = {}
+        for row in plan_result.get("challenge_responses") or []:
+            if isinstance(row, dict):
+                cid = str(row.get("challenge_id") or "")
+                if cid and cid not in by_id:
+                    by_id[cid] = row
+        child_cfg = plan_result.get("config")
+        try:
+            config_changed = json.dumps(
+                child_cfg if isinstance(child_cfg, dict) else {},
+                ensure_ascii=False, sort_keys=True, default=str) != json.dumps(
+                parent_cfg if isinstance(parent_cfg, dict) else {},
+                ensure_ascii=False, sort_keys=True, default=str)
+        except (TypeError, ValueError):
+            config_changed = child_cfg != parent_cfg
+        observed_action = bool(child.meta.get("patch_applied")) or config_changed
+        acted_kinds = {"acted", "acted_differently"}
+        rows: List[Dict[str, Any]] = []
+        claimed_acted = observed = consistent = received = 0
+        for cid in expected:
+            response = by_id.get(cid)
+            kind = str(response.get("response_kind")) if response else None
+            has_response = kind is not None
+            claimed = kind in acted_kinds
+            matches = (claimed == observed_action) if has_response else False
+            claimed_acted += int(claimed)
+            observed += int(observed_action)
+            consistent += int(matches)
+            received += int(has_response)
+            rows.append({
+                "challenge_id": cid,
+                "claimed_response_kind": kind,
+                "response_received": has_response,
+                "observed_action": observed_action,
+                "response_consistent": matches,
+            })
+        total = len(expected)
+        audit = {
+            "challenge_count": total,
+            "response_received_count": received,
+            "claimed_acted_rate": (claimed_acted / total) if total else None,
+            "observed_action_rate": (observed / total) if total else None,
+            "response_consistency_rate": (consistent / total) if total else None,
+            "response_retry_attempted": bool(plan_result.get("challenge_response_retry")),
+            "challenge_response_deficit": (
+                received < total if self._authored_challenges_enabled()
+                else bool(total >= 5 and observed_action is False)),
+            "rows": rows,
+        }
+        child.meta["challenge_response_audit"] = audit
+        self.log_event({"type": "challenge_response_audit", "genid": str(child.genid),
+                        **{key: value for key, value in audit.items() if key != "rows"}})
+
+    def _settle_parent_challenges(self, parent: Any, child: Any) -> List[Dict[str, Any]]:
+        """Persist conservative parent/child challenge adjudications."""
+        if not getattr(self, "challenge_enabled", False) or not self._proof_challenges_enabled() or parent is None:
+            return []
+        from gan.framework import challenge_adjudication, challenge_ledger
+        data = challenge_ledger.load(self.output_dir)
+        rows = [row for row in data.get("challenges", {}).values()
+                if isinstance(row, dict)
+                and str(row.get("consumed_child_node")) == str(child.genid)]
+        verdicts: Dict[str, Dict[str, Any]] = {}
+        is_imo_proof = bool(self.domains) and self.domains[0] == "imo_proof"
+        if rows and is_imo_proof:
+            try:
+                verdicts = self.task_runner.adjudicate_proof_challenges(
+                    parent, child, rows, outer=int((child.meta or {}).get("outer_id")))
+            except Exception as exc:  # noqa: BLE001 -- becomes UNDECIDABLE
+                soft_fail(
+                    f"fixed challenge adjudicator failed for child {child.genid}: {exc}",
+                    event_path=paths.events_path(self.output_dir),
+                    event_type="challenge_adjudicator_failed",
+                    genid=str(child.genid),
+                )
+        settled: List[Dict[str, Any]] = []
+        for row in rows:
+            qid = str(row.get("qid"))
+            parent_evidence = self._proof_challenge_evidence(parent, qid)
+            child_evidence = self._proof_challenge_evidence(child, qid)
+            verdict = verdicts.get(str(row.get("challenge_id")))
+            if verdict is not None:
+                parent_evidence["challenge_verdict"] = verdict
+                child_evidence["challenge_verdict"] = verdict
+            if is_imo_proof:
+                from domains.imo import challenge_adjudication as domain_adjudication
+                result = domain_adjudication.adjudicate(
+                    row, parent_evidence, child_evidence)
+            else:
+                result = challenge_adjudication.adjudicate(
+                    row, parent_evidence, child_evidence,
+                    evidence_ref=(f"runs/{parent.genid}/report.json -> "
+                                  f"runs/{child.genid}/report.json"),
+                )
+            challenge_ledger.settle(
+                data, challenge_id=row.get("challenge_id"), adjudication=result)
+            settled.append({
+                "challenge_id": str(row.get("challenge_id")),
+                "qid": qid,
+                "state": result["state"],
+                "reason": result["reason"],
+                "modification_scope": result.get("modification_scope"),
+            })
+        if rows:
+            challenge_ledger.save(self.output_dir, data, self.ledger_writer)
+        return settled
+
+    def _challenge_metrics_for_outer(self, outer: int,
+                                     outer_genids: List[Any]) -> Dict[str, Any]:
+        """Compute pilot challenge metrics for challenges consumed this outer."""
+        if not self.challenge_enabled or not self._proof_challenges_enabled():
+            return {}
+        from gan.framework import challenge_adjudication, challenge_ledger, challenge_metrics
+        data = challenge_ledger.load(self.output_dir)
+        genids = {str(g) for g in outer_genids}
+        rows: List[Dict[str, Any]] = []
+        gains: Dict[str, float] = {}
+        for row in (data.get("challenges", {}).values() or []):
+            if not isinstance(row, dict) or row.get("status") != challenge_ledger.STATUS_CONSUMED:
+                continue
+            child_id = str(row.get("consumed_child_node") or "")
+            child = self.task_tree.get(child_id)
+            child_outer = str((child.meta or {}).get("outer_id")) if child else ""
+            if child_id not in genids and child_outer != str(outer):
+                continue
+            rows.append(row)
+            result = row.get("adjudication") or {}
+            if result.get("state") in {
+                    challenge_adjudication.VERIFIED_REPAIR,
+                    challenge_adjudication.VERIFIED_UNRESOLVED}:
+                parent = self.task_tree.get(str(row.get("producer_node")))
+                if parent is not None and child is not None:
+                    parent_points = self._read_per_question(parent.genid).get(str(row.get("qid")))
+                    child_points = self._read_per_question(child.genid).get(str(row.get("qid")))
+                    if parent_points is not None and child_points is not None:
+                        gains[str(row.get("challenge_id"))] = (
+                            float(child_points) - float(parent_points)) / 7.0
+        return challenge_metrics.compute(rows, gains)
+
     def _record_supernode(self, outer: int, outer_genids: List[Any]) -> None:
         """Aggregate + persist the per-outer supernode (advisory sink)."""
         try:
@@ -3237,6 +3533,7 @@ class GanLoop:
             coverage = None
             op_dist: Dict[str, int] = {}
             response_kind: Dict[str, int] = {}
+            response_audits: List[Dict[str, Any]] = []
             issues: List[Dict[str, Any]] = []
             eval_points = set()
             predicted: List[float] = []
@@ -3262,6 +3559,9 @@ class GanLoop:
                     if isinstance(r, dict) and r.get("op") == "respond_issue" and r.get("response_kind"):
                         rk = str(r["response_kind"])
                         response_kind[rk] = response_kind.get(rk, 0) + 1
+                audit = (node.meta or {}).get("challenge_response_audit")
+                if isinstance(audit, dict):
+                    response_audits.append(audit)
                 fb = (node.meta or {}).get("feedback") or {}
                 issues.extend(fb.get("issues") or [])
                 eval_points.update(self._read_eval_points(g))
@@ -3310,6 +3610,31 @@ class GanLoop:
             except Exception:  # noqa: BLE001 -- advisory
                 tr = {"verified": 0, "hits": 0, "unsupported": 0, "judged": 0}
                 verdict_stability = None
+            challenge_stats = self._challenge_metrics_for_outer(outer, outer_genids)
+            response_total = sum(int(a.get("challenge_count") or 0)
+                                 for a in response_audits)
+            response_metrics = {
+                "challenge_count": response_total,
+                "claimed_acted_rate": (
+                    sum(float(a.get("claimed_acted_rate") or 0.0)
+                        * int(a.get("challenge_count") or 0)
+                        for a in response_audits) / response_total
+                    if response_total else None),
+                "observed_action_rate": (
+                    sum(float(a.get("observed_action_rate") or 0.0)
+                        * int(a.get("challenge_count") or 0)
+                        for a in response_audits) / response_total
+                    if response_total else None),
+                "response_consistency_rate": (
+                    sum(float(a.get("response_consistency_rate") or 0.0)
+                        * int(a.get("challenge_count") or 0)
+                        for a in response_audits) / response_total
+                    if response_total else None),
+                "response_retry_count": sum(
+                    bool(a.get("response_retry_attempted")) for a in response_audits),
+                "challenge_response_deficit_count": sum(
+                    bool(a.get("challenge_response_deficit")) for a in response_audits),
+            }
 
             # CHALLENGE WIRING (docs/21 §16). Two facts, one meaning:
             #
@@ -3328,7 +3653,7 @@ class GanLoop:
             challenge_block: Dict[str, Any] = {}
             vs_effective = verdict_stability
             try:
-                if self.challenge_enabled:
+                if self.challenge_enabled and self._challenge_cfg_state.get("authorable"):
                     cstats = self._challenge_stats()
                     if cstats and not cstats.get("error"):
                         blend = _challenge_metrics.blend_verdict_stability(
@@ -3390,18 +3715,34 @@ class GanLoop:
                 "challenge": challenge_block,
             }
 
+            if self._proof_challenges_enabled() and challenge_stats:
+                epayload["challenge"] = {
+                    key: challenge_stats.get(key)
+                    for key in ("state_counts", "supported_challenges",
+                                "undecidable_challenges", "challenge_precision_raw",
+                                "challenge_precision_smoothed", "evaluator_adversarial_score",
+                                "point_gain_count")
+                }
+
             payload = {
                 "outer": outer,
-                "planner_design_hash": self._design_hash("planner"),
-                "evaluator_design_hash": self._design_hash("evaluator"),
+                "code_layout": getattr(self.roots, "layout", "single"),
+                "planner_design_hash": (self._outer_versions.get("planner_design_hash")
+                                         or self._design_hash("planner")),
+                "evaluator_design_hash": (self._outer_versions.get("evaluator_design_hash")
+                                           or self._design_hash("evaluator")),
+                "planner_version_id": self._frozen_role_version("planner"),
+                "evaluator_version_id": self._frozen_role_version("evaluator"),
                 "designs": {
                     "planner": self._design_snapshot("planner"),
                     "evaluator": self._design_snapshot("evaluator"),
                 },
                 "code_commits": {
                     "task": task_commit,
-                    "planner": self._role_commits.get("planner") or roles_head,
-                    "evaluator": self._role_commits.get("evaluator") or roles_head,
+                    "planner": (self._outer_versions.get("planner_commit")
+                                 or roles_head),
+                    "evaluator": (self._outer_versions.get("evaluator_commit")
+                                   or roles_head),
                 },
                 "root_genid": str(outer_genids[0]) if outer_genids else None,
                 "subtree": [str(g) for g in outer_genids],
@@ -3419,6 +3760,7 @@ class GanLoop:
                     # evaluation set, identical for every supernode -> that is
                     # what ``fitness_p`` compares and what the selection orders by.
                     "val_mean": None,
+                    "planner_root_val_mean": None,
                     "val_std": None,
                     "val_n_valid": 0,
                     # Honest FACT, not configuration intent: only a dedicated
@@ -3431,8 +3773,31 @@ class GanLoop:
                     "val_anchor_ids": [],
                     "eval_baseline": None,   # filled by evaluate_on_root (B4)
                     "reevaluated": False,    # -> true after evaluate_on_root (B4)
+                    # IMO challenge protocol: paired task validation is filled
+                    # at the outer boundary after the candidate is selected.
+                    "task_val_mean": None,
+                    "task_parent_val_mean": None,
+                    "task_val_delta": None,
+                    "task_val_n_valid": 0,
+                    "task_val_question_n": 0,
+                    "task_val_candidate_genid": None,
+                    "task_val_parent_genid": None,
+                    "task_val_noop_deltas": [],
+                    "task_val_noop_abs_q75": None,
                 },
-                "planner_stats": {"op_dist": op_dist, "response_kind": response_kind},
+                "planner_stats": {
+                    "op_dist": op_dist,
+                    "response_kind": response_kind,
+                    "challenge": {
+                        key: challenge_stats.get(key)
+                        for key in ("state_counts", "supported_challenges",
+                                    "undecidable_challenges", "repair_rate_raw",
+                                    "repair_rate_smoothed",
+                                    "planner_adversarial_score",
+                                    "mean_anchor_point_gain", "point_gain_count")
+                    } if challenge_stats else {},
+                    "challenge_response": response_metrics,
+                },
                 "evaluator_stats": epayload,
             }
             record_supernode(self.output_dir, outer, payload, writer=self.ledger_writer)
@@ -3469,12 +3834,62 @@ class GanLoop:
                    if last >= outer - self.cooldown_window}
         try:
             from gan.framework.outer_select import select_and_restore
+            evaluator_fitness: Dict[int, float] = {}
+            if self.challenge_fitness_enabled:
+                from gan.framework import challenge_ledger, challenge_metrics
+                from gan.framework import fitness as F
+                from gan.framework.supernode import load_supernode
+                rows = list((challenge_ledger.load(self.output_dir)
+                             .get("challenges", {}).values()) or [])
+                activation = challenge_metrics.activation_status(
+                    rows, min_supported=self.challenge_fitness_min_supported,
+                    min_determinate_rate=self.challenge_fitness_min_determinate_rate)
+                if activation.get("active"):
+                    def version_metrics(sn: Dict[str, Any]) -> Dict[str, Any]:
+                        version = str(sn.get("evaluator_version_id")
+                                      or sn.get("evaluator_design_hash") or "")
+                        return challenge_metrics.compute([
+                            row for row in rows if isinstance(row, dict)
+                            and str(row.get("producer_evaluator_version") or "") == version
+                        ])
+
+                    ref_metrics = [version_metrics(ref) for oid in arch.reference
+                                   if (ref := load_supernode(self.output_dir, oid))]
+                    ref_adv = [float(value) for metrics in ref_metrics
+                               if isinstance((value := metrics.get(
+                                   "evaluator_adversarial_score")), (int, float))]
+                    ref_precision = [float(value) for metrics in ref_metrics
+                                     if isinstance((value := metrics.get(
+                                         "challenge_precision_smoothed")), (int, float))]
+                    for entry in arch.elite_entries():
+                        oid = int(entry["outer"])
+                        candidate = load_supernode(self.output_dir, oid)
+                        if not candidate:
+                            continue
+                        metrics = version_metrics(candidate)
+                        adv = metrics.get("evaluator_adversarial_score")
+                        precision = metrics.get("challenge_precision_smoothed")
+                        base = entry.get("fitness_e_base")
+                        if not isinstance(base, (int, float)):
+                            base = entry.get("fitness_e")
+                        if not isinstance(base, (int, float)):
+                            continue
+                        evaluator_fitness[oid] = float(base)
+                        if isinstance(adv, (int, float)):
+                            evaluator_fitness[oid] += self.challenge_lambda_e * F.z_ref(
+                                float(adv), ref_adv)
+                        if isinstance(precision, (int, float)):
+                            evaluator_fitness[oid] += self.challenge_lambda_precision * F.z_ref(
+                                float(precision), ref_precision)
+                self.log_event({"type": "challenge_fitness_selection", "outer": outer,
+                                "activation": activation,
+                                "dynamic_evaluator_candidates": len(evaluator_fitness)})
             sn, report = select_and_restore(
                 self.output_dir, arch, self._roles_root(), self.ledger_writer,
                 self._outer_select_rng, tournament_k=self.tournament_k,
                 max_tries=self.restore_max_tries,
                 tool_overlap_threshold=self.heal_tool_overlap,
-                exclude=exclude)
+                exclude=exclude, evaluator_fitness=evaluator_fitness)
             if sn is None:
                 self.log_event({"type": "outer_parent_none", "outer": outer,
                                 "reason": report.get("reason")})
@@ -3494,8 +3909,9 @@ class GanLoop:
         if not self.outer_select_enabled:
             return
         try:
-            from gan.framework.supernode import load_supernode
+            from gan.framework.supernode import load_supernode, update_supernode
             from gan.framework import fitness as F
+            from gan.framework import challenge_ledger, challenge_metrics
             sn = load_supernode(self.output_dir, outer)
             if not sn:
                 return
@@ -3508,13 +3924,95 @@ class GanLoop:
                 return
             refs = [r for o in arch.reference
                     if (r := load_supernode(self.output_dir, o)) is not None]
+            authored = self._authored_challenges_enabled()
+            all_challenges = (list((challenge_ledger.load(self.output_dir)
+                                    .get("challenges", {}).values()) or [])
+                              if self._proof_challenges_enabled() else
+                              list(self._challenge_data()["challenges"].values()) if authored else [])
+            activation = challenge_metrics.activation_status(
+                all_challenges,
+                min_supported=self.challenge_fitness_min_supported,
+                min_determinate_rate=self.challenge_fitness_min_determinate_rate)
+            outer_challenge = ((sn.get("planner_stats") or {}).get("challenge") or {})
+            gate = challenge_metrics.challenge_gate(
+                outer_challenge, gain_key=("mean_progression_gain" if authored
+                                           else "mean_anchor_point_gain"))
+            benchmark = sn.get("benchmark") or {}
+            val_n = len(benchmark.get("val_anchor_ids") or [])
+            # Balrog uses normalized progression, not the IMO 0–7 scale.
+            default_delta = (0.0 if authored else
+                             (2.0 / (7.0 * val_n)) if val_n > 0 else None)
+            configured_delta = (float(self.challenge_val_min_delta)
+                                if isinstance(self.challenge_val_min_delta, (int, float))
+                                else default_delta)
+            noop_q75 = benchmark.get("task_val_noop_abs_q75")
+            if isinstance(noop_q75, (int, float)) and configured_delta is not None:
+                configured_delta = max(configured_delta, float(noop_q75))
+            generalized_repair = bool(
+                gate.get("passed")
+                and configured_delta is not None
+                and isinstance(benchmark.get("task_val_delta"), (int, float))
+                and float(benchmark["task_val_delta"]) >= configured_delta
+                and (not authored or (
+                    benchmark["task_val_delta"] > 0
+                    and outer_challenge.get("candidate_genid") == benchmark.get("task_val_candidate_genid")
+                    and outer_challenge.get("parent_genid") == benchmark.get("task_val_parent_genid"))))
+            fitness_enabled = (self.challenge_fitness_enabled or
+                               (authored and bool(self.cfg.get("challenge.fitness.enabled", False))))
+            challenge_active = bool(fitness_enabled and activation.get("active"))
+            sn["challenge_fitness"] = {
+                "enabled": fitness_enabled,
+                "active": challenge_active,
+                "activation": activation,
+                "outer_gate": gate,
+                "generalized_repair": generalized_repair,
+                "val_min_delta": configured_delta,
+                "noop_abs_q75": noop_q75,
+            }
+            update_supernode(self.output_dir, outer, sn, writer=self.ledger_writer)
+            fp_base = F.fitness_p(sn, refs, beta=self.beta_variance,
+                                  lambda_=self.lambda_novelty,
+                                  novelty_k=self.novelty_k, x_ops=self.buckets[0])
+            fe_base = F.fitness_e(sn, refs, w1=self.w1_calibration,
+                                  w2=self.w2_verdict_stability,
+                                  lambda_=self.lambda_novelty,
+                                  novelty_k=self.novelty_k, x_ops=self.buckets[0])
             fp = F.fitness_p(sn, refs, beta=self.beta_variance,
                              lambda_=self.lambda_novelty,
-                             novelty_k=self.novelty_k, x_ops=self.buckets[0])
-            fe = F.fitness_e(sn, refs, w1=self.w1_calibration,
-                             w2=self.w2_verdict_stability,
-                             lambda_=self.lambda_novelty,
-                             novelty_k=self.novelty_k, x_ops=self.buckets[0])
+                             novelty_k=self.novelty_k, x_ops=self.buckets[0],
+                             challenge_active=challenge_active,
+                             lambda_adv=self.challenge_lambda_p,
+                             generalized_repair=generalized_repair)
+            # Evaluator credit belongs to the producer version. Use a current
+            # ledger snapshot for Pareto insertion so F_e_adv can affect
+            # archive survival, while retaining fitness_e_base unchanged;
+            # outer-select recomputes the same terms from the live ledger after
+            # later challenges settle.
+            fe = fe_base
+            if self.challenge_fitness_enabled and challenge_active and isinstance(fe_base, (int, float)):
+                def version_metrics(node: Dict[str, Any]) -> Dict[str, Any]:
+                    version = str(node.get("evaluator_version_id")
+                                  or node.get("evaluator_design_hash") or "")
+                    return challenge_metrics.compute([
+                        row for row in all_challenges if isinstance(row, dict)
+                        and str(row.get("producer_evaluator_version") or "") == version
+                    ])
+
+                candidate_metrics = version_metrics(sn)
+                reference_metrics = [version_metrics(ref) for ref in refs]
+                ref_adv = [float(value) for metrics in reference_metrics
+                           if isinstance((value := metrics.get(
+                               "evaluator_adversarial_score")), (int, float))]
+                ref_precision = [float(value) for metrics in reference_metrics
+                                 if isinstance((value := metrics.get(
+                                     "challenge_precision_smoothed")), (int, float))]
+                adv = candidate_metrics.get("evaluator_adversarial_score")
+                precision = candidate_metrics.get("challenge_precision_smoothed")
+                if isinstance(adv, (int, float)):
+                    fe += self.challenge_lambda_e * F.z_ref(float(adv), ref_adv)
+                if isinstance(precision, (int, float)):
+                    fe += self.challenge_lambda_precision * F.z_ref(
+                        float(precision), ref_precision)
             # An entry with no benchmark at all has NO comparable F_p: it would
             # never be pruned (_dominates returns False on None), would occupy a
             # per-cell capacity slot, and could win a tournament draw when its
@@ -3534,6 +4032,8 @@ class GanLoop:
                 "outer": outer,
                 "fitness_p": fp,
                 "fitness_e": fe,
+                "fitness_p_base": fp_base,
+                "fitness_e_base": fe_base,
                 "design_hash": sn.get("planner_design_hash"),
                 "op_dist": (sn.get("planner_stats") or {}).get("op_dist"),
                 "issues_per_task": (sn.get("evaluator_stats") or {}).get("issues_per_task"),
@@ -3542,6 +4042,13 @@ class GanLoop:
             arch.save()
             self.log_event({"type": "supernode_archived", "outer": outer,
                             "fitness_p": fp, "fitness_e": fe, "cell": key})
+            self.log_event({"type": "challenge_fitness_status", "outer": outer,
+                            "enabled": fitness_enabled,
+                            "active": challenge_active,
+                            "activation": activation,
+                            "outer_gate": gate,
+                            "generalized_repair": generalized_repair,
+                            "val_min_delta": configured_delta})
         except Exception as e:  # noqa: BLE001 -- advisory sink, never fatal
             soft_fail(f"archive upsert failed (outer {outer}): {e}",
                       event_path=paths.events_path(self.output_dir),
@@ -4004,6 +4511,7 @@ class GanLoop:
                 # an in-run measurement with an out-of-run one (and made the
                 # pre/post-evaluation numbers incomparable).
                 sn["benchmark"]["val_mean"] = result["mean"]
+                sn["benchmark"]["planner_root_val_mean"] = result["mean"]
                 sn["benchmark"]["val_std"] = result["std"]
                 sn["benchmark"]["val_n_valid"] = result["n_valid"]
                 sn["benchmark"]["val_subset"] = (
@@ -4045,8 +4553,161 @@ class GanLoop:
                 close = getattr(eval_planner, "close", None)
                 if close is not None and eval_planner is not self.planner:
                     close()
-            except Exception:  # noqa: BLE001 -- advisory
+            except Exception:  # noqa: BLE001 -- advisory cleanup
                 pass
+
+    def _evaluate_task_pair_val(self, outer: int, outer_genids: List[Any], *,
+                                branch_limit: int, depth_limit: int,
+                                method: str, ucb_c: float,
+                                depth_penalty: float, cost_penalty: float,
+                                lcb_delta: float, lcb_z: float) -> Optional[Node]:
+        """Evaluate the selected task candidate and its direct parent together.
+
+        Reuses the fixed evaluation runner with persisted task snapshots and an
+        empty plan. Authored episodes also return the selected node for hidden
+        validation; neither evaluation round becomes a task-tree node.
+        """
+        authored = self._authored_challenges_enabled()
+        if (not self.challenge_enabled or not (authored or self._proof_challenges_enabled())
+                or self.eval_runner is None or self.eval_runner is self.task_runner):
+            return None
+        fixed_ids = list(getattr(self.eval_runner,
+                                 "fixed_episode_ids" if authored else "fixed_question_ids",
+                                 None) or [])
+        if not fixed_ids:
+            return None
+        candidate = None
+        try:
+            from gan.framework import code_repo
+            from gan.framework.supernode import load_supernode, update_supernode
+
+            report: Dict[str, Any] = {}
+            exclude = {"initial"}
+            if authored:
+                current = {str(g) for g in outer_genids}
+                exclude.update(str(g) for g in self.task_tree.nodes if str(g) not in current)
+            candidates = self.task_tree.select_parents(
+                k=1, branch_limit=branch_limit, depth_limit=depth_limit,
+                method=method, ucb_c=ucb_c, depth_penalty=depth_penalty,
+                cost_penalty=cost_penalty, outer_id=outer,
+                exclude=exclude,
+                lcb_delta=lcb_delta, lcb_z=lcb_z, report=report)
+            candidate = candidates[0] if candidates else None
+            if candidate is None:
+                self.log_event({"type": "task_pair_val_skipped", "outer": outer,
+                                "reason": "no_candidate", "selection": report})
+                return
+            parent = (self.task_tree.get(candidate.parent_genid)
+                      if candidate.parent_genid is not None else
+                      self.task_tree.get("initial"))
+            if parent is None:
+                self.log_event({"type": "task_pair_val_skipped", "outer": outer,
+                                "reason": "no_direct_parent",
+                                "candidate": str(candidate.genid)})
+                return
+
+            task_root = self._task_root()
+            main_head = None
+            if task_root and not authored:
+                main_head = code_repo.current_commit(task_root)
+
+            def run_node(node: Any, label: str) -> Optional[Dict[str, Any]]:
+                genid = f"taskval_outer{outer}_{label}"
+                if authored:
+                    evaluated = self._episode_validation_run(node, outer, genid)
+                    rows = _challenge_episode_rows(self._challenge_report(genid)) if evaluated else {}
+                    selected = [rows[eid]["progression"] for eid in fixed_ids if eid in rows]
+                    if not selected:
+                        return None
+                    return {"mean": statistics.mean(selected),
+                            "coverage": len(selected) / len(fixed_ids),
+                            "genid": str(node.genid)}
+                config = self._parent_config(node)
+                base = ((node.meta or {}).get("task_code_commit")
+                        or (node.meta or {}).get("code_commit")
+                        or self.eval_base_ref)
+                plan = {"records": [], "responses": [], "config": config,
+                        "patch": "", "patch_proposed": ""}
+                evaluated = self.eval_runner(
+                    plan=plan, parent=node, genid=genid, base=base)
+                if evaluated is None or evaluated.value.score is None:
+                    return None
+                if evaluated.value.score_status not in _MEASURED:
+                    return None
+                return {
+                    "mean": float(evaluated.value.score),
+                    "coverage": evaluated.value.coverage,
+                    "score_status": evaluated.value.score_status,
+                    "genid": str(node.genid),
+                }
+
+            try:
+                candidate_val = run_node(candidate, "candidate")
+                parent_val = run_node(parent, "parent")
+                noop_deltas: List[float] = []
+                noop_repeats = int(getattr(self, "challenge_noop_repeats", 0) or 0)
+                if (candidate_val is not None and noop_repeats
+                        and (not authored or candidate_val["coverage"] == 1.0)):
+                    for index in range(1, noop_repeats + 1):
+                        repeat = run_node(candidate, f"noop{index}")
+                        if repeat is not None and (not authored or repeat["coverage"] == 1.0):
+                            noop_deltas.append(float(repeat["mean"])
+                                                - float(candidate_val["mean"]))
+            finally:
+                if task_root and main_head:
+                    code_repo.checkout(task_root, main_head)
+                    self._rebuild_composed_view()
+            sn = load_supernode(self.output_dir, outer)
+            if not sn:
+                return
+            benchmark = sn.setdefault("benchmark", {})
+            benchmark["task_val_mean"] = (candidate_val or {}).get("mean")
+            benchmark["task_parent_val_mean"] = (parent_val or {}).get("mean")
+            benchmark["task_val_delta"] = (
+                candidate_val["mean"] - parent_val["mean"]
+                if candidate_val is not None and parent_val is not None
+                and (not authored or candidate_val["coverage"] == parent_val["coverage"] == 1.0)
+                else None)
+            if authored:
+                benchmark["task_val_candidate_coverage"] = (candidate_val or {}).get("coverage")
+                benchmark["task_val_parent_coverage"] = (parent_val or {}).get("coverage")
+                rows = self._consumed_episode_challenges(parent, candidate)
+                gains = {row["challenge_id"]: row["adjudication"]["progression_delta"]
+                         for row in rows if isinstance((row.get("adjudication") or {})
+                                                       .get("progression_delta"), (int, float))}
+                metrics = _challenge_metrics.compute(rows, gains)
+                metrics["mean_progression_gain"] = metrics.pop("mean_anchor_point_gain")
+                sn.setdefault("planner_stats", {})["challenge"] = {
+                    **metrics, "candidate_genid": str(candidate.genid),
+                    "parent_genid": str(parent.genid),
+                }
+            benchmark["task_val_n_valid"] = int(candidate_val is not None) + int(parent_val is not None)
+            benchmark["task_val_question_n"] = len(fixed_ids)
+            benchmark["task_val_candidate_genid"] = str(candidate.genid)
+            benchmark["task_val_parent_genid"] = str(parent.genid)
+            benchmark["task_val_noop_deltas"] = noop_deltas
+            if noop_deltas:
+                absolute = sorted(abs(value) for value in noop_deltas)
+                index = max(0, min(len(absolute) - 1,
+                                   int(0.75 * len(absolute) + 0.999999) - 1))
+                benchmark["task_val_noop_abs_q75"] = absolute[index]
+            else:
+                benchmark["task_val_noop_abs_q75"] = None
+            update_supernode(self.output_dir, outer, sn, writer=self.ledger_writer)
+            self.log_event({
+                "type": "task_pair_val_recorded", "outer": outer,
+                "candidate_genid": str(candidate.genid),
+                "parent_genid": str(parent.genid),
+                "task_val_mean": benchmark["task_val_mean"],
+                "task_parent_val_mean": benchmark["task_parent_val_mean"],
+                "task_val_delta": benchmark["task_val_delta"],
+                "n_valid": benchmark["task_val_n_valid"],
+            })
+        except Exception as e:  # noqa: BLE001 -- diagnostic val is advisory
+            soft_fail(f"task pair val failed (outer {outer}): {e}",
+                      event_path=paths.events_path(self.output_dir),
+                      event_type="task_pair_val_failed", outer=outer)
+        return candidate if authored else None
 
     def _refresh_roles(self, outer: int) -> None:
         """Rebuild planner/evaluator for a new outer generation (instance refresh).
@@ -4674,7 +5335,7 @@ class GanLoop:
         is the single most useful thing to say, and it stops the round from filing
         a claim that cannot be supported.
         """
-        if not self.challenge_enabled:
+        if not self.challenge_enabled or not self._challenge_cfg_state.get("authorable"):
             return {}
         if self.broker is None or not hasattr(self.broker, "challenge"):
             return {}
@@ -4731,6 +5392,7 @@ class GanLoop:
                 # just the trajectory replay) for the four shipped eval points;
                 # audit-file only, no evaluator-projection key is added.
                 "eval_point_results": list(getattr(ctx, "eval_point_results", []) or []),
+                "challenges": list(getattr(ctx, "challenges", []) or []),
             }
             d = paths.runs_dir(self.output_dir, child.genid)
             os.makedirs(d, exist_ok=True)
@@ -5007,6 +5669,7 @@ class GanLoop:
             # fresh role instances (design + tools + chat + workspace) for this outer
             self._select_outer_parent(outer)
             self._refresh_roles(outer)
+            self._capture_outer_versions(outer)
             # pin the outer's entry HEAD as the base for parent=initial children
             # (HEAD drifts to task-branch tips during the outer)
             self._pin_outer_base(outer)
@@ -5094,6 +5757,9 @@ class GanLoop:
                 self._parent_receipt = parent_receipt
                 self._parent_digest = (
                     None if cross_outer else parent_meta.get("feedback_digest"))
+                parent_challenges = self._available_parent_challenges(parent)
+                parent_challenge_results = self._public_challenge_results(
+                    [parent.genid])
                 parent_predicted_score = parent_meta.get("predicted_score")
                 parent_benchmark_score = parent_meta.get("benchmark_score")
                 evaluator_issues = (parent_feedback or {}).get("issues")
@@ -5182,6 +5848,28 @@ class GanLoop:
                             "inner": inner, "genid": str(genid),
                             "reason": "planner signature lacks require_deep_patch",
                         })
+                plan_challenge_kwargs: Dict[str, Any] = {}
+                if plan_challenges and self._accepts_kwarg(self.planner.plan, "challenges"):
+                    plan_challenge_kwargs["challenges"] = plan_challenges
+                if parent_challenges:
+                    if self._accepts_kwarg(self.planner.plan, "parent_challenges"):
+                        plan_challenge_kwargs["parent_challenges"] = parent_challenges
+                    else:
+                        self.log_event({
+                            "type": "challenge_projection_skipped",
+                            "seat": "planner", "genid": str(genid),
+                            "reason": "planner signature lacks parent_challenges",
+                        })
+                if parent_challenge_results:
+                    if self._accepts_kwarg(self.planner.plan, "challenge_results"):
+                        plan_challenge_kwargs["challenge_results"] = (
+                            parent_challenge_results)
+                    else:
+                        self.log_event({
+                            "type": "challenge_projection_skipped",
+                            "genid": str(genid),
+                            "reason": "planner signature lacks challenge_results",
+                        })
 
                 try:
                     if disable_plan:
@@ -5210,7 +5898,7 @@ class GanLoop:
                             max_tool_calls=plan_ck.get("plan_max_tool_calls", self.plan_max_tool_calls),
                             tool_repeat_limit=self.tool_repeat_limit,
                             carried_over=plan_carried,
-                            challenges=plan_challenges,
+                            **plan_challenge_kwargs,
                             **plan_cost_kwargs,
                         ) or {}
                 except code_repo.RepoIntegrityError:
@@ -5231,11 +5919,6 @@ class GanLoop:
                 # qualified id, so it still joins the parent issue in the digest
                 # and the ledger instead of becoming a silent "unjudged".
                 self._normalize_plan_issue_refs(plan_result, parent_feedback)
-                # The plan session ran -> the reservation is now a consumption
-                # (docs/21 D4: one generation, then closed forever). Recorded even
-                # when the planner answered nothing: "consumed with no stance" is
-                # a fact the stats read, not an absence.
-                self._challenge_consume(parent, genid, plan_result)
                 # Settled plan session -> cost ledger (A5). Success-only: a
                 # planner_failed round has no settled session to record. The
                 # close settles the summary AND clears the stamps in one place.
@@ -5245,9 +5928,30 @@ class GanLoop:
                     "planner", "plan", outer, genid,
                     cm_summary=plan_cm_summary)
 
+                audit_reason = self._audit_authored_challenge_change(plan_challenges, plan_result)
+                if audit_reason:
+                    self.log_event({"type": "challenge_modification_refused",
+                                    "genid": str(genid), "reason": audit_reason})
+                    self._archive_invalid("challenge_modification_hard_gate", parent, parents,
+                                          genid, audit_reason, outer=outer, inner=inner)
+                    self._save_checkpoint("inner", outer, inner)
+                    continue
+                task_challenge_kwargs: Dict[str, Any] = {}
+                if parent_challenges:
+                    if not self._accepts_kwarg(self.task_runner, "challenge_ids"):
+                        self._archive_invalid(
+                            "challenge_runner_incompatible", parent, parents,
+                            genid,
+                            "task runner signature lacks challenge_ids",
+                            outer=outer, inner=inner)
+                        self._save_checkpoint("inner", outer, inner)
+                        continue
+                    task_challenge_kwargs["challenge_ids"] = [
+                        str(row.get("qid")) for row in parent_challenges]
                 try:
-                    child = self.task_runner(plan=plan_result, parent=parent, genid=genid,
-                                             base=base)
+                    child = self.task_runner(
+                        plan=plan_result, parent=parent, genid=genid,
+                        base=base, **task_challenge_kwargs)
                 except code_repo.RepoIntegrityError:
                     raise  # undefined code tree: never degrade to task_runner_failed
                 except Exception as e:
@@ -5259,6 +5963,24 @@ class GanLoop:
                     self._save_checkpoint("inner", outer, inner)
                     continue
 
+                try:
+                    consumed_challenges = (self._challenge_consume(parent, child, plan_challenges)
+                                           if plan_challenges else
+                                           self._consume_parent_challenges(parent, child))
+                except Exception as e:
+                    self._archive_invalid("challenge_ledger_failed", parent, parents,
+                                          genid, str(e), outer=outer, inner=inner)
+                    self._save_checkpoint("inner", outer, inner)
+                    continue
+                child.meta["consumed_challenge_ids"] = consumed_challenges
+                if parent_challenges or plan_challenges:
+                    self._record_challenge_response_audit(
+                        child, parent, parent_challenges or plan_challenges, plan_result,
+                        # planner may mutate the local parent_cfg object in
+                        # place; reload the persisted parent snapshot for a
+                        # trustworthy config-diff comparison.
+                        self._parent_config(parent))
+
                 # DAG: record all parents used
                 child.parents = [p.genid for p in parents]
                 child.parent_genid = parent.genid
@@ -5267,15 +5989,33 @@ class GanLoop:
                 # Design stamp (docs/13 §2.2): outer + design hashes + three commits
                 # + which candidate pool supplied the parent (blood-lineage audit).
                 child.meta["outer_id"] = outer
-                child.meta["planner_design_hash"] = self._design_hash("planner")
-                child.meta["evaluator_design_hash"] = self._design_hash("evaluator")
+                child.meta["planner_design_hash"] = (
+                    self._outer_versions.get("planner_design_hash")
+                    or self._design_hash("planner"))
+                child.meta["evaluator_design_hash"] = (
+                    self._outer_versions.get("evaluator_design_hash")
+                    or self._design_hash("evaluator"))
                 child.meta["task_commit"] = child.meta.get("code_commit")
-                child.meta["planner_commit"] = self._role_commits.get("planner")
-                child.meta["evaluator_commit"] = self._role_commits.get("evaluator")
+                child.meta["planner_commit"] = self._outer_versions.get("planner_commit")
+                child.meta["evaluator_commit"] = self._outer_versions.get("evaluator_commit")
                 child.meta["source_pool"] = "global" if use_global else "subtree"
                 child.meta["deep_probe_required"] = require_deep_probe
                 child.meta["deep_probe_patch_proposed"] = bool(
                     plan_result.get("deep_probe_patch_proposed"))
+                # Deterministic qid/answer leakage is a planner-modification
+                # hard gate.  The task run is retained as evidence, but this
+                # child must never be promoted to a parent or evaluated as a
+                # successful repair.  The invalid-child path is local to this
+                # generation, so sibling children and the outer loop continue.
+                direct_audit = (child.meta.get("challenge_audit") or {})
+                if direct_audit.get("hard_gate"):
+                    self._finalize_invalid_node(
+                        child, "challenge_modification_hard_gate",
+                        str(direct_audit.get("reason") or
+                            "challenge modification audit triggered"),
+                        outer, inner)
+                    self._save_checkpoint("inner", outer, inner)
+                    continue
                 if base and self.code_root:
                     # audit: per-generation ref pinned by the patch application
                     self.log_event({"type": "code_branch", "genid": str(genid),
@@ -5285,6 +6025,15 @@ class GanLoop:
                                     "applied": bool(child.meta.get("patch_applied")),
                                     "ref_ok": child.meta.get("code_ref_ok", True),
                                     "ref_mode": child.meta.get("code_ref_mode", "")})
+
+                if plan_challenges and consumed_challenges:
+                    try:
+                        self._challenge_settle(parent, child, outer)
+                    except Exception as e:
+                        self._finalize_invalid_node(
+                            child, "challenge_adjudication_failed", type(e).__name__, outer, inner)
+                        self._save_checkpoint("inner", outer, inner)
+                        continue
 
                 # score / imputation / validity
                 self._finalize_child(child, parent)
@@ -5386,6 +6135,23 @@ class GanLoop:
                     # without the kwarg keeps the pre-C reveal rule — audited).
                     eval_cost_kwargs["reveal_max_tool_calls"] = \
                         eval_ck["evaluate_reveal_max_tool_calls"]
+                challenge_eval_kwargs: Dict[str, Any] = {}
+                if self.challenge_enabled and self._proof_challenges_enabled():
+                    challenge_fields = {
+                        "challenge_enabled": self.challenge_enabled,
+                        "challenge_domain": (self.domains[0] if self.domains else None),
+                        "challenge_allowed_qids": list(child.meta.get("sampled_ids") or []),
+                        "challenge_max_k": self.challenge_max_k,
+                    }
+                    if all(self._accepts_kwarg(self.evaluator.evaluate, key)
+                           for key in challenge_fields):
+                        challenge_eval_kwargs.update(challenge_fields)
+                    else:
+                        self.log_event({
+                            "type": "challenge_projection_skipped",
+                            "seat": "evaluator", "genid": str(genid),
+                            "reason": "evaluator signature lacks challenge parameters",
+                        })
                 try:
                     if disable_eval:
                         # A2: skip the evaluator — the planner's only signal
@@ -5433,6 +6199,7 @@ class GanLoop:
                             carried_over=([] if (text_feedback_off
                                                 or (parent_feedback or {}).get("issues"))
                                           else self._carried_over("evaluator")),
+                            **challenge_eval_kwargs,
                             **eval_cost_kwargs,
                         )
                 except code_repo.RepoIntegrityError:
@@ -5496,23 +6263,42 @@ class GanLoop:
                 # use the selected parent's history rather than loop order.
                 child.meta["predicted_score"] = getattr(ctx, "predicted_score", None)
                 child.meta["benchmark_score"] = child.value.score
+                from gan.framework import challenge_ledger
+                try:
+                    child.meta["challenge_ids"] = self._lock_node_challenges(
+                        child, ctx, outer)
+                except challenge_ledger.ChallengeError as e:
+                    self._archive_invalid("challenge_invalid", parent, parents,
+                                          genid, str(e), outer=outer, inner=inner)
+                    self._save_checkpoint("inner", outer, inner)
+                    continue
+                try:
+                    child.meta["challenge_adjudications"] = (
+                        self._settle_parent_challenges(parent, child))
+                except challenge_ledger.ChallengeError as e:
+                    self._archive_invalid("challenge_adjudication_failed", parent, parents,
+                                          genid, str(e), outer=outer, inner=inner)
+                    self._save_checkpoint("inner", outer, inner)
+                    continue
+                modification_gate_rows = [
+                    row for row in (child.meta.get("challenge_adjudications") or [])
+                    if row.get("modification_scope") in {
+                        "instance_specific_memory", "answer_leakage",
+                    }
+                ]
+                if modification_gate_rows:
+                    self._finalize_invalid_node(
+                        child, "challenge_modification_hard_gate",
+                        json.dumps(modification_gate_rows, ensure_ascii=False,
+                                   sort_keys=True), outer, inner)
+                    self._save_checkpoint("inner", outer, inner)
+                    continue
                 run_dir = paths.runs_dir(self.output_dir, genid)
                 os.makedirs(run_dir, exist_ok=True)
                 packet.save(os.path.join(run_dir, "packet.json"))
                 child.meta["packet_path"] = os.path.join(run_dir, "packet.json")
 
                 child.source_access_log = self._source_access_log(outer)
-                # CHALLENGE truth (docs/21 §5): now that the child's own episode
-                # rows exist, the mechanical adjudicator can decide each challenge
-                # this generation was asked to answer.
-                #
-                # It DOES now reach fitness, indirectly and only through ONE
-                # number (docs/21 §16): the settled states feed
-                # ``claim_accuracy``, which ``_record_supernode`` blends into
-                # ``verdict_stability_effective`` under a sample-size anneal. The
-                # verdict itself is still immutable and still never a direct
-                # reward -- there is no "repaired => points" path.
-                self._challenge_settle(parent, child, outer)
                 self.task_tree.add_node(child)
                 self._append_score(child)
                 self._write_eval(child, ctx, packet)
@@ -5625,16 +6411,37 @@ class GanLoop:
                                     "anchor_parent_points": anc_parent})
                     break
 
+            # Active-version boundary: record, evaluate, and archive the
+            # version that actually completed this outer's inner work before
+            # self-improvement produces the next candidate.
+            self._update_issue_ledger(outer, outer_genids)
+            self._record_supernode(outer, outer_genids)
+            self._evaluate_supernode(outer)
+            task_val_candidate = self._evaluate_task_pair_val(
+                outer, outer_genids,
+                branch_limit=bl, depth_limit=dl, method=method,
+                ucb_c=ucb_c, depth_penalty=depth_penalty,
+                cost_penalty=cost_penalty, lcb_delta=lcb_delta, lcb_z=lcb_z)
+            try:
+                self._challenge_val_round(outer, task_val_candidate)
+            except Exception as e:  # noqa: BLE001 -- retain the authored-val fail-soft boundary
+                self.log_event({"type": "challenge_val_failed", "outer": outer,
+                                "error": f"{type(e).__name__}: {e}"[:400]})
+            self._archive_supernode(outer)
+
             # ---------------- outer self-improvement ----------------
             # Each role's own instance assembly rides its self-improve
             # payload — the CURRENT outer's assembly state is visible at the
             # decision point (kept/adjusted eval_points / planner prompt).
             # The digests list is the experience stream; ``last_feedback`` is not
             # part of this payload.
+            public_challenge_results = self._public_challenge_results(outer_genids)
             recent_eval = {"digests": self._digests[-I_max:],
+                           "challenge_results": public_challenge_results,
                            "toolset_report": getattr(self.evaluator, "assembly_report", None)}
             recent_plan = {"advantages": self._advantages[-I_max:],
                            "task_tree_size": len(self.task_tree),
+                           "challenge_results": public_challenge_results,
                            "toolset_report": getattr(self.planner, "assembly_report", None)}
             # Self-improve payload facts: CM failure reports ride ALWAYS
             # (diagnostics), the cost material only under cost.record_usage
@@ -5856,24 +6663,4 @@ class GanLoop:
                             "self_cost_tokens": self_own_costs,
                             "duration_s": round(time.time() - _outer_t0, 1)})
             self._save_checkpoint("outer", outer, I_max)
-            # Issue continuity: accumulate this outer's raises/verdicts/stances
-            # (and their mechanical truth) under the closed issue_key vocabulary.
-            # MUST run BEFORE _record_supernode: verdict_stability is read back
-            # from the ledger this call just wrote.
-            self._update_issue_ledger(outer, outer_genids)
-            self._record_supernode(outer, outer_genids)
-            self._evaluate_supernode(outer)
-            # CHALLENGE-VAL (docs/21 §4.1): ONE extra fixed round per outer that
-            # plays the challenges' ``instances.eval`` siblings with the
-            # supernode's code. It is a SEPARATE round on purpose -- the frozen
-            # core eval above must stay byte-identical, because ``val_mean`` is
-            # what selects parents. Runs AFTER the eval round so it never delays
-            # the decision-grade number, and its failure is advisory.
-            try:
-                self._challenge_val_round(outer)
-            except Exception as e:  # noqa: BLE001 -- advisory, never fatal
-                self.log_event({"type": "challenge_val_failed", "outer": outer,
-                                "error": f"{type(e).__name__}: {e}"[:400]})
-            self._archive_supernode(outer)
-
         return self.task_tree
