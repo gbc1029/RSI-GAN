@@ -34,7 +34,7 @@ _OP_OTHER = len(DEFAULT_X_OPS)
 
 # Y-axis: average issue count/task -> 5 buckets (edges are INCLUSIVE uppers).
 DEFAULT_Y_EDGES: Tuple[float, ...] = (0.0, 0.5, 1.0, 2.0)
-# Z-axis: number of covered eval points -> 3 buckets.
+# Z-axis: RESERVED -- always bucket 0 since the eval-point channel was retired.
 DEFAULT_Z_EDGES: Tuple[float, ...] = (1.0, 2.0)
 
 
@@ -115,10 +115,16 @@ def bucket_y(issues_per_task: Optional[float],
                             edges if edges is not None else DEFAULT_Y_EDGES)
 
 
-def bucket_z(eval_points_run: Optional[List[str]],
+def bucket_z(z_source: Optional[List[str]],
              edges: Optional[Tuple[float, ...]] = None) -> int:
-    """number of covered eval points -> edge buckets."""
-    return _bucket_by_edges(float(len(eval_points_run or [])),
+    """RESERVED z dimension: always bucket 0 for a new supernode.
+
+    It used to bucket "how many eval points the evaluator ran". That channel was
+    retired (docs/20 §6.25), so nothing feeds it any more and ``None`` maps to
+    bucket 0. The axis itself stays: ``cell_key`` is ``x|y|z``, and archives
+    written before the retirement carry z buckets that must keep resolving.
+    """
+    return _bucket_by_edges(float(len(z_source or [])),
                             edges if edges is not None else DEFAULT_Z_EDGES)
 
 
@@ -184,7 +190,8 @@ class MomeArchive:
 
         ``entry`` carries ``outer``, ``fitness_p``, ``fitness_e``,
         ``design_hash`` and either explicit ``x``/``y``/``z`` or the raw stats
-        (``op_dist`` / ``issues_per_task`` / ``eval_points_run``) to bucket from.
+        (``op_dist`` / ``issues_per_task``) to bucket from; the z dimension is
+        reserved (bucket 0) -- see ``bucket_z``.
         Re-upserting the same outer replaces its previous entry (idempotent).
         """
         outer = entry.get("outer")
@@ -194,7 +201,7 @@ class MomeArchive:
         if x is None or y is None or z is None:
             x = bucket_x(entry.get("op_dist"), self.x_ops)
             y = bucket_y(entry.get("issues_per_task"), self.y_edges)
-            z = bucket_z(entry.get("eval_points_run"), self.z_edges)
+            z = bucket_z(entry.get("z_source"), self.z_edges)
         key = cell_key(int(x), int(y), int(z))
         item = {
             "outer": int(outer),

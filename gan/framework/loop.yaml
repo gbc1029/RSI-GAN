@@ -36,12 +36,12 @@ loop:
   self_improve_max_tool_calls: 15  # tool-call budget for role self-improvement
   plan_max_tool_calls: 20          # tool-call budget for the PLAN seat (planner only;
                                    # the evaluate seat has its own keys below -- it must
-                                   # at minimum complete its mandatory eval-points)
+                                   # at minimum complete its mandatory checks)
   # EVALUATE seat: THREE declared numbers, no derivations. None of them is
   # computed from another and none has a code default (a missing key refuses the
   # run). Declared == effective, so a truncated phase always traces back to one
   # operator number instead of a hidden formula (docs/20 §9).
-  evaluate_max_tool_calls: 15      # BLIND phase: eval-points sweep + record prediction
+  evaluate_max_tool_calls: 15      # BLIND phase: process sweep + record prediction
                                    # + report/amend issues. 15 keeps a saturated
                                    # smoke budget (measured: 10 was hit 5/6 sessions).
   evaluate_reveal_max_tool_calls: 8  # REVEAL phase (finalization): judge the parent's
@@ -57,7 +57,7 @@ loop:
   tool_repeat_limit: 3             # anti-thrash: >= this many CONSECUTIVE identical
                                    # (tool, input, output) calls ends the session (event
                                    # tool_repeat_break). Each tool's first call is exempt,
-                                   # so mandatory eval-points always complete. 0 disables.
+                                   # so the mandatory checks always complete. 0 disables.
   patch_retry_k: 2                 # in-session retries when a produced patch is rejected
   toolset_preflight: true          # validate registry/toolset integrity at startup (fail-fast;
                                    # pure local check, no model calls). false = log-only.
@@ -106,8 +106,7 @@ loop:
                                    # planner/evaluator to reason about WHAT failed.
                                    # Persuasion note (B29 spirit): raw CoT may speculate
                                    # about benchmark mechanics — the evaluator's
-                                   # reward_hacking / rule_violation checkpoints are the
-                                   # backstop.
+                                   # `policy.benchmark-hack` key is the backstop.
 
 # ---------------------------------------------------------------------------
 # task 树/DAG 约束与父代选择
@@ -483,6 +482,3 @@ ablation:
   feedback_benchmark_score_only: false  # C4：仅给 benchmark 分数，无预测分，无文本
   # --- D 组：轨迹可见性轴 ---
   trajectory_visibility: parent         # parent(基线) | current | all
-  # --- E 组：评估点增减轴 ---
-  freeze_evaluator: false               # 冻结 evaluator design（跳过 self_improve，防组件被选回）
-  evaluator_drop_eval_points: []        # E1-E5：首次 seed 时从 evaluator tools 移除的 eval_point 名

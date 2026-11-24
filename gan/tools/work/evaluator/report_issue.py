@@ -15,7 +15,7 @@ from gan.framework.issue_keys import (KEY_NAMES, coerce_for_domain,
 # banned respond_issue rhetoric would. The seed already teaches the discipline;
 # this only adds the mechanical leg (schema description + cap). Kept SOFT on
 # purpose: evidence also doubles as a work-assignment surface (judge_fix /
-# eval-point citations), hard structuring would break it.
+# issue citations), hard structuring would break it.
 _EVIDENCE_CAP = 200
 
 

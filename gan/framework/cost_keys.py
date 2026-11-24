@@ -91,7 +91,7 @@ _SPECS: Dict[str, Dict[str, Dict[str, Any]]] = {
             "consumer": "loop stamp Role.session_token_budget (evaluate seat)",
         },
         # Blind/reveal phases stay SEPARATE (docs/10 §6: never starve the
-        # mandatory eval-points; the reveal phase is a finalization pass).
+        # mandatory checks; the reveal phase is a finalization pass).
         # Neither key carries a value here and neither falls back to a derived
         # number: UNSET means "use loop.yaml's same-named key", and the cap in
         # force is logged (``cost_keys_applied.evaluate_caps``) so it is never

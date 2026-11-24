@@ -187,8 +187,7 @@ def _validated_result(method: str, value: Any) -> Any:
     if method == "evaluate":
         fields = {
             "predicted_score", "issues", "fix_verdicts", "penalties",
-            "eval_point_results", "weaknesses", "token_budget_exhausted",
-            "truncated", "challenges",
+            "token_budget_exhausted", "truncated", "challenges",
         }
         _exact_keys(value, fields, "evaluate result")
         score = value["predicted_score"]
@@ -196,13 +195,9 @@ def _validated_result(method: str, value: Any) -> Any:
             raise RoleProcessError("evaluate predicted_score must be numeric or null")
         _dict_list(value["issues"], "evaluate issues")
         _dict_list(value["fix_verdicts"], "evaluate fix_verdicts")
-        _dict_list(value["eval_point_results"], "evaluate eval_point_results")
         _dict_list(value["challenges"], "evaluate challenges")
         if not isinstance(value["penalties"], dict):
             raise RoleProcessError("evaluate penalties must be an object")
-        if (not isinstance(value["weaknesses"], list)
-                or not all(isinstance(v, str) for v in value["weaknesses"])):
-            raise RoleProcessError("evaluate weaknesses must be a list of strings")
         from gan.framework.context import EvalContext
         return EvalContext(**value)
 

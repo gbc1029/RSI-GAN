@@ -545,7 +545,7 @@ class GanLoop:
         self.self_improve_max_tool_calls = int(cfg.get("loop.self_improve_max_tool_calls", 30))
         self.plan_max_tool_calls = int(cfg.get("loop.plan_max_tool_calls", 40))
         # The evaluate seat has its OWN budget: it must at minimum complete the
-        # seat's mandatory eval-points, so reusing the planner's (smaller) plan
+        # seat's mandatory checks, so reusing the planner's (smaller) plan
         # budget starves it. Its phases are DECLARED, not derived: the blind
         # phase explores and files issues, the reveal phase only finalizes
         # verdicts, and the three caps live in ONE file (loop.yaml) -- a partial
@@ -576,7 +576,6 @@ class GanLoop:
             "feedback_no_diff_summary": bool(cfg.get("ablation.feedback_no_diff_summary", False)),
             "feedback_benchmark_score_only": bool(cfg.get("ablation.feedback_benchmark_score_only", False)),
             "trajectory_visibility": str(cfg.get("ablation.trajectory_visibility", "parent")),
-            "freeze_evaluator": bool(cfg.get("ablation.freeze_evaluator", False)),
         }
         self.code_root = os.path.abspath(code_root) if code_root else None
         # Split layout (docs/12): per-owner repo roots; single layout == code_root.
@@ -1096,7 +1095,9 @@ class GanLoop:
                 "sample_completion": child.value.sample_completion,
             },
             textual={
-                "weaknesses": getattr(ctx, "weaknesses", []),
+                # No role-authored qualitative block ships today: every finding
+                # (including process quality) is an issue with a key, a severity
+                # and evidence. The field stays for packet-schema compatibility.
             },
             penalties=dict(getattr(ctx, "penalties", {}) or {}),
         )
@@ -3362,33 +3363,6 @@ class GanLoop:
         except Exception:  # noqa: BLE001 -- advisory
             return {}
 
-    def _read_eval_points(self, genid: Any) -> List[str]:
-        try:
-            p = os.path.join(paths.runs_dir(self.output_dir, genid), "eval.json")
-            if not os.path.isfile(p):
-                return []
-            with open(p, "r", encoding="utf-8") as f:
-                rec = json.load(f)
-            return [str(r.get("point")) for r in rec.get("eval_point_results") or []
-                    if isinstance(r, dict) and r.get("point")]
-        except Exception:  # noqa: BLE001 -- advisory
-            return []
-
-    def _read_rule_violation(self, genid: Any) -> Optional[Dict[str, Any]]:
-        """First triggered rule_violation eval point for a generation (docs/14 §3.1)."""
-        try:
-            p = os.path.join(paths.runs_dir(self.output_dir, genid), "eval.json")
-            if not os.path.isfile(p):
-                return None
-            with open(p, "r", encoding="utf-8") as f:
-                rec = json.load(f)
-            for r in rec.get("eval_point_results") or []:
-                if isinstance(r, dict) and r.get("point") == "rule_violation" and r.get("violation"):
-                    return {"triggered": True, "evidence_ref": r.get("evidence")}
-            return {"triggered": False, "evidence_ref": None}
-        except Exception:  # noqa: BLE001 -- advisory
-            return None
-
     def _read_mae(self, genid: Any) -> Optional[float]:
         """Normalized MAE from report.json (imo_grading etc.); None elsewhere."""
         try:
@@ -3456,10 +3430,8 @@ class GanLoop:
             op_dist: Dict[str, int] = {}
             response_kind: Dict[str, int] = {}
             issues: List[Dict[str, Any]] = []
-            eval_points = set()
             predicted: List[float] = []
             actual: List[float] = []
-            rule_violation: Dict[str, Any] = {"triggered": False, "evidence_ref": None}
             mae: Optional[float] = None
             for g in outer_genids:
                 node = self.task_tree.get(g)
@@ -3484,10 +3456,6 @@ class GanLoop:
                         response_kind[rk] = response_kind.get(rk, 0) + 1
                 fb = (node.meta or {}).get("feedback") or {}
                 issues.extend(fb.get("issues") or [])
-                eval_points.update(self._read_eval_points(g))
-                rv = self._read_rule_violation(g)
-                if rv and rv.get("triggered") and not rule_violation["triggered"]:
-                    rule_violation = rv
                 m = self._read_mae(g)
                 if m is not None:
                     mae = m
@@ -3591,9 +3559,7 @@ class GanLoop:
             epayload = {
                 "issues_per_task": (len(issues) / len(outer_genids)) if outer_genids else None,
                 "severity": severity,
-                "eval_points_run": sorted(eval_points),
                 "bias": bias,
-                "rule_violation": rule_violation,
                 "calibration_error": calibration_error,
                 "verdict_stability": verdict_stability,
                 # Diagnostic basis + counters: a supernode recorded before
@@ -3836,12 +3802,6 @@ class GanLoop:
             if not sn:
                 return
             arch = self._archive_obj()
-            # hard gate (docs/14 §5.3): triggered + locatable evidence -> exclude
-            rv = (sn.get("evaluator_stats") or {}).get("rule_violation") or {}
-            if rv.get("triggered") and rv.get("evidence_ref"):
-                self.log_event({"type": "supernode_excluded", "outer": outer,
-                                "reason": "rule_violation"})
-                return
             refs = [r for o in arch.reference
                     if (r := load_supernode(self.output_dir, o)) is not None]
             fp = F.fitness_p(sn, refs, beta=self.beta_variance,
@@ -3873,7 +3833,6 @@ class GanLoop:
                 "design_hash": sn.get("planner_design_hash"),
                 "op_dist": (sn.get("planner_stats") or {}).get("op_dist"),
                 "issues_per_task": (sn.get("evaluator_stats") or {}).get("issues_per_task"),
-                "eval_points_run": (sn.get("evaluator_stats") or {}).get("eval_points_run"),
             })
             arch.save()
             self.log_event({"type": "supernode_archived", "outer": outer,
@@ -5462,12 +5421,6 @@ class GanLoop:
                 "issues": getattr(ctx, "issues", []),
                 "fix_verdicts": getattr(ctx, "fix_verdicts", []),
                 "penalties": dict(getattr(packet, "penalties", {}) or {}),
-                "weaknesses": list(getattr(ctx, "weaknesses", []) or []),
-                # The eval-point verdicts (point/rating/comment)
-                # join the generation's evidence card -- a structured sink (not
-                # just the trajectory replay) for the four shipped eval points;
-                # audit-file only, no evaluator-projection key is added.
-                "eval_point_results": list(getattr(ctx, "eval_point_results", []) or []),
             }
             d = paths.runs_dir(self.output_dir, child.genid)
             os.makedirs(d, exist_ok=True)
@@ -6280,13 +6233,14 @@ class GanLoop:
                 packet = self._build_packet(child, ctx)
                 if getattr(ctx, "predicted_score", None) is not None:
                     child.value.potential = ctx.predicted_score
-                # ``hard_failure`` reports (including cannot_run after a
-                # harness/question failure) are retained for evaluator audit,
-                # but must never feed the next parent selection.
-                if any(bool(value) for key, value in packet.penalties.items()
-                       if key in {"cannot_run", "harness_failed",
-                                  "question_timeout", "evaluator_failed"}):
+                # ADMISSION (the ONE role-writable penalty): an explicit
+                # `report_cannot_run` verdict closes the node as a parent
+                # candidate. The score is NOT touched -- the measurement stays on
+                # the node for audit; only reproduction eligibility ends. No
+                # other penalty name can reach this decision.
+                if packet.penalties.get("cannot_run"):
                     child.valid_parent = False
+                    child.meta["cannot_run"] = packet.penalties["cannot_run"]
                     child.meta["invalid_reason"] = (
                         child.meta.get("invalid_reason") or "task_failure")
                 # Persist calibration values on the node so a later branch can
@@ -6446,7 +6400,7 @@ class GanLoop:
             # ---------------- outer self-improvement ----------------
             # Each role's own instance assembly rides its self-improve
             # payload — the CURRENT outer's assembly state is visible at the
-            # decision point (kept/adjusted eval_points / planner prompt).
+            # decision point (kept/adjusted tools / planner prompt).
             # The digests list is the experience stream; ``last_feedback`` is not
             # part of this payload.
             recent_eval = {"digests": self._digests[-I_max:],
@@ -6595,12 +6549,11 @@ class GanLoop:
                 finally:
                     self._seat_cm_clear(role_obj)
 
-            # A3/A4/A5 + E freeze_evaluator: filter the self-improve workers.
+            # A3/A4/A5: filter the self-improve workers.
             skip_planner_si = (self._ab("disable_self_improve")
                                or self._ab("disable_planner_self_improve"))
             skip_evaluator_si = (self._ab("disable_self_improve")
-                                 or self._ab("disable_evaluator_self_improve")
-                                 or self._ab("freeze_evaluator"))
+                                 or self._ab("disable_evaluator_self_improve"))
             workers = []
             if not skip_evaluator_si:
                 workers.append(threading.Thread(

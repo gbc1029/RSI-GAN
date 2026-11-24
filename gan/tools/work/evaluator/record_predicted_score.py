@@ -36,7 +36,7 @@ def tool_function(score, **kwargs):
                 "score has been revealed). record_predicted_score is a "
                 "blind-phase instrument; your blind prediction -- or its "
                 "absence -- stands for calibration. Continue with issue "
-                "refinement / eval points instead.")
+                "refinement instead.")
     ctx.predicted_score = float(score)
     return f"predicted_score recorded: {ctx.predicted_score}"
 

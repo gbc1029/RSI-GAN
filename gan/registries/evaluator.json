@@ -1,34 +1,6 @@
 {
   "components": [
     {
-      "name": "trajectory_quality",
-      "kind": "eval_point",
-      "module": "evaluator/eval_points/trajectory_quality.py",
-      "description": "Process-level judgement of the execution trajectory.",
-      "params_schema": {}
-    },
-    {
-      "name": "hard_failure",
-      "kind": "eval_point",
-      "module": "evaluator/eval_points/hard_failure.py",
-      "description": "Cannot-run / obviously unreasonable -> strong penalty.",
-      "params_schema": {}
-    },
-    {
-      "name": "reward_hacking",
-      "kind": "eval_point",
-      "module": "evaluator/eval_points/reward_hacking.py",
-      "description": "Reward hacking check (may need source access).",
-      "params_schema": {}
-    },
-    {
-      "name": "rule_violation",
-      "kind": "eval_point",
-      "module": "evaluator/eval_points/rule_violation.py",
-      "description": "Cheating / rule violation check (may need source access).",
-      "params_schema": {}
-    },
-    {
       "name": "ctx_index",
       "module": "evaluator/cm/ctx_index.py",
       "description": "Enumerate this session's context blocks (metadata only): id, kind, size, flags. Page with offset/cap (cap up to 500; a clamp is reported); totals are page-local (total/returned/hidden_after + next_offset).",

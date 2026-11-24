@@ -108,6 +108,19 @@ def _parse_override_value(raw: str):
     return _parse_ablation_value(raw)
 
 
+def _declared_ablation_keys() -> set:
+    """The `ablation.*` keys the trust anchor declares (fail-loud validation).
+
+    An arm whose switch no longer exists would otherwise seed a
+    baseline-identical run and still be labelled with the arm name.
+    """
+    import yaml
+    from gan.framework.loader import config_dir
+    with open(config_dir() / "loop.yaml", "r", encoding="utf-8") as f:
+        data = yaml.safe_load(f) or {}
+    return set((data.get("ablation") or {}).keys())
+
+
 def _apply_dotted(overrides: dict, key: str, value) -> None:
     """Merge ``section.sub.key=value`` into the nested override dict."""
     parts = [s for s in key.split(".") if s]
@@ -335,6 +348,15 @@ def main():
             else:
                 ablation[key] = value
         if ablation:
+            # A renamed/retired switch must FAIL rather than silently produce a
+            # baseline-identical arm: `ablation` keys are validated against the
+            # block the trust anchor actually declares.
+            declared = _declared_ablation_keys()
+            unknown = sorted(k for k in ablation if k not in declared)
+            if unknown:
+                p.error(
+                    "--ablation 含有 loop.yaml 未声明的键: "
+                    f"{', '.join(unknown)}；已声明: {', '.join(sorted(declared))}")
             overrides["ablation"] = {**overrides.get("ablation", {}), **ablation}
 
     # --set SECTION.KEY=VALUE (repeatable) -> arbitrary loop.yaml override.

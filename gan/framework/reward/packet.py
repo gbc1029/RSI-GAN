@@ -16,9 +16,11 @@ SCHEMA_VERSION = "v1"
 class RewardPacket:
     # benchmark score / delta / cost / fail rate
     numeric: Dict[str, Any] = field(default_factory=dict)
-    # weaknesses / other qualitative audit surface
+    # Qualitative audit surface. No role-authored block ships today (findings are
+    # issues with key + severity + evidence); the field stays for schema compat.
     textual: Dict[str, Any] = field(default_factory=dict)
-    # cannot_run / reward_hacking_suspect / rule_violation
+    # ``cannot_run`` = the admission verdict ({reason, evidence}), the ONE entry
+    # that changes anything: it closes the node as a parent candidate.
     penalties: Dict[str, Any] = field(default_factory=dict)
     schema_version: str = SCHEMA_VERSION
 

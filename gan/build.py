@@ -34,7 +34,7 @@ from gan.framework.loop import GanLoop
 from gan.framework.task_runner import DomainTaskRunner
 
 
-def _seed_self_designs(output_dir: str, drop_eval_points: Optional[List[str]] = None, ledger_writer=None) -> None:
+def _seed_self_designs(output_dir: str, ledger_writer=None) -> None:
     """First-time initialization of planner/evaluator self-designs.
 
     An existing design file is AUTHORITATIVE — including deliberately empty
@@ -79,16 +79,7 @@ def _seed_self_designs(output_dir: str, drop_eval_points: Optional[List[str]] = 
         # the promise was false at gen-0 while the evaluator's was true.
         if role in ("planner", "evaluator"):
             from gan.registries.loader import load_registry_for_role
-            reg = load_registry_for_role(role)
-            if role == "evaluator":
-                drop = set(drop_eval_points or [])
-                # E-group ablation (docs/11): seed WITHOUT the dropped eval_points.
-                # Only affects a MISSING design file; an existing design file is
-                # authoritative and is never rewritten (change the drop list by
-                # deleting the design file or deselecting manually).
-                cfg["tools"] = [n for n in reg.names() if n not in drop]
-            else:
-                cfg["tools"] = reg.names()
+            cfg["tools"] = load_registry_for_role(role).names()
         store.save(cfg, role)
 
 
@@ -236,9 +227,7 @@ def build_gan_loop(
     # never stored module-global.
     from gan.framework.ledger import open_run as _ledger_open_run
     ledger_writer = _ledger_open_run(output_dir)
-    _seed_self_designs(output_dir, drop_eval_points=list(
-        cfg.get("ablation.evaluator_drop_eval_points") or []),
-        ledger_writer=ledger_writer)
+    _seed_self_designs(output_dir, ledger_writer=ledger_writer)
 
     code_root = None
     roots = None

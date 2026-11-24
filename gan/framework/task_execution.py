@@ -12,7 +12,7 @@ Responsibilities:
 - prepare questions-only input and parent-owned ground truth;
 - invoke ``domains.harness`` and score its predictions in the parent process;
 - read the report and compute the objective ``report_summary``
-  (contract / coverage facts — NOT an evaluator eval point).
+  (contract / coverage facts — NOT an evaluator finding).
 """
 from __future__ import annotations
 
@@ -3867,7 +3867,7 @@ def compute_report_summary(
 ) -> Dict[str, Any]:
     """Framework-computed objective facts injected into run_summary.
 
-    This is measurement, not an evaluator eval point.
+    This is measurement, not an evaluator finding.
     """
     contract = contract or {}
     requested = int(requested) if (requested and requested > 0) else None

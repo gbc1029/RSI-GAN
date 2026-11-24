@@ -92,11 +92,10 @@ class EvalContext:
     predicted_score: Optional[float] = None
     issues: List[Dict[str, Any]] = field(default_factory=list)
     fix_verdicts: List[Dict[str, Any]] = field(default_factory=list)
+    # Admission/audit penalties carried into the packet. Only ``cannot_run``
+    # (the admission verdict) changes anything downstream; its value carries
+    # ``{reason, evidence}`` so eval.json states WHY the node was closed.
     penalties: Dict[str, Any] = field(default_factory=dict)
-    eval_point_results: List[Dict[str, Any]] = field(default_factory=list)
-    # `weaknesses` is the structured comment carrier of the `trajectory_quality`
-    # eval point (an audit surface).
-    weaknesses: List[str] = field(default_factory=list)
     # cost-budget state of this session, aggregated across all of its runs
     # (blind + reveal). Mirrors the plan/self receipts' budget flags.
     token_budget_exhausted: bool = False

@@ -2087,3 +2087,73 @@ head` 对活副本 = Permission denied，实锤）。修复：`_safe_copy` 在 `
 节点，入口 HEAD 会带上后来的任务代）；不合格区间让基座原样不动——只能**增**
 加角色提交，永不倒退、永不混入兄弟线。审计事件 `code_base_with_roles`。通类
 问题陈述与拆分布局设计：`docs/12_拆分仓库方案.md` §1。
+
+---
+
+### 6.25 评估点（eval_point）通道退役：内容、准入、事实三分（2026-11-26）
+
+> 本篇属于 §6 系列，按"仅追加不覆写"的文档纪律写在文末；正文顺序仍以 §6.13–§6.24 为准。
+
+**问题。** 四个 eval-point 组件（`trajectory_quality` / `hard_failure` /
+`reward_hacking` / `rule_violation`）是 opt-in 工具，写 `ctx.eval_point_results` 与
+`ctx.penalties`。实测 120 个 run / 79 个被评估代：
+
+| 事实 | 数值 |
+|---|---|
+| 调用次数 | `trajectory_quality` 93、`hard_failure` 66、`reward_hacking` 64、`rule_violation` 63 |
+| 判为真 | `hard_failure` 7（5 代）；`reward_hacking` **0/64**；`rule_violation` **0/63** |
+| 出口 | 只有 `cannot_run` 进 `valid_parent`；`penalties` 不渲染给 planner；`packet.textual.weaknesses` 无读者；`penalties_hint` 零调用点 |
+| 唯一数值消费者 | 档案 z 轴（"跑了几种点"→ 3 桶，默认全选 4 个 ⇒ 恒为 z=2，饱和） |
+
+**关键证据：内容本来就在 issue 通道里。** 5 个 `cannot_run` 代全部同时提交了 issue
+（`other.new` / `process.dead-end` / `policy.constant-output`，按当时词表落键；
+按今天的词表是 `process.false-claim` / `delivery.incomplete`）。评估点提供的是
+**动作**，不是**信息**。
+
+**三分法（本次裁决）。**
+
+| 层 | 归宿 | 说明 |
+|---|---|---|
+| 缺陷内容 | issue 词表 | 逐轴已有键：效率 `cost.*`、死局 `process.dead-end`、循环 `process.repeat-loop`、步耗尽 `process.step-exhaustion`、记录 `process.missing-record`、声称 `process.false-claim`、工具面 `design.*`、交付 `delivery.*` |
+| 准入 | `can not_run` → `valid_parent = False` | 新 always-on 工具 `report_cannot_run(reason, evidence)`；**不改分数**，只关父代资格；`reason ∈ {no_report, zero_work, unreasonable_output}`，证据不足则拒绝记录 |
+| 作弊 | 新键 `policy.benchmark-hack` | planner-owned、通用、**无 checker**（判断类）：手段落在**评分面**而非任务上 |
+
+**为什么准入不交给 issue 通道。** ①准入不是缺陷：planner 无法"修"它，framework-owned
+的键又不路由给 planner；②若用一条**不可验证**的 issue（如 confirm-only 的
+`harness.infra`）否决节点，等于让 claim 冒充事实；③实测那道门确实有负载：5 次否决里有
+一次 `score=1.0 / status=partial`（零工具调用、无文件、终答声称做过），而
+`_settle_child_cost` 只关 `invalid/task_failed/failed` 与缺分，不关 partial。
+
+**为什么准入工具搬出组件树。** 它原来是 opt-in 组件，角色可以 `deselect_component`
+甚至 `unregister_component` 掉它——**否决权握在被否决方手里**。现在它在
+`gan/tools/work/evaluator/report_cannot_run.py`（always-on、冻结管道），角色不可删。
+
+**作弊键的边界（写进键注释）。** 与 `generalization.overfit`（拟合哪些例子，统计、不接触
+仪器）、`process.false-claim`（谎称做过）、`harness.infra` 的 leak 半（**暴露**是框架
+事实；只是用了被递到手里的材料属于那条，不属于本键）、`delivery.*`（形态/完整性）互斥；
+两个可机械判定的切片已经是 guard（polyglot 的 solution-path 闸丢弃非解路径 stanza；
+`frozen.is_allowed` + `TRUST_ANCHOR` 拒绝改评分代码），所以本键**刻意无 checker**。
+
+**有意丢弃（明示）。** ①`trajectory_quality` 的 0–10 连续评分：无真值、无读者，且一旦
+接给 planner 会奖励"少做"（最省力的"过程干净"是不调用工具、不写文件——正是最该抓的
+失败形态）；整体质量改由 issue 的 `severity` 分布表达，"整体差但说不出具体缺陷"落
+`other.new`。②阴性记录（`suspect=false` / `violation=false`）与 `eval_points_run`
+覆盖遥测：`issue` 通道没有"查过"的凭据，若将来需要，便宜的形态是 `eval.json` 里一行
+`checks_declared`（纯审计），不是恢复工具。
+
+**连带移除。** ①外层档案的硬排除（`supernode_excluded`，`rule_violation.triggered` +
+`evidence_ref`）：来源随评估点消失，实测 0 次触发；作弊的处置从此只在 issue（planner）
+与准入（`cannot_run`）两处。②档案 z 轴保留但**保留为常数**（`bucket_z` 收 `None` → 0），
+因为 `cell_key` 是 `x|y|z`，旧档案的桶必须继续解析。③E 组消融整组退役，见
+`docs/11_消融实验设计.md` 文末记录。
+
+**兼容。** 旧 `eval.json` / 旧 supernode payload 原样可读（只是新文件少了
+`weaknesses` / `eval_point_results` / `eval_points_run` / `rule_violation`）；旧 design
+里的四个组件名由启动 `repair_dangling_designs` 与自演化出口 heal 剥离
+（`design_dangling_stripped`），不重 seed；`EvalContext` 去掉两个字段后，
+`role_process._validated_result` 的精确字段集**必须同批修改**（否则每条 evaluate 结果
+被拒）。旧 `--ablation evaluator_drop_eval_points` / `freeze_evaluator` 现在在 CLI 层
+直接报错。
+
+**未做。** 零产出 guard（`solution_patch_summary.ok == 0` + 有分数 ⇒ 非父代）留作下一批；
+`trajectory_quality` 之外的整体 seed 瘦身同样另立批次。

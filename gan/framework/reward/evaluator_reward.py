@@ -281,6 +281,6 @@ def build_feedback_digest(
 
     lines.append(
         "- Reflect: were your issues valid and useful? Did you over/under-claim? "
-        "Refine your eval points / criteria accordingly."
+        "Refine your criteria accordingly."
     )
     return "\n".join(lines)
