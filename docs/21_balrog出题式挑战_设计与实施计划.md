@@ -1,6 +1,9 @@
 # 21 — balrog 出题式对抗挑战：设计与实施计划
 
-> **状态**：**待确认，未开工**（2026-11-19）
+> **状态**：~~待确认，未开工~~（2026-11-19 立项口径）→ **§12–§17、§19–§21 已实现并验收**
+> （2026-11-19 → 2026-11-23：阶段 1 八次真实跑 PASS；出题指标接入；13 个机械判定器；
+> issue↔challenge 软绑定；P2 出清守卫；P1-B 投影 + `process.step-exhaustion`）。
+> §18 为缺号（编号跳过，无删节）。§22 为自 `AGENTS.md` 迁入的 balrog harness 契约备忘。
 > **上游参考**：`origin/challenge_design` 分支的 IMO challenge 实现（只读借鉴，**本分支不合并**）
 > **前置成果**：`docs/20_L1行为事实与死局判据改造.md`（阶段 1–4 已完成：循环退化、无进展分型、
 > 动作类别占比、`process.dead-end` 机械判据）
@@ -890,6 +893,8 @@ PermissionError: [Errno 13] Permission denied: 'cm'
   路径（种子**按设计**不在任何角色的读写根里），改为授权 `gan/roles/planner.py`，
   并把"种子不可授权"加成一条正面断言（58/59 → **60/60**）。
 
+> 【合并归属注记·2026-11-23】本节与《20_运行时边界、评估准入与Issue治理.md》§1 在两条互不相交的线上各自实现（本线从未收到其"删除子进程 purge"提交 a154940）。merge c5117eb 裁决"role_process.py 取远端 fail-soft purge"使子进程恢复清空 seat workspace，但执行丢失 `import stat`：purge 自合并起每次在首个目录项上 NameError 整体失败（`workspace_purge_skipped` 每次触发，工作区实际未被清空）；且子进程的无备份清空先于父侧 end_session 的备份，会破坏《20_运行时边界…》§1.3 的"Nothing a session wrote is deleted silently"。2026-11-23 修复：子进程不再 purge（恢复父侧所有权），本节的 fail-soft 语义与 `ensure_traversable(0o770)` 保留在父侧 `_reset_session`/`clear_workspace` 继续生效；持有 `scripts/local/` 脚本的机器需同步更新 `test_purge_failsoft.py`（其 finally 契约用例驱动 `_worker_main` 形状，子进程调用已移除）。
+
 ## 21. P1-B 投影 + `process.step-exhaustion`（2026-11-23）
 
 ### 21.1 缺口：事实被算出来了，但没留下来
@@ -1013,3 +1018,190 @@ generation 级留空（`UNKNOWN`，`F_e` 里中性）。
 回归：13 套 challenge（40/36/39/tools/77/10/17/6/11/52/31/18/**44**）+
 balrog 12 套 + 框架 9 套 + `compileall` 全绿。`test_challenge_flow.py` 里
 "可判缺陷类必须只有 `process.dead-end`" 这条断言随词表一起更新为两类。
+
+## 22. balrog harness 契约与机制备忘（自 AGENTS.md 迁入，2026-11-23）
+
+> **来源与地位**：本节内容原在 `AGENTS.md` "Episode sampling" 一节（迁移后该节只留指针）。
+> 收录 balrog/episode 域 harness 的**现行契约与机制**；固定根评估的设计主体在
+> 《14_outer选择算法》§5.5，逐 episode 行字段契约在本文件 §21，L1 行为事实与死局判据在
+> 《20_L1行为事实与死局判据改造》。迁移时修正一处过时值：`harness_episode_workers`
+> babyai 2 → **3**（2026-11-12 探测后上调，以 `domains.yaml` 为准）。
+> 文中 `scripts/local/` 驱动脚本不入库，仅存在于持有它们的机器上。
+>
+> **轮次来源（2026-11-04，`balrog_smoke_1104`：首个 balrog 真实驱动轮）**：本节
+> 多数契约由该轮暴露（`65e0ea9` 23:56 + `fc6b7f0` 次日 14:14，后者自述"一次真
+> 实轮暴露的三件事，一并修掉"）：① proxy token 须传解析值（`65e0ea9`：
+> `args.proxy_token` 在安全路径上恒为 None，每代死于 `requires a scoped task
+> proxy`）；② episode 级失败隔离（§22.8）；③ 离线分析的 episode 分支
+> （`docs/22_离线分析工具.md` §2）；④ 慢文件系统实测（README "2) Python
+> environment" + `fc6b7f0` 提交信息：同一 venv `import agent.llm` ext4 3.0s vs
+> `/mnt/d` 67.5s、经符号链接仍 20s；10-episode 轮 `llm_call` 间隔
+> 51.9/57.3/4.8/5.0/56.3s；"staging 拷贝是瓶颈"被实测证伪——0.47s/次）。
+
+### 22.1 采样基础：question = episode，种子单源，三层采样
+
+- balrog 的"题"是一个 **episode**，标识 `<task>#<seed>`。`utils/episode_seed.py`
+  是唯一定义（stdlib-only——`utils/` 随沙箱复制，父侧与 harness 派生相同种子）。
+  实测 2026-11-04：`env.reset(seed=...)` 单独即可经
+  `EnvWrapper -> domain wrapper -> gym/gymnasium` 复现两个 wired 域的 episode；
+  种全局 RNG 无效（构造器随机只选 BabyAI 子任务，harness 的 goal filter 已钉死）。
+- 三层采样（对应题目域设计）：**anchor**（每 run 冻结于
+  `ckpt/sample_seed.json.anchor_ids`——child-vs-parent 配对比较，LCB 父选择器读的
+  证据）、**rotate**（每代，`derive_sample_seed(base_seed, genid)`）、**eval**
+  （冻结，`EVAL_KIND`，固定根评估——docs/14 §5.5）。
+- `domains.yaml episode_tasks` + `anchor_episodes_per_task`（`auto` =
+  `min(n, max(1, n//2))`，paper_review "一半预算保持配对"规则 + 下限一）由
+  `task_execution.ensure_sampling_seed` 抽取；`sampling.anchor_k` 刻意**不适用**于
+  episode 域（它是 QUESTION 数，默认 10）。balrog harness 拒绝 plan 里含
+  `domains/balrog/config/config.yaml` 之外的任务（fail-closed 漂移检查）。
+
+### 22.2 计划传输、报告投影与 qid 约定
+
+- 计划走既有传输 `--sample_seed` / `--anchor_ids`（task broker 对非父评分域已转发）；
+  harness 在第一个 episode 之前写 `<output>/episode_plan.json`（`task_runner` 折叠
+  计数为 `episode_plan_ready` 事件，文件归档进 `runs/<genid>/`）。
+- `report.json` 携带 `question_points` / `question_ids_passed|failed` /
+  `episodes[]`（按 episode id 键控），FROZEN 的 `loop._read_per_question` →
+  `_anchor_stats` → `_select_parents_lcb` 无需改动（选择器不再报
+  `fallback_no_anchor`；缺失的 anchor episode 记一次 miss，与逐题约定一致）。
+- 种子/ID 永不达 agent 面：归档 transcript 的 qid 恒为 `env__task__epNN`，
+  `report_summary` 不含 episode id。
+
+### 22.3 P1-8 可运行域门（"capability = existence" 的域侧实现）
+
+- `task_execution.domain_runnable_error` 是"此域能否在 secure driver 运行"的唯一答案。
+  `balrog_babyai` / `balrog_babaisai` wired（沙箱 per-step agent factory +
+  `domains.yaml` 节 + installer）；`balrog_minihack` / `balrog_nle` /
+  `balrog_crafter` / `balrog_textworld` 只被上游 config 与 harness argparse 提名、
+  不 wire 任何东西——无此门时会回落 IN-PROCESS `AgentFactory`（无 bwrap 嵌套、
+  无 scoped proxy token），静默降级使"capability = existence"失效。
+- driver 在任何沙箱副作用前拒绝；`domains/harness.py` 再拒一次（它不能 import
+  `gan`，故自带 `_SANDBOXED_BALROG_MODULES`；离线 guard 断言两表一致）；registry 保留
+  `balrog_minihack` / `balrog_nle` family 桩，使错误是"未接线"而非"未知"。
+  桩 SHADOW generic `balrog` family（最长前缀胜出），generic family 的每个键
+  （`score_key`、`score_divisor`）都必须重复声明。
+
+### 22.4 P1-7 报告量纲声明
+
+- `families.balrog.score_divisor: 100`，`DomainTaskRunner` 传给 `extract_score`。
+  旧的硬编码 `_SANDBOXED_BALROG_DOMAINS` 集合意味着后加的 balrog 域会静默保留
+  0-100 值，而其他域是 0-1。（量纲混用观察另见《整合_待办记录》登记行：
+  `progression` 0–1 vs `mean_progression` 0–100，暂不改字段名。）
+
+### 22.5 P1-9 动作输出契约与客观事实
+
+- 两个 wired 域声明 `output_contract.kind: action` + env 自带
+  `language_action_space`（离线 guard 断言一致）：task child 被告知确切动作词表；
+  `compute_report_summary` 派生 label 事实的 balrog 类比：
+  `coverage` = episodes_played / episodes_requested（按 **plan**，不按 runner 的
+  每 task `num_samples`）；`contract_ok` = "每步都产生合法动作"（来自
+  `failed_candidates`）；`label_distribution.prediction` = 动作占比
+  （`policy.constant-output` 因此可判）；`overall_accuracy` = solve rate。
+- `design.contract-format` / `cost.truncation` / `policy.constant-output` 不再
+  UNKNOWN；`policy.{accept,reject}-bias` 保持题目域专属（动作词表没有这些标签）。
+
+### 22.6 P2-14/P2-15：报告不再解析输出目录
+
+- 死 ICL 路径移除：`domains/balrog/dataset.py` 删除、`icl_*` config 键移除
+  （它被构造但从未使用，`records/` 从未存在，启用会除零）。
+- `collect_and_summarize_results` 的 coverage 分母取 run 自己的
+  `episode_plan.json`（不再用 hydra 重组合 config.yaml）。缺 plan → 回退实际运行数
+  （旧行为）；缺 `config.yaml` 不再致错。
+
+### 22.7 固定根评估的两条补记忆（设计主体：docs/14 §5.5）
+
+- **`--anchor_ids` 与 `--sample_seed` 相互独立**（`_run_harness_and_report_local`）：
+  曾只在 seeded 分支发射，评估 plan 出过 `episodes=5 anchors=0 id:null`——五个时序
+  种子随机 episode 仍然 rc=0 + report + `val_mean`（2026-11-05 实测，
+  `balrog_feval_1105`）。
+- `DomainTaskRunner` 现拒绝这种轮次：`fixed_eval_plan_mismatch` + raise →
+  `run_eval_rounds` 丢弃（`n_valid=0` → `supernode_eval_degraded`，保留前值
+  `val_mean`），不会把不同考卷的分盖到 supernode 上。
+
+### 22.8 Episode 级失败隔离（`domains/balrog/evaluator.py`）
+
+- 一个坏 episode（上游 502、畸形 step 响应、step 子进程崩溃）不得作废整代。
+  两条执行路径（`_run_sequential`、`_worker`）逐 episode 捕获，`_record_aborted`
+  持久化与正常行同形的行（`episode_id`/`seed`/`anchor`/`progression: 0.0`、
+  `num_steps: 0`）+ `aborted: true` + `error`：报告按"已玩已输"计（分母不清零），
+  anchor 配对读"该 anchor miss"而不是 anchor 消失。`report.json` 增加
+  `episodes_aborted[]` 并在 `episodes[]` 标记这些行。
+- 唯一刻意的不对称：全部计划 episode 中止时 `run()` 抛出
+  （"infrastructure failure rather than a zero score"），框架记该代无效，
+  而不是把伪造的 0.0 写入 lineage。
+
+### 22.9 P2-16 并行 episode：声明式预算 + fail-safe 调度器
+
+- 预算是**声明**不是字面：`domains.yaml harness_episode_workers`
+  （**当前 babyai 3**——2026-11-12 探测后由 2 上调：稳态 ~16 task calls/min/臂 vs
+  2 worker 的 10.9，三臂并行互不拖慢；绑定约束是**内存**（峰值 ~4.5GB / 全机 7GB）
+  不是 32 核，勿与臂数同时上调；babaisai 1）→ `task_execution.episode_worker_limit`
+  → `domains.harness --episode_workers`（显式 CLI，从不 env）；harness 取
+  `min(声明, --num_workers)`，未声明 = 每 worker 一个 episode。
+- 调度器先做 fail-safe：队列**预载**（episodes + 每 worker 一个 `None`）使死 worker
+  的任务仍能到活 worker；结果带超时轮询、仅在无活 worker 时结束
+  （`_EPISODE_POLL_S`）；未归来的 episode 在 master 记 ABORTED（除非其 JSON 已落盘）；
+  `finally` join/terminate 全部 worker；`run_episode` 持有并**关闭** env（并行
+  worker 复用进程，不关则每 episode 泄一个 renderer）。
+
+### 22.10 P2-17 两个 gym 谱系，一个契约
+
+- `nle` / `minihack` / `textworld` / `crafter` / `babaisai` 构建 gym-0.23 env
+  （`baba` 是 0.23-only）并经 `wrappers.gym_compatibility.GymV21CompatibilityV0`
+  适配；`babyai` 是 Gymnasium 原生。
+- `EnvWrapper` 归一 1/2 元组 `reset` 与 4/5 元组 `step`，并抛**命名**错误
+  （"the env is not adapted to the Gymnasium API — wrap it in
+  GymV21CompatibilityV0"）取代三帧之外的裸解包失败；六分支死 `_process_observation`
+  链换成一个观察契约检查（`text.long_term_context` 必须 str，错误点名 env）；
+  `check_action_validity` 按名拒绝缺失 `language_action_space` / `default_action`；
+  `get_instruction_prompt` 的 `self.env_namee` 笔误已修。
+- `from gym import spaces` 保留（`Strings` space）——**唯一刻意遗留 import**，
+  迁移它并不会移除依赖。
+
+### 22.11 记录的动作 = 执行的动作
+
+- 旧 `_play_episode` 在 step 后执行 `action = response_str`：下一轮 `prev_action`
+  是模型原始 prose，而 env 实际执行了 `default_action`（反馈行甚至承认了 default），
+  episode CSV 的 `Action` 列与 `action_frequency` 矛盾。
+- 现在：`executed = check_action_validity(reply)` 驱动 `prev_action`、`env.step()`、
+  `action_frequency` 与 CSV `Action` 列；原始回复保存在 CSV `Reasoning` 列
+  （非法尝试的唯一记录）。
+
+### 22.12 P2-16b 中止轮守卫
+
+- `episodes_aborted` 曾写入 `report.json` 但**无任何消费者**：5 个 episode 死 2 个
+  （上游 502）仍产出普通的低分进入 lineage。
+- `domains.yaml max_aborted_ratio`（balrog family + 两个具体域，后者 SHADOW 前者）
+  由 `task_execution.aborted_round_reason` 对 `compute_report_summary` 的
+  `episodes_aborted` / `aborted_ratio` 事实解析；超限 `task_runner` **作废判分**
+  （`score: null`、`invalid_reason`、`task_round_degraded` 事件），report 留盘备查。
+  未声明 = 关，题目域逐字节不变。
+
+### 22.13 跨步记忆窗口（方案 a，2026-11-10）
+
+- 上游在 LLM 会话保留最近 `agent.max_text_history` 条消息（1 step = 1 观察 + 1 动作
+  = 2 条消息）。此处 step child 是**新进程**、`msg_history` 为空，episode 循环把同一
+  窗口**重渲染**进每步 payload（`inputs["history"]`）——
+  `domains/balrog/evaluator.py:render_history` 在稳定标记 `HISTORY_MARKER` 后发
+  纯文本块，最旧在前，只含 `(模型所见观察, 已执行动作)` 对——无推理
+  （`remember_cot` 不在移植范围）且永无原始回复。窗口在 `_play_episode` 函数作用域，
+  不跨 episode 泄漏。
+- 深度声明：`gan/framework/domains.yaml history_messages`（上游单位；两个 wired 域
+  16 = 8 步——babaisai 曾为 0，babyai A/B 判定后翻转）→
+  `task_execution.history_window` → `domains.harness --history_messages`
+  （显式 CLI，从不 env）；`history_max_chars` 丢**最旧**、绝不丢最新。`0` =
+  键完全不出现（即提示与预窗口行为逐字节一致，这就是消融开关）。
+- `report.json` 记 `history_steps` / `history_used_max` / 每个
+  `episodes[].history_used`；`check_history_delivery.py` 在归档 prompt 里 grep 标记
+  ——否则进化后的 `task_agent.py` 若停止 dump `inputs` 会**静默**失忆。
+- **A/B 判定（2026-11-10，全长度，两臂同一冻结 5-episode 评估计划）**：ON 1/5 solved
+  vs OFF 0/5；更强证据是动作普查——ON 用了 `toggle`/`pick up`（397 步中 75 次），
+  OFF 在 384 步中**零交互动作**（turn-left / turn-right / go-forward 各 ≈1/3：
+  纯旋转 + 盲目前进）——窗口是"已朝向 / 已切换"可表达的前提。
+- **Why not CM**：task child 的 CM universe 按构造是 ONE block / ONE turn
+  （docs/19 §12.69.3，2026-11-09 实测 40 calls / 40 step children），CM 没有
+  in-session history 可管；§12.69 的 pre-seed 通道预置的是 task DESIGN config
+  （`prompt`/`tools`/`cost`），不是 session 内容。
+- 本地驱动脚本（不入库）：`run_full_arm.sh`（`<messages> <out_dir> [seed_from_dir]`，
+  拒绝钉死步数）、`run_full_ab_chain.sh`（A/B 对比链）；`check_history_delivery.py`、
+  `verify_episode_history.py`（30 checks）。

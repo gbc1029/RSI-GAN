@@ -4,6 +4,8 @@
 状态：已实现（1/2/3）；§9 evaluate 席位工具调用预算统一（一处声明、零派生）；3.A 明确延后，未实现；第 6 项（issue board / 撤回 / 误报聚合）见 §6，同日追加；§7（patch 字段主语/二义、`accepted` 语义）随后追加；§8 为 split layout 两批：§8.1-§8.6 修「权威根 vs 派生视图」（第一批），§8.7 落地 P0-A（角色运行时投影按 owner 装配）、**默认布局切 split**、启动参数与 manifest 守卫、outer-select 的 design–code 对齐、离线分析器适配（第二批）。split 的端到端冒烟仍是未验证项（§8.7.8）。
 范围：本文件是新开的第 20 号文档，不修改既有文档正文。第 6 项按约定追加在本文件（不另开 21 号）。
 
+> 【同号文件消歧】`docs/` 下有两份 20 号文档：**本文件**（运行时边界、评估准入、Issue 治理、split layout）与《20_L1行为事实与死局判据改造.md》（balrog 行为事实与 dead-end 判据）。引用「docs/20」必须写全文件名：AGENTS.md 等处引用的本文件小节是 §6（issue 治理）/§7/§8（split layout）；"docs/20 §8（分阶段上线）/§9/§10" 指姊妹文件《20_L1…》。两文件头部均有本标注。
+
 ---
 
 ## 0. 本轮范围
@@ -52,6 +54,8 @@
   修正 `copytree` 保留 0755 导致的 ACL mask `r-x`（role 能读不能 unlink）。
 - quarantine 是失败证据，不参与任何读取；其清理/保留策略后续单独定义。
 - `workspaces/_backup/` 是设计内备份，不属于 workspace 清理失败；本轮不改变其保留策略。
+
+> 【勘误·2026-11-23（merge c5117eb 复核）】本节"删除 child purge"在合并 c5117eb（裁决"role_process.py 取远端 fail-soft purge"，对侧记录见《21_balrog出题式挑战…》§20）后被回退，且该合并**执行有误**：远端 `_purge_dir_fd` 依赖 `stat` 模块，合并后 import 块丢失 `import stat`——子进程 purge 自合并起每次在工作区第一个目录项上抛 NameError、整体落入 `skipped`（每次 session 产生一条 `workspace_purge_skipped` 噪音事件，workspace 实际未被清空）。layer 2 的"编辑文件先备份"因此是靠这个 bug 才未被破坏（工作区尚在，父侧 end_session 的 `_backup_session_src` 仍能看到编辑文件）。本次修复恢复本节设计：删除子进程 purge 调用与两个函数，父侧 `_reset_session`/`clear_workspace`（备份 + fail-soft + quarantine）是唯一清理路径；远端的 `ensure_traversable(0o770)` 保留。
 
 ### 1.2 代码
 
@@ -2034,3 +2038,52 @@ outcome 族一律不读；守卫以词表断言钉住（见 §10.4）。
 - **run-dir 读根**：否决（§10.2 约束②）。
 - **`solution_patch_apply` 进 `compute_report_summary`**：否决——该通道全域共享、走
   run_summary 6000 cap，且绕过 delivery_audit 的具名主题边界。
+
+## 11. deep-write 落地验证轮（verify_deep v2–v4，2026-11-01/02；自 AGENTS.md 迁入，2026-11-23）
+
+> **性质**：迁移收容，不是新实现。原叙事在 `AGENTS.md` "Deep-write recovery"
+> 七层（迁移后各层只留机制与指针）；三起事故由**同一验证轮**在 2026-11-01/02
+> 发现，三个修复在同一晚 6.5 小时内连续落地（`21bbb8a` 15:05 → `de15164`
+> 20:39 → `e2cccf7` 21:21），故按轮同节记录。本链后续环节：11-11 父属备份
+> （§1）、11-22 目录位 + 父属清理（《21_balrog出题式挑战》§20）、11-23 c5117eb
+> 合并丢 `import stat` 的勘误（§1.1）。
+
+### 11.1 v2：EOL 错配令补丁被拒（2026-11-01 实测；fix `21bbb8a`，11-02 15:05）
+
+`_read_lines` 以文本模式（universal newlines）读入，diff 每行以 LF 结尾；而
+工作树文件自己的行尾取决于 checkout——平台、`core.autocrlf`、编辑器都会改变
+它，**永远不要假设 CRLF 或 LF**。`git apply` 逐字节比对上下文，错配的 hunk
+一律 "patch does not apply"。当轮实测：任务侧对 LF 文件的补丁 4/4 落地，两个
+planner self-improve 的 registry 补丁 **0/2 被拒**。修复：`_file_eol` 从字节
+读回行终止符，`_align_eol` 以它对 diff 两侧（含删除 hunk）重新收尾——补丁对
+目标文件字节忠实，且不规范化树。
+
+> **勘误（迁移时修正）**：AGENTS.md 原文曾写 "168 of 253 tracked text files
+> are CRLF"。核实：**repo 内 blob 一直是 LF**（全部历史时点核实）；该数字描
+> 述的是当时那台机器 working tree 的瞬时状态（autocrlf/编辑器所致）。当前
+> checkout 311 个文本文件中仅 2 个为真 CRLF（`.gitmodules`、`LICENSE.md`，
+> 均为上游真 CRLF blob）。
+
+### 11.2 v3：ACL mask 使角色读不到自己的授权副本（2026-11-02 实测；fix `de15164`，20:39）
+
+workspace 根目录带角色 DEFAULT ACL，但 default ACL 会被创建进程的 umask
+**掩蔽**；driver 的私有 umask 是 0o077：`copyfile` 的 0666 落盘成 0600，继承
+的 `u:<role>:rwx` 变成 `#effective:---`——角色连自己拿到的授权副本都读不了。
+实测（`verify_deep_v3`）：`_read_lines(b_file)` 抛 `PermissionError`，在补丁
+构建之前就杀死了**两个** planner self-improve 座位（`sudo -u rsi_gan_planner
+head` 对活副本 = Permission denied，实锤）。修复：`_safe_copy` 在 `copystat`
+**之后**重申 `0o660`（chmod 重写的是 ACL mask，不是属主），继承的角色条目
+保持有效。
+
+### 11.3 v4：角色自改进提交在父代切换时被静默回滚（2026-11-02 实测；fix `e2cccf7`，21:21）
+
+自改进提交属于 **RUN** 而不属于任何任务节点；把裸父提交直接还回去，会在下一
+次父代切换时静默回滚此前所有自升级。实测（`verify_deep_v4`）：planner 的
+`f5ad5a5`（一个 125 行工具 + 其 registry 项）在 outer 2 消失，该代产出
+`no_code_patch`，出口 heal 报告该名字 "not registered"；当时只有
+`checkpoint.code.commit` 携带它，且只有 RESUME 路径读它。修复：**条件提升**
+`_carry_role_commits`——候选 tip 仅当它是父代的子孙、且 `parent..tip` 内每个
+提交都是角色提交时才接受；直接用 outer 入口 HEAD 是错的（LCB 常选中更早的
+节点，入口 HEAD 会带上后来的任务代）；不合格区间让基座原样不动——只能**增**
+加角色提交，永不倒退、永不混入兄弟线。审计事件 `code_base_with_roles`。通类
+问题陈述与拆分布局设计：`docs/12_拆分仓库方案.md` §1。

@@ -13,7 +13,7 @@ import sys
 import threading
 import time
 import traceback
-from typing import Any, Dict, List, Optional, TextIO
+from typing import Any, Dict, Optional, TextIO
 
 from gan.framework.access import SourceAccessDisabled
 
@@ -174,96 +174,6 @@ def _exact_keys(value: Dict[str, Any], expected: set[str], label: str) -> None:
         raise RoleProcessError(
             f"invalid {label} fields: expected {sorted(expected)}, got {sorted(value)}"
         )
-
-
-def _purge_dir_fd(fd: int, skipped: Optional[List[str]] = None,
-                  *, prefix: str = "") -> None:
-    """Best-effort recursive delete INSIDE one directory fd. Never raises.
-
-    WHY IT MUST NOT RAISE (measured 2026-11-22, 3-outer run): this runs in the
-    role worker's ``finally``, so an exception here REPLACED the method's real
-    result and the generation was voided as ``planner_failed``. The trigger was
-    an unopenable subdirectory (``gan/components/task/cm``, mode 0700, created
-    under the driver's umask) -- a CLEAN-UP problem destroyed work that had
-    already succeeded, in 2 of 9 generations.
-
-    So every step is individually guarded and the failures are COLLECTED, not
-    raised: an entry that cannot be removed is left in place and reported by the
-    caller. Deleting less than everything is always better than voiding a round.
-    """
-    grabbed = skipped if skipped is not None else []
-    try:
-        names = os.listdir(fd)
-    except OSError as exc:
-        grabbed.append(f"{prefix or '.'}: listdir: {exc}")
-        return
-    for name in names:
-        rel = f"{prefix}/{name}" if prefix else str(name)
-        try:
-            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
-        except OSError as exc:
-            grabbed.append(f"{rel}: stat: {exc}")
-            continue
-        if stat.S_ISDIR(info.st_mode):
-            child = None
-            try:
-                child = os.open(
-                    name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                    dir_fd=fd,
-                )
-            except OSError as exc:
-                grabbed.append(f"{rel}: open: {exc}")
-                continue
-            try:
-                _purge_dir_fd(child, grabbed, prefix=rel)
-            finally:
-                try:
-                    os.close(child)
-                except OSError:
-                    pass
-            try:
-                os.rmdir(name, dir_fd=fd)
-            except OSError as exc:
-                grabbed.append(f"{rel}: rmdir: {exc}")
-        else:
-            try:
-                os.unlink(name, dir_fd=fd)
-            except OSError as exc:
-                grabbed.append(f"{rel}: unlink: {exc}")
-
-
-def _purge_role_workspace(output_dir: str, role: str, instance: str) -> List[str]:
-    """Clear one seat's workspace; returns the entries left behind (never raises).
-
-    The caller invokes this from a ``finally`` while a result is being returned,
-    so this function's ONLY job on the failure path is to say what it could not
-    remove. The report goes to stderr (the arm log) because a sandboxed worker
-    has no write path to ``logs/events.jsonl`` -- the trajectory write authority
-    belongs to the parent (docs/19 §12.28).
-    """
-    skipped: List[str] = []
-    root = os.path.join(output_dir, "workspaces", role, instance)
-    try:
-        if not os.path.exists(root):
-            return skipped
-        fd = os.open(
-            root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-        )
-        try:
-            _purge_dir_fd(fd, skipped)
-        finally:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-    except Exception as exc:  # noqa: BLE001 -- clean-up never sinks a result
-        skipped.append(f"{root}: {type(exc).__name__}: {exc}")
-    if skipped:
-        head = "; ".join(skipped[:5])
-        more = f" (+{len(skipped) - 5} more)" if len(skipped) > 5 else ""
-        print(f"[purge] {role}/{instance}: {len(skipped)} entr(y/ies) left in place: "
-              f"{head}{more}", file=sys.stderr)
-    return skipped
 
 
 def _dict_list(value: Any, label: str) -> None:
@@ -1540,53 +1450,51 @@ def _worker_main() -> None:
                                   if k in sig.parameters}
                     result = sink(*args, **kwargs)
             finally:
-                purge_skipped: List[str] = []
+                # Workspace lifecycle is parent-owned: begin_session AND
+                # end_session each run AccessBroker._reset_session, which BACKS
+                # UP edited files first (workspaces/_backup/... + a
+                # `workspace_backup` event) and QUARANTINES a tree it cannot
+                # purge instead of leaving stale source readable. The child
+                # must NOT purge its own seat workspace:
+                #   (a) that would delete parent-created directories -- a
+                #       capability inversion (the gen2 'bash.py'
+                #       PermissionError, fixed 2026-11-11 in a154940);
+                #   (b) a no-backup purge here runs BEFORE the parent's
+                #       end_session backup, so an unlanded deep edit would be
+                #       destroyed with no trace;
+                #   (c) a clean-up in this finally must never be able to void a
+                #       round (measured 2026-11-22: a purge exception REPLACED
+                #       the computed result in 2 of 9 generations, docs/21
+                #       §20). Merge c5117eb briefly reinstated the child purge
+                #       ("取远端 fail-soft purge") and lost its `import stat` in
+                #       the same stroke -- every seat purge died on the first
+                #       directory with NameError, silently defeating (b)'s
+                #       guard. The call is gone; the parent's fail-soft
+                #       semantics (docs/20 §1) are the ONE owner.
+                #
+                # Settled CM session -> ONE summary record on the event
+                # channel (docs/10 §11 D11). Emitted on the failure path
+                # too: the turns that DID run are a fact worth recording,
+                # and the parent's cost ledger must not read "no session"
+                # for a session that existed and then failed.
                 try:
-                    purge_skipped = _purge_role_workspace(
-                        init["output_dir"], role_name,
-                        f"{init['instance']}__{expected_seat}")
-                finally:
-                    # Settled CM session -> ONE summary record on the event
-                    # channel (docs/10 §11 D11). Emitted on the failure path
-                    # too: the turns that DID run are a fact worth recording,
-                    # and the parent's cost ledger must not read "no session"
-                    # for a session that existed and then failed.
-                    try:
-                        if role.cm_session is not None:
-                            cm_wiring.emit_summary(
-                                role.cm_session, role=role_name,
-                                seat=expected_seat, genid=cm_genid,
-                                event_path=role_paths.events_path(
-                                    init["output_dir"]))
-                    except Exception as exc:  # noqa: BLE001 -- audit-only
-                        try:
-                            role_trajectory_log.append(
-                                role_paths.events_path(init["output_dir"]),
-                                {"type": "cm_session_summary_failed",
-                                 "role": role_name, "seat": expected_seat,
-                                 "reason": f"{type(exc).__name__}: {exc}"[:200]})
-                        except Exception:  # noqa: BLE001 -- sink is down
-                            pass
-                    finally:
-                        role.cm_session = None
-                # PURGE REPORT (P2-3): a partial clean-up must be VISIBLE, not
-                # only audible. stderr carries it into the arm log, but a log is
-                # not an audit stream -- the same `events_path` append is
-                # forwarded to the parent (patched trajectory append) and lands
-                # in events.jsonl, so a scanner can count how often the seat
-                # tree survives. Emitted on the success path too: the leftover
-                # entries are the fact, and "it exited 0" must not hide them.
-                if purge_skipped:
+                    if role.cm_session is not None:
+                        cm_wiring.emit_summary(
+                            role.cm_session, role=role_name,
+                            seat=expected_seat, genid=cm_genid,
+                            event_path=role_paths.events_path(
+                                init["output_dir"]))
+                except Exception as exc:  # noqa: BLE001 -- audit-only
                     try:
                         role_trajectory_log.append(
                             role_paths.events_path(init["output_dir"]),
-                            {"type": "workspace_purge_skipped",
+                            {"type": "cm_session_summary_failed",
                              "role": role_name, "seat": expected_seat,
-                             "instance": init["instance"],
-                             "count": len(purge_skipped),
-                             "entries": purge_skipped[:20]})
+                             "reason": f"{type(exc).__name__}: {exc}"[:200]})
                     except Exception:  # noqa: BLE001 -- sink is down
                         pass
+                finally:
+                    role.cm_session = None
             if dataclasses.is_dataclass(result):
                 result = dataclasses.asdict(result)
             _json_bytes(result)

@@ -153,3 +153,38 @@ UCB / best / latest 等排序方法不变，只改变候选池构成。
 | inner 跨子树 | `cross_subtree=True` 时以 `cross_subtree_epsilon`（默认 0.1）概率从全局候选池采样 |
 | supernode 字段 | 完整（含逐题分数 + issue/eval 统计） |
 | 分支 | `outer-supernode` |
+
+## 7. self-improve 出口 heal 线·第 3 相：出口四态 + 停止声明双布尔 + `budget.kinds`（2026-11-13，`860f305`；自 AGENTS.md 迁入，2026-11-23）
+
+> **性质**：迁移收容，不是新实现。本线前两相在 archived era，原地不迁：
+> **第 13 批**（B26 一期，2026-09-28 `4737bba`：self-design overlay + 成功出口
+> heal/重存 + `design_stripped` 进 self receipt）→ `docs/archive/8_工具待办与已办.md`
+> L27；**第 35 批**（B26 二期，2026-10-16 `1669933`：每出口 heal + 反向悬空对齐 +
+> 收敛/幂等证明 + draft 归档 + "`save_self_config` 不延迟化"裁决）→
+> `docs/整合_已办留档.md` 第 35 批。**本节的契约值取代第 35 批记录中的旧形**
+> （彼处 `stage` 枚举为 `self_improve_success`/`self_improve_exhausted`，
+> outcome 为 applied/exhausted/no_code_patch/apply_failed——2026-11-13 起拆分
+> 改名，见下）。
+
+动因：retry 循环原本只报一个 `budget_exhausted`，同时承载"同一份补丁/同一个拒绝
+重复出现"和"重试次数用完"两种故事（且两者可同时为真），下游只能靠
+`attempts >= patch_retry_k` 反推——对看不见循环的一方的猜测。三处契约更新：
+
+1. **`stage` 出口四态**：`_apply_self_patch` 出口由 4 个共享标签改为声明式
+   `{stage, outcome, applied, commit}`；无深改不再叫 `self_improve_exhausted`
+   （改 `self_improve_no_patch`），apply 失败改 `self_improve_apply_failed`；
+   rejected 且两个事实皆未声明 ⇒ 绊线 `self_improve_stop_unclassified`（仍归
+   深改失败）。self receipt 的 `applied`/`commit` 改读声明值——原先
+   `patch_applied=bool(patch)`，apply 失败会渲染成 applied，且已提交补丁的
+   `commit` 一直是 None。
+2. **停止原因 = 两个声明布尔**：`planner.plan` 与 `BaseRole._self_improve_session`
+   就地声明 `patch_repeated` / `patch_retries_spent`，结果字典删除
+   `budget_exhausted`；跨进程契约 `role_process._validated_result` 的 exact
+   field set + bool_fields 同步（不同步则每个结果都被拒）。
+3. **`budget.kind` → `budget.kinds`（LIST）**：四因择一的优先级塌缩（cm 分支在
+   渲染器里永远不可达）改为按声明顺序收集**全部已发生**的因；新唯一词表
+   `BUDGET_KINDS`/`budget_kinds()`；cm 降级移出 kinds，单独渲染 `budget.cm`
+   一行（docs/10 D12 的意图保留、口径修正）。receipt 渲染：补丁状态四态各自
+   成句（applied 带 sha / REJECTED 且明说未提交、树未变 / NOT COMMITTED /
+   未提议），每个预算停止原因一行并说明是"重复了"还是"次数用完"；修掉评测侧
+   投影 "code patch REJECTED: None"。
