@@ -2157,3 +2157,27 @@ head` 对活副本 = Permission denied，实锤）。修复：`_safe_copy` 在 `
 
 **未做。** 零产出 guard（`solution_patch_summary.ok == 0` + 有分数 ⇒ 非父代）留作下一批；
 `trajectory_quality` 之外的整体 seed 瘦身同样另立批次。
+
+**补记（2026-11-26 第二批）：零产出 guard 已落地。** §6.25 的"未做"清单里留了它，本批实现。
+
+- **位置**：`loop._finalize_child` 的 measured 分支（`score is not None and status in
+  _MEASURED`）早退之前，因此 A2（`disable_evaluator`）臂也覆盖——那是唯一没有任何角色
+  侧准入的臂。
+- **判据**：`solution_patch_summary.{ok,repaired,rejected,no_prediction,questions_total}`
+  里 `ok + repaired == 0`（没有任何可用解补丁）**且** `score > 0` **且**
+  `questions_total > 0`。这是"交付物管线"的事实，不是"活动量"：`tool_calls == 0`
+  在 label 域是正常形态，不能当判据；`agent_code_patch` 是任务 agent 对自己的改动，
+  也不是交付。
+- **动作**：`valid_parent = False` + `meta["no_work_product"] = {score, ok, repaired,
+  rejected, no_prediction, questions_total}` + 一条 `no_work_product` 事件。
+  **不改** `score` / `score_status` / `invalid_reason`——测量本身可能有效，只是它不是
+  关于 agent 的证据；被关闭的只是"可繁殖性"。
+- **不触发**：`score == 0`（"做了但失败"是合法数据点——磁盘上 20 个 `ok == 0` 的代
+  全是 0.0）、摘要缺失/为空/畸形、`questions_total == 0`。
+- **域**：事实层面今天只有 polyglot 会写 `solution_patch_summary`（`_prediction_delivery_audit`
+  与 gate 路径都在该域），所以**字段缺失即作用域**——答案/动作域由覆盖度分类器判
+  （`evaluated_coverage == 0` → `task_failed`），不需要也不应该用本 guard。将来出现
+  第二个"产物型"域时，先加 `domains.yaml` 的交付声明，不要再加第四处域名硬编码。
+- **已知风险（明示）**：若某域的测试"空实现即通过"（2026-10-22 那次就是），guard 会把
+  每一代都排除 ⇒ `select_parents` 空池 ⇒ `inner_skip: no_candidate` 中断。这是"拒绝在
+  无效测量上繁殖"的正确行为，`no_work_product` 事件保证现场能看出原因。

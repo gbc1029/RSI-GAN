@@ -1292,6 +1292,9 @@ class GanLoop:
         status = getattr(child.value, "score_status", "ok") or "ok"
         child.meta.setdefault("report_summary", {})
         if child.value.score is not None and status in _MEASURED:
+            # A measured score is not automatically EVIDENCE about the agent:
+            # see `_guard_no_work_product` (docs/20 §6.25 addendum).
+            self._guard_no_work_product(child)
             return
         # A failed harness/evaluator result may still have a parent score
         # available for audit or imputation, but it is not evidence that the
@@ -1326,6 +1329,66 @@ class GanLoop:
         child.value.score_status = "imputed"
         child.meta["imputed"] = True
         child.meta["imputed_score"] = imputed
+
+    def _guard_no_work_product(self, child: Node) -> None:
+        """Close the parent slot when a score exists but NO usable deliverable does.
+
+        The selector reads the SCORE, so a zero-work generation whose tests pass
+        without its patch is the most attractive parent available -- the loop
+        would breed "do nothing". Measured (2026-10-22 `polyglot/smoke_1022_222630`
+        gen0): `score = 1.0`, `score_status = partial`, `valid_parent = true`,
+        zero tool calls, and the delivered diff carried only a framework runtime
+        file (`.gan_runtime/tools_load_report.json`).
+
+        The fact is the DELIVERABLE PIPELINE, never activity: per question, did a
+        usable solution patch survive the solution-path gate
+        (``solution_patch_summary.ok`` / ``.repaired``). Only a patch-delivery
+        domain writes that summary (polyglot today), so the field's ABSENCE is the
+        scope -- answer/action domains are judged by the coverage classifier
+        instead, and "zero tool calls" is deliberately NOT a predicate there (a
+        one-turn label answer is the normal shape).
+
+        Two limits are deliberate:
+
+        * ``score == 0`` never fires: "worked and failed" is a legitimate data
+          point (measured: every ``ok == 0`` generation on disk scored 0.0);
+        * the measurement is NOT touched -- no score / ``score_status`` /
+          ``invalid_reason`` change. Only reproduction eligibility ends; the row
+          and its evidence stay auditable.
+
+        Advisory by construction: a malformed summary must never cost a round.
+        """
+        try:
+            rs = (child.meta or {}).get("report_summary") or {}
+            sps = rs.get("solution_patch_summary") or {}
+            score = child.value.score
+            if (not isinstance(sps, dict) or not sps
+                    or score is None or float(score) <= 0):
+                return
+            total = int(sps.get("questions_total") or 0)
+            if total <= 0:
+                # An empty summary states nothing about the deliverable.
+                return
+            usable = int(sps.get("ok") or 0) + int(sps.get("repaired") or 0)
+            if usable > 0:
+                return
+            facts = {
+                "score": float(score),
+                "ok": int(sps.get("ok") or 0),
+                "repaired": int(sps.get("repaired") or 0),
+                "rejected": int(sps.get("rejected") or 0),
+                "no_prediction": int(sps.get("no_prediction") or 0),
+                "questions_total": total,
+            }
+            child.valid_parent = False
+            child.meta["no_work_product"] = facts
+            self.log_event({"type": "no_work_product", "genid": str(child.genid),
+                            **facts})
+        except Exception as e:  # noqa: BLE001 -- advisory guard, never fatal
+            soft_fail(f"no-work-product guard failed for genid "
+                      f"{getattr(child, 'genid', '?')}: {e}",
+                      event_path=paths.events_path(self.output_dir),
+                      event_type="no_work_product_guard_failed")
 
     # -- cost ledger (phases A/B, docs/10 §9) -------------------------------
     def _record_session_cost(self, role: str, seat: str, outer: Any,
