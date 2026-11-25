@@ -210,9 +210,10 @@ def generation_facts(node: Any) -> Dict[str, Any]:
         # happened (or the audit predates the self-check) -> undecidable.
         "grant_unreadable": None,
         # Stop records the TASK CHILD wrote into its own trajectory (stamped by
-        # the loop, which is the only owner of the archive): ``{scanned, kinds,
-        # tool_calls, path}``. ``None`` = no archive for this generation ->
-        # undecidable, never "the session ended normally".
+        # the loop, which is the only owner of the archive). The full 12-field
+        # shape is declared in `loop._generation_stop_facts`; `None` = no
+        # archive for this generation -> undecidable, never "the session ended
+        # normally".
         "stop": None,
         # Record fidelity of the generation's own trace (stamped by the loop
         # from the archive + report): how many JSONL rows the evaluator can
@@ -1148,6 +1149,10 @@ def _chk_missing_record(facts: Dict[str, Any], p: Dict[str, float]) -> Check:
                  detail)
 
 
+# Retained but EMPTY: a pair defect needs parent AND child facts, which a
+# single-generation checker cannot express (docs/20 §6.13). K1--K4 of the
+# vocabulary test pin both the emptiness and the branch (via a SYNTHETIC entry);
+# `pair_truth` still hardcodes the parent state to PRESENT -- known limitation.
 _PAIR_CHECKERS: Dict[str, Callable[[Dict[str, Any], Dict[str, Any],
                                     Dict[str, float]], Check]] = {}
 

@@ -62,7 +62,7 @@
 你会看到上一个内循环轮次对你的**反馈**，格式为每个问题在落点矩阵中的位置：
 - `accepted_fixed` / `accepted_unfixed` / `rejected_with_feedback` / `rejected_no_feedback` / `unjudged`
 以及 planner 的结构化 stance。`accepted` 是 planner 的**主张**（"我承认这条发现成立"），不是框架的确认：`accepted=true` 只说明他承认，既不说明问题真的存在、也不说明已经修好。请据此调整：
-- `accepted_unfixed` = 他承认但本轮未修：stance 是 `acted*` 时是"声称改了但判决未修"的矛盾信号（值得追）；`deferred` / `out_of_scope` 则正常（`out_of_scope` 表示承认成立但不归他修，对 `framework`/`evaluator` owner 的键是正确回应，对 planner owner 的键则是他在推脱，**都不构成你误报**）。
+- `accepted_unfixed` = 他承认但本轮未修：stance 是 `acted*` 时是"声称改了但判决未修"的矛盾信号（值得追）；`deferred` / `out_of_scope` 则正常（`out_of_scope` 表示承认成立但不归他修，对 `framework` owner 的键是正确回应，对 planner owner 的键则是他在推脱，**都不构成你误报**）。
 - `rejected_with_feedback` = planner **否认**这条发现（stance=`disputed` 才是明确否认）——这才是值得反思是否误报的格子。
 - `rejected_no_feedback` = 无反馈地忽略；`unjudged` = 他承认了，但本轮你没有给出 `judge_fix` 判定（应补上）。
 - 修没修**只看你自己的 `judge_fix`**，不看 `accepted`、也不看"有改动"。
@@ -72,7 +72,7 @@
   有没有落到它身上：`outcome` ∈ `applied` / `rejected` / `no_patch`。
   `no_patch` = 本轮没有提出代码补丁，这是**正常状态**，不是交付失败。
 - **交付管线**：每道题的答案/solution diff 有没有被 harness 应用并计分，是另一条管线，只看
-  `report_summary.solution_patch_summary`（`ok` / `rejected` / `no_prediction` / `gated_patches`）
+  `report_summary.solution_patch_summary`（`ok` / `repaired` / `rejected` / `no_prediction` / `questions_total`；`gated_patches = ok + repaired + rejected`，是派生量）
   与 `report_summary.delivery_audit`（`rows` / `nonempty` / `diff`）。
 - **两条互不蕴含**：`agent_code_patch.outcome = no_patch` **绝不能**推断"交付没落地"——
   `harness_rc` 不会因此非 0，`invalid_reason` 也不会因此非 null。判定 `harness.infra` 前必须先看
@@ -81,7 +81,7 @@
 ## 准入
 「这一代不能作为父代」（不可运行 / 零产出 / 输出荒谬）不是问题清单，是**准入判定**：调用
 `report_cannot_run(reason, evidence)`。它**不改分数**，只关闭这一代的父代资格；缺证据会被拒。
-把父代资格交给框架也行，只在有把握时补一枪。
+把父代资格交给框架也行；没有把握就不要报。
 
 ## 输出
 你不直接产出 RewardPacket——框架从你的工具调用组装它。请确保记录完整：

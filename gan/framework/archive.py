@@ -115,17 +115,16 @@ def bucket_y(issues_per_task: Optional[float],
                             edges if edges is not None else DEFAULT_Y_EDGES)
 
 
-def bucket_z(z_source: Optional[List[str]],
-             edges: Optional[Tuple[float, ...]] = None) -> int:
-    """RESERVED z dimension: always bucket 0 for a new supernode.
+def bucket_z() -> int:
+    """RESERVED z dimension: always bucket 0.
 
     It used to bucket "how many eval points the evaluator ran". That channel was
-    retired (docs/20 §6.25), so nothing feeds it any more and ``None`` maps to
-    bucket 0. The axis itself stays: ``cell_key`` is ``x|y|z``, and archives
-    written before the retirement carry z buckets that must keep resolving.
+    retired (docs/20 §6.25) and nothing writes ``z_source`` any more, so a new
+    supernode has no input to bucket from. The axis stays: ``cell_key`` is
+    ``x|y|z``, and archives written before the retirement carry z buckets that
+    ``resolve_buckets`` must still accept.
     """
-    return _bucket_by_edges(float(len(z_source or [])),
-                            edges if edges is not None else DEFAULT_Z_EDGES)
+    return 0
 
 
 def cell_key(x: int, y: int, z: int) -> str:
@@ -201,7 +200,7 @@ class MomeArchive:
         if x is None or y is None or z is None:
             x = bucket_x(entry.get("op_dist"), self.x_ops)
             y = bucket_y(entry.get("issues_per_task"), self.y_edges)
-            z = bucket_z(entry.get("z_source"), self.z_edges)
+            z = bucket_z()
         key = cell_key(int(x), int(y), int(z))
         item = {
             "outer": int(outer),

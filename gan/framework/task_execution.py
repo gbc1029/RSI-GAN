@@ -4036,8 +4036,8 @@ def compute_report_summary(
             rate = report.get("invalid_action_rate")
             # `contract_ok` = the agent actually produced a legal action on every
             # step (an unparseable one is defaulted by the env and counted in
-            # ``failed_candidates``). This is what makes `design.contract-format`
-            # decidable for balrog.
+            # ``failed_candidates``). This is the action-domain FACT behind the
+            # universal `delivery.contract-violation` (docs/20 §6.19).
             summary["contract_ok"] = (None if rate is None
                                       else bool(float(rate) == 0.0))
         return summary

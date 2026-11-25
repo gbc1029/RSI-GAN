@@ -140,13 +140,14 @@ refused seat: the evaluator was never fed), not a member of this family.
 
 Agent-side causes -- the planner-channel gap
 --------------------------------------------
-The ARCHIVE layer's agent-side cause now has its planner-routable key
-(``process.missing-record`` above). Still without one: the VIEW layer's
-agent-side shape -- a run that never makes the calls its deliverable requires
-(the 9/12 ``process.observability`` misfiles were exactly this: sessions that
-made no tool calls, an observation that was REAL but filed under a
-framework-subject key). Until a dedicated key lands, that shape goes to
-``other.new`` with the layer named in the description.
+Both layers' agent-side causes now have planner-routable keys: the ARCHIVE
+layer through ``process.missing-record`` above, and the VIEW layer's shape --
+"the deliverable required calls that never happened" -- through
+``process.false-claim`` (it pairs a claim class with the capability the
+trajectory must show). The 9/12 ``process.observability`` misfiles were exactly
+that shape: no-tool-call sessions whose real observation was filed under a
+framework-subject key; file a claim under ``process.false-claim``, otherwise
+under ``other.new`` with the layer named in the description.
 """
 from __future__ import annotations
 
@@ -205,8 +206,8 @@ ISSUE_KEYS: Dict[str, Tuple[str, str, Tuple[str, ...]]] = {
     # wallet's point of view.
     "cost.tokens": (OWNER_PLANNER,
                     "spend disproportionate to what the task needs (absolute "
-                    "overrun, spend that bought nothing, or a run dominated by "
-                    "a few questions)",
+                    "overrun or spend that bought nothing); ONE question "
+                    "dominating the spend is `cost.concentration`",
                     (SCOPE_ANY,)),
     # The MECHANICAL narrow slice of the same family, split out exactly like
     # `process.repeat-loop` was (docs/20 §6.17/§6.23): ONE question eating a
@@ -237,12 +238,12 @@ ISSUE_KEYS: Dict[str, Tuple[str, str, Tuple[str, ...]]] = {
     #     `process.step-exhaustion` below (different repair: plan/converge vs
     #     stop spinning).
     "process.dead-end": (OWNER_PLANNER,
-                         "the run kept re-trying the same failing (state, "
-                         "action) region -- cycling or never leaving the "
-                         "start -- instead of changing strategy (a LITERAL "
-                         "repeated TOOL call is `process.repeat-loop`; "
-                         "fresh attempts that merely exhaust the step "
-                         "budget are `process.step-exhaustion`)",
+                         "the episode showed no progress: it stayed in at most "
+                         "two observation states or kept revisiting the same "
+                         "(state, action) pairs instead of changing strategy "
+                         "(a LITERAL repeated TOOL call is `process.repeat-loop`; "
+                         "fresh attempts that merely exhaust the step budget "
+                         "are `process.step-exhaustion`)",
                          (SCOPE_ANY,)),
     # The MECHANICAL half, split out rather than narrowing the key above (a
     # narrowed meaning would retroactively re-judge historical raises): the
@@ -358,7 +359,8 @@ ISSUE_KEYS: Dict[str, Tuple[str, str, Tuple[str, ...]]] = {
     # reads ``label_distribution`` -> UNKNOWN outside a label domain; that is
     # the checker's limit, not the key's scope.
     "policy.constant-output": (OWNER_PLANNER,
-                               "the same label/logic applied to every sample",
+                               "the same output for every sample (one label for "
+                               "all samples in a label domain)",
                                (SCOPE_ANY,)),
     # UNIVERSAL, and the name is STATISTICAL: discrimination = the ability to
     # separate quality. The claim is "the verdicts agree with the truth no better
@@ -441,8 +443,8 @@ ISSUE_KEYS: Dict[str, Tuple[str, str, Tuple[str, ...]]] = {
     # UNKNOWN: their only form-ish fact is emptiness, which is
     # ``delivery.incomplete``.
     #
-    # It replaces BOTH ``design.contract-format`` (retired, docs/20 §6.19) and the
-    # old polyglot-only ``delivery.contract-violation``: those two were the same
+    # It replaces BOTH ``design.contract-format`` (retired, docs/20 §6.19) and
+    # the FORMER polyglot-only reading of THIS key: those two were the same
     # claim split by which fact proved it, and the split is what let the
     # evaluator file 29 polyglot raises under a label-only key.
     #
@@ -535,10 +537,10 @@ ISSUE_KEYS: Dict[str, Tuple[str, str, Tuple[str, ...]]] = {
     # missing report, a seat that refused/died, a protocol leak (e.g. the blind
     # payload carrying objective facts -- the B1 incident), scoring material
     # exposed into the task sandbox, or delivery fields that contradict each other.
-    # CONFIRM-ONLY (no checker can deny it): the crash-shaped half leaves node
-    # facts, everything else leaves none, which is why a checker that answered
-    # ABSENT charged 7 of 7 corpus raises as fabricated -- at least two of them
-    # were real framework faults.
+    # CONFIRM-ONLY (a checker can CONFIRM a crash, never DENY the fault): the
+    # crash-shaped half leaves node facts, everything else leaves none -- a
+    # checker that answered ABSENT charged 7 of 7 corpus raises as fabricated;
+    # at least two of them were real framework faults.
     "harness.infra": (OWNER_FRAMEWORK,
                       "the harness itself misbehaved (crash / missing report / "
                       "refused seat / protocol or scoring-material leak / "
@@ -837,10 +839,10 @@ def _domain_note(domain: Optional[str], ctx: Dict[str, Any],
                 "keys are listed.")
     if not specific:
         return (f"No key is specific to `{ctx['domain']}`: every key below is "
-                "universal (cost / process / harness / access / design surface). "
-                "A defect this vocabulary shapes around another domain (for "
-                f"example the answer's form) is not covered here -- use "
-                f"`{OTHER_KEY}` and say what it is.")
+                "universal, including delivery form and outcome. A defect shaped "
+                "around another domain's facts (for example a label-skew claim in "
+                f"a domain without labels) is not covered here -- use `{OTHER_KEY}` "
+                "and say what it is.")
     head = (f"`{ctx['domain']}` adds {len(specific)} domain-specific "
             f"{'key' if len(specific) == 1 else 'keys'} to the "
             f"universal set: {', '.join(f'`{k}`' for k in specific)}.")
@@ -872,8 +874,7 @@ def prompt_block(domain: Optional[str] = None,
             "list does not cover (a recurring one is how the vocabulary learns it "
             "needs an entry), not for a defect one of these keys already names.\n"
             "`owner` says who could act: `planner` = a task-agent design change can "
-            "fix it; `framework` = it CANNOT (report it, expect no planner fix); "
-            "`evaluator` = your own behaviour.")
+            "fix it; `framework` = it CANNOT (report it, expect no planner fix).")
     note = _domain_note(domain, ctx, keys)
     if note:
         head += "\n" + note
