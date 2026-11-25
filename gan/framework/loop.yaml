@@ -214,10 +214,18 @@ issues:
     concentration_share: 0.50   # 单题消费占整轮 token 的份额下限
     concentration_ratio: 5.0    # 且 单题/中位题 的倍数下限（两者同时满足才算 PRESENT）
     concentration_min_questions: 6  # 题数太少（2-3 题）无法区分"难题"与"失控"
-    bias_share: 0.65            # policy.{accept,reject}-bias: 单一预测标签占比
-                                # 校准依据（pilot 实测）：evaluator 正确报出的宽松
-                                # 偏置落在 0.67-0.70 accept（真值 0.50），旧的 0.75
-                                # 把真实偏置判成"缺陷不存在"，还冤枉 evaluator 编造。
+    bias_share: 0.65            # policy.{accept,reject}-bias: 单一预测标签占比的**下限**
+                                # （不是全部判据，见 bias_margin）。校准依据（pilot 实测）：
+                                # evaluator 正确报出的宽松偏置落在 0.67-0.70 accept
+                                # （真值 0.50），旧的 0.75 把真实偏置判成"缺陷不存在"，
+                                # 还冤枉 evaluator 编造。
+    bias_margin: 0.15           # 同一判据的**真值相对项**：预测占比还必须比该标签在真值里
+                                # 的实际占比高出这么多（bar = max(bias_share,
+                                # gt_share + bias_margin)）。绝对占比暗含"标签集 50/50"，
+                                # 在 80% accept 的子集上"预测 80% accept"是复现真值而非宽松，
+                                # 旧判据却判成偏置（实测）。0.15 = bias_share - 0.5 是刻意的：
+                                # 均衡真值下与旧判据逐点等价，只会收紧、不会放宽。
+                                # 同时：单一预测标签不归本键（让位 policy.constant-output）。
     constant_share: 0.99        # policy.constant-output: 单一预测标签占比（且真值非单标签）
     min_samples: 10             # 分布类判据的最少有效样本数（n<10 -> UNKNOWN）。
                                 # n=2 时占比只可能是 0/0.5/1，标准误 ~0.35（n=30 时 ~0.09），

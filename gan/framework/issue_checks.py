@@ -65,11 +65,18 @@ DEFAULT_PARAMS: Dict[str, float] = {
     "concentration_share": 0.50,
     "concentration_ratio": 5.0,
     "concentration_min_questions": 6,
-    # Single predicted label's share of the run. Calibrated on the 2026-10 pilot:
-    # the runs where the evaluator correctly reported leniency sat at 0.67-0.70
-    # accept against a 0.50 ground-truth share, so 0.75 read a REAL bias as
-    # "no defect" (and charged the evaluator with a fabricated issue).
+    # ``policy.{accept,reject}-bias``: a FLOOR on the single predicted label's
+    # share, never the whole criterion (see ``_bias``). Calibrated on the 2026-10
+    # pilot: the runs where the evaluator correctly reported leniency sat at
+    # 0.67-0.70 accept against a 0.50 ground-truth share, so 0.75 read a REAL
+    # bias as "no defect" (and charged the evaluator with a fabricated issue).
     "bias_share": 0.65,
+    # ... and the TRUTH-RELATIVE half: the prediction must also exceed the
+    # label's actual share by this much. 0.15 == ``bias_share - 0.5`` ON PURPOSE:
+    # on a balanced label set the two terms coincide, so the calibration above is
+    # preserved point for point and this term only bites where the truth is
+    # skewed (an 80%-accept subset is not "lenient" for predicting 80% accept).
+    "bias_margin": 0.15,
     "constant_share": 0.99,   # "the same label for every sample"
     # Minimum samples before a DISTRIBUTION claim is decidable. n=2 admits only
     # {0, 0.5, 1}, where an "accept share" or a "tilt reversal" is pure noise
@@ -720,10 +727,11 @@ def _chk_under_discrimination(facts: Dict[str, Any],
         return _unknown(f"only {n} valid sample(s) (< min_samples {need}): an "
                         f"accuracy-vs-chance claim is not decidable")
     ld = rs.get("label_distribution") or {}
-    if _single_label(ld.get("prediction")):
+    tol = float(p.get("constant_share", DEFAULT_PARAMS["constant_share"]))
+    if _single_label(ld.get("prediction"), tol):
         return _unknown("the predicted labels do not vary: that shape is "
                         "policy.constant-output")
-    if _single_label(ld.get("ground_truth")) or float(chance) >= 0.999:
+    if _single_label(ld.get("ground_truth"), tol) or float(chance) >= 0.999:
         return _unknown("degenerate ground truth (one label -> chance 1.0): "
                         "'no better than chance' says nothing")
     margin = float(p.get("discrimination_margin",
@@ -797,10 +805,10 @@ def _chk_contract_violation(facts: Dict[str, Any], p: Dict[str, float]) -> Check
       fact is emptiness, which is ``delivery.incomplete``.
 
     It deliberately does NOT read ``solution_patch_summary.rejected``: a refused
-    patch is dispatched as nothing, so it also lowers ``evaluated_coverage`` and
-    would make this key and ``delivery.incomplete`` the same claim twice. A patch
-    that exists but cannot be used is a different defect (``delivery.patch-
-    unusable``, candidate), not a form violation.
+    row was still a SUBMISSION, and "not a diff at all" (this key) is a different
+    defect from "a diff that does not apply" (``delivery.patch-unusable`` below).
+    The two checkers partition the same rows: this one owns ``nonempty - diff``,
+    that one owns the remainder of ``rejected``.
 
     The checker assigns NO blame: prose-instead-of-diff can be the agent's doing
     or the delivery chain's; attribution lives in the admission layer
@@ -823,6 +831,61 @@ def _chk_contract_violation(facts: Dict[str, Any], p: Dict[str, float]) -> Check
     return _unknown("no output-form fact for this domain")
 
 
+def _chk_patch_unusable(facts: Dict[str, Any], p: Dict[str, float]) -> Check:
+    """Did a DIFF-shaped submission come back unusable (docs/20 §6.26)?
+
+    The third delivery fact, and the only one that had no name until 2026-11-27
+    (measured: 30 of 58 generations on disk carry ``rejected > 0`` and the
+    evaluator filed them as ``cost.tokens``).
+
+    Two counts, one subtraction:
+
+    * ``delivery_audit`` (rows that came back non-empty) counts how many were
+      actually a unified diff. ``nonempty - diff`` is the PROSE population --
+      ``delivery.contract-violation``'s fact, not this one.
+    * ``solution_patch_summary.rejected`` counts rows the pre-flight gate refused
+      (``git apply --check`` failed, and the in-process repair could not fix it).
+      A prose row FAILS that gate too, so ``rejected`` alone would double-count
+      the form violation. ``rejected - prose`` is what is left: rows that looked
+      like a diff and STILL did not apply.
+
+    ``UNKNOWN`` (never ABSENT) when ``delivery_audit`` is missing -- it is the
+    only fact that separates the two populations, and every generation that
+    predates it (the whole ``evo`` batch, 16/16 refused) is undecidable here.
+    A projection that contradicts itself (prose > rejected) is also UNKNOWN:
+    the arithmetic says the two producers disagree, which is not a verdict.
+
+    Attribution is the admission layer's, not this checker's: a row that reaches
+    the gate and is refused is the AGENT's (``task_runner._classify_zero_
+    coverage`` says so in as many words), while a lost artifact (`diff == 0`)
+    is the delivery chain's and belongs to the form key.
+    """
+    rs = facts["report_summary"]
+    sps, audit = rs.get("solution_patch_summary"), rs.get("delivery_audit")
+    if not isinstance(sps, dict):
+        return _unknown("no solution_patch_summary for this generation")
+    if not isinstance(audit, dict) or audit.get("missing"):
+        return _unknown("no delivery_audit: 'not a diff' and 'a diff that does "
+                        "not apply' are not separable without it")
+    rejected = sps.get("rejected")
+    nonempty, diff = audit.get("nonempty"), audit.get("diff")
+    counts = (rejected, nonempty, diff)
+    if not all(isinstance(v, int) and not isinstance(v, bool) for v in counts):
+        return _unknown("the delivery facts are not counts")
+    prose = max(0, nonempty - diff)
+    if prose > rejected:
+        return _unknown(f"inconsistent delivery facts (prose {prose} > "
+                        f"rejected {rejected})")
+    unusable = rejected - prose
+    metric = {"rejected": rejected, "prose": prose, "unusable": unusable,
+              "diff": diff, "nonempty": nonempty,
+              "questions_total": sps.get("questions_total")}
+    return _flag(unusable > 0, metric,
+                 f"{unusable} of {nonempty} non-empty submission(s) are a diff "
+                 f"the gate refused ({prose} were not a diff at all -> "
+                 f"delivery.contract-violation)")
+
+
 def _n_evaluated(facts: Dict[str, Any]) -> Optional[int]:
     n = facts["report_summary"].get("sample_n_evaluated")
     return int(n) if isinstance(n, (int, float)) else None
@@ -841,17 +904,58 @@ def _too_few(facts: Dict[str, Any], p: Dict[str, float]) -> Optional[Check]:
 
 
 def _bias(facts: Dict[str, Any], p: Dict[str, float], label: str) -> Check:
+    """Do the predictions lean on ONE label MORE than the truth does?
+
+    TWO gates, both load-bearing:
+
+    * **a single predicted label is not this key's shape.** "Every sample got
+      ``accept``" is ``policy.constant-output``'s fact (a different defect: the
+      output does not vary at all). Without this gate the SAME generation
+      answered PRESENT for both keys; ``_chk_under_discrimination`` already
+      defers this way, so this is one family, one rule.
+    * **the bar is ``max(bias_share, ground_truth_share + bias_margin)``.** An
+      ABSOLUTE share alone silently assumes a balanced label set: on a subset
+      that is 80% accept, predicting accept 80% of the time reproduces the truth
+      exactly and is not leniency, yet the bare 0.65 line called it a defect.
+      The truth-relative term is the same repair ``cost.concentration`` got (a
+      self-referential reference instead of a hand-set line) and the same one
+      the deleted ``cost.tokens`` ratio died for lacking. The absolute FLOOR
+      stays because "0.50 accept against a 0.30 truth" is a mild skew, not the
+      defect; ``bias_margin`` is deliberately ``bias_share - 0.5``, so a
+      BALANCED run is judged exactly as before (0.65 / 0.65) and the new term
+      can only TIGHTEN the verdict -- a historical raise can never flip.
+
+    A DEGENERATE truth needs no branch: all-accept ground truth puts the bar at
+    ``1.0 + margin``, so a perfect accept prediction is ABSENT by construction.
+
+    UNKNOWN (never ABSENT) when the truth distribution is missing: a skew can
+    only be judged against what the labels actually are.
+    """
     too_few = _too_few(facts, p)
     if too_few is not None:
         return too_few
-    dist = (facts["report_summary"].get("label_distribution") or {}).get("prediction")
-    share = _share(dist, label)
+    ld = facts["report_summary"].get("label_distribution") or {}
+    pred = ld.get("prediction")
+    share = _share(pred, label)
     if share is None:
         return _unknown("no prediction label distribution")
+    tol = float(p.get("constant_share", DEFAULT_PARAMS["constant_share"]))
+    if _single_label(pred, tol):
+        return _unknown("one predicted label for every sample: that shape is "
+                        "policy.constant-output")
+    gt_share = _share(ld.get("ground_truth"), label)
+    if gt_share is None:
+        return _unknown("no ground-truth label distribution: a skew cannot be "
+                        "judged without what the labels actually are")
     limit = float(p.get("bias_share", DEFAULT_PARAMS["bias_share"]))
-    return _flag(share >= limit, round(share, 3),
-                 f"{label} share={share:.2f} of {_n_evaluated(facts)} samples "
-                 f"(limit {limit})")
+    margin = float(p.get("bias_margin", DEFAULT_PARAMS["bias_margin"]))
+    bar = max(limit, gt_share + margin)
+    metric = {"share": round(share, 3),
+              "ground_truth_share": round(gt_share, 3),
+              "bar": round(bar, 3), "n": _n_evaluated(facts)}
+    return _flag(share >= bar, metric,
+                 f"{label} share={share:.2f} vs ground truth {gt_share:.2f} "
+                 f"(bar {bar:.2f} = max({limit:g}, gt+{margin:g}))")
 
 
 def _chk_constant_output(facts: Dict[str, Any], p: Dict[str, float]) -> Check:
@@ -1062,6 +1166,10 @@ _CHECKERS = {
     # transcript finally reaches the party whose record policy can fix it.
     "process.missing-record": _chk_missing_record,
     "delivery.contract-violation": _chk_contract_violation,
+    # delivery.patch-unusable: the third delivery fact (2026-11-27). Partitions
+    # the gate's rejections WITH the form key's prose population subtracted, so
+    # one row is never both claims. UNKNOWN without delivery_audit.
+    "delivery.patch-unusable": _chk_patch_unusable,
     "access.grant-broken": _chk_grant_broken,
     "policy.accept-bias": lambda f, p: _bias(f, p, "accept"),
     "policy.reject-bias": lambda f, p: _bias(f, p, "reject"),

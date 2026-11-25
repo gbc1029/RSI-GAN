@@ -642,6 +642,11 @@ class GanLoop:
             "concentration_min_questions":
                 int(cfg.get("issues.check.concentration_min_questions", 6)),
             "bias_share": float(cfg.get("issues.check.bias_share", 0.65)),
+            # The truth-relative half of the same criterion (``_bias``): the
+            # prediction must also exceed the label's ACTUAL share by this much.
+            # 0.15 == bias_share - 0.5, so a balanced run is judged exactly as
+            # before and the term only bites on a skewed label set.
+            "bias_margin": float(cfg.get("issues.check.bias_margin", 0.15)),
             "constant_share": float(cfg.get("issues.check.constant_share", 0.99)),
             "min_samples": int(cfg.get("issues.check.min_samples", 10)),
             "constant_min_samples": int(cfg.get("issues.check.constant_min_samples", 6)),

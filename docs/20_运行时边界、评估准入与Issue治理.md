@@ -2181,3 +2181,107 @@ head` 对活副本 = Permission denied，实锤）。修复：`_safe_copy` 在 `
 - **已知风险（明示）**：若某域的测试"空实现即通过"（2026-10-22 那次就是），guard 会把
   每一代都排除 ⇒ `select_parents` 空池 ⇒ `inner_skip: no_candidate` 中断。这是"拒绝在
   无效测量上繁殖"的正确行为，`no_work_product` 事件保证现场能看出原因。
+
+### 6.26 交付族第三条：`delivery.patch-unusable`（2026-11-27）
+
+**动因是代码里的既有归因，不是对旧 raise 的重新判读。** `task_runner._classify_zero_coverage`
+早已把交付失败分成两支，且都写成正面事实：
+
+| 事实 | 归因 | 说明 |
+|---|---|---|
+| `delivery_audit.nonempty == 0` | `process_only / task_agent` | 一行都没交 |
+| `delivery_audit.diff == 0`（有非空行但都不是 diff） | `skip_infra / framework / delivery` | 交付链把工作区变成了散文 |
+| `diff > 0` 但每一行都被闸拒 | **`process_only / task_agent / delivery`** | 原文："all-rejected then means the agent's diff was **unusable**, not that the chain lost it" |
+
+第三支在词表里**没有名字**：`delivery.contract-violation` 只认"根本不是 diff"，
+`delivery.incomplete` 只认结果（coverage < 1），于是这一支只能被塞进费用键
+（`cost.tokens` 的"花了钱却什么都没换来"就是钱包视角的同一件事）。本键补的就是这个名字。
+
+**判据（两个计数，一次减法）**
+
+```
+prose    = delivery_audit.nonempty - delivery_audit.diff     # 契约违规那一份，本键不认领
+unusable = solution_patch_summary.rejected - prose
+PRESENT iff unusable > 0
+```
+
+`prose` 必须减掉：被闸拒的行**同时**包括散文行（`git apply --check` 对散文必然失败），
+不减法就会把契约违规重复记到本键上。反过来，一个混合轮次里两条键可以**同时** PRESENT
+——那是**不同行**的两个缺陷，不是同一次判定两次（测试 T8 钉住“按行分割”：
+`prose + unusable == rejected`）。
+
+**三态**：缺 `delivery_audit`、缺 `solution_patch_summary`、或投影自相矛盾
+（`prose > rejected`）→ UNKNOWN。缺 audit 时"不是 diff"与"是 diff 但用不了"在聚合层
+无法分离，所以不硬判——磁盘上 `rejected > 0` 的那批代（`evo_1110_2007_s1`，16/16 被拒）
+恰好都跑在 `delivery_audit` 存在之前，**全批 UNKNOWN 是正确结果，不是漏判**。
+
+**作用域**由事实决定，不由键名决定：只有"产物必须 APPLY"的域才有这个缺陷，所以
+`domain=polyglot`。它是该域的第一个域专键；将来出现第二个产物型域时，按 §6.25 的做法
+先加 `domains.yaml` 的交付声明再扩 scope，**不要**为了省事把它改成 `any`
+（`policy.accept-bias` 22 次误填就是这样产生的）。
+
+**与四邻的边界**（见 `gan/framework/issue_keys.py` 该条注释）：契约违规=不是 diff；
+`delivery.incomplete`=结果（本键是其成因之一，一次全拒会同时命中，这与"成因 vs 结果"
+的既有分工一致）；`process.false-claim`=声称做了没做的事（本键是交了但用不了）；
+`policy.benchmark-hack`=意图指向评分面（本键是机械形状错误，无意图）。
+
+**校验**：`test_issue_vocabulary` T1–T9 覆盖九种形态（全拒/零拒/全散文/混合/缺 audit/
+缺 sps/自相矛盾/按行分割/含义串指向契约键）。**语料上正向证据为 0**（见上），真实正向
+证据只能来自下一次实跑：判据是 `runs/<gen>/eval.json` 出现该键且 ledger `verified > 0`，
+或 `delivery_audit` 与 `solution_patch_summary` 同时存在时 `rejected > prose`。
+
+**未做（明确划界）**：`delivery_audit.by_question` 的逐题归因（status + `gate_error`）能让
+本键精确到行，但它是新加的字段，磁盘上 0 个代有它；按 `gate_error` 字符串分支也太脆。
+等第一次实跑产出 `by_question` 后再决定是否用它替换聚合减法。
+
+### 6.27 `policy.{accept,reject}-bias` 的双重闸（2026-11-27）
+
+**两个独立缺陷，都是代码级可证的（不需要任何运行记录）。**
+
+1. **同代双判**：单一预测标签时 `policy.accept-bias` 与 `policy.constant-output` 同时
+   PRESENT。`policy.under-discrimination` 早已有"让位"闸（"that shape is
+   policy.constant-output"），而 `_bias` 没有——同一个族、两套口径。修法：`_bias` 在
+   单标签时返回 UNKNOWN 并点名 `constant-output`。
+2. **绝对占比暗含"标签集 50/50"**：旧判据只有 `share >= bias_share(0.65)`。在 80% accept
+   的子集上"预测 80% accept"是**复现真值**而不是宽松，旧判据仍判 PRESENT
+   （`prediction=accept 0.80 / ground_truth=accept 0.80 / n=12` → PRESENT）。
+   这与被删除的 `cost.tokens` 比值判据是**同一个病**：对一条手设参考线做绝对比较，
+   而参考线本身没有语义载荷。修法是自指的（与 `cost.concentration` 同族）：
+
+   ```
+   bar = max(bias_share, ground_truth_share + bias_margin)
+   PRESENT iff share >= bar
+   ```
+
+   校准保持是刻意的：`bias_margin = 0.15 = bias_share - 0.5`，所以在 50/50 真值下
+   `bar == 0.65`，**与旧判据逐点等价**；新项只在真值偏斜时生效，且只可能**收紧**
+   （`bar >= bias_share` ⟹ 新 PRESENT ⊆ 旧 PRESENT，历史 raise 不会被翻成 PRESENT）。
+   退化真值（全 accept）无需分支：`bar = 1.0 + margin`，完美预测自然 ABSENT。
+
+**三态**：`n < min_samples` → UNKNOWN（不变）；无 `ground_truth` 分布 → UNKNOWN
+（偏置只能相对"标签实际上长什么样"来判）；单标签预测 → UNKNOWN（让位）。
+
+**参数三处一致**（`DEFAULT_PARAMS` / `loop.py` 的 `issue_check_params` / `loop.yaml`）由
+`test_issue_checker_vocab` 强制：checker 里每个 `p.get()` 必须在 `DEFAULT_PARAMS` 里，
+`loop.yaml` 里每个 `issues.check.*` 必须被 loop 读到。`bias_margin` 是本轮唯一新增参数。
+
+**未解决（划界）**：`n < min_samples(10)` 恒 UNKNOWN 不动——这是统计常识
+（n=2 时占比只可能是 0/½/1）。但 label 域**唯一跑过的配置是 n≤2**，所以这四个统计键
+（accept/reject-bias、constant-output、under-discrimination）在现有配置下**事实上不可判**。
+这是 `--num_samples` 与 `min_samples` 的配置决定，不能用调阈值来掩盖；在决定之前，
+键注释里已明写"不要读成'有 checker 就等价于可验证'"。
+
+### 6.28 取证纪律：旧记录不得用来判定当前框架（2026-11-27）
+
+本机 `ckpt/`、`runs/`、`eval.json`、`ledger.json` 全部产生于**旧实现**（最近的 run 是
+2026-11-13，词表与 checker 在 11-20…11-27 之间被重写）。因此：
+
+- 这批记录只能回答"**那批 run 发生了什么**"（描述性统计），**不能**回答"当前词表/checker
+  是否有问题"。以"旧 raise 与新键语义不匹配"为依据的结论一律无效——旧语义、旧键集、
+  旧 checker 都可能不同，不匹配是**预期**而不是缺陷。
+- 判定框架问题的合法证据只有三种：① **代码阅读**（含"文档承诺 vs 代码行为"的矛盾）；
+  ② **合成 fixture**（单元测试、构造的 facts）；③ 一次**新起跑的实跑**。
+- 旧记录仍有一个合法用途：**校准**（阈值取自实测分布）与**动机**（某类缺陷曾经存在）。
+  引用时必须写明"这是校准/动机，不是当前状态的证据"。
+- 推论：`verdict_stability`、`repaired`、断流触发率等"当前行为指标"，在拿到新 run 之前
+  只有历史值，任何"框架在这里坏了"的断言都需要先用 ①② 复现。

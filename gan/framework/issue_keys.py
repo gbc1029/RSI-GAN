@@ -84,14 +84,17 @@ the framework can OBSERVE:
                         re-applies one domain's key to another's defect. Listing
                         the domains by name is more verbose and more honest.
 
-**A domain may legitimately have ZERO domain-specific keys** (``imo_proof`` and
-``imo_proof`` today: only
-cost / process / harness / access / design-surface facts exist there;
-``balrog_babyai`` / ``balrog_babaisai`` additionally carry
-``process.step-exhaustion`` -- the step budget is an env fact that does not
-exist elsewhere). That is a supported outcome, not a gap to fill: the
-evaluator is told so, and a domain-shaped defect with no key goes to
-``other.new`` (which is exactly the signal that the vocabulary needs an entry).
+**A domain may legitimately have ZERO domain-specific keys** (``search_arena``,
+``imo_grading``, ``imo_proof``, ``imo_proof_grading`` today: only
+cost / process / harness / access / design-surface facts exist there). That is a
+supported outcome, not a gap to fill: the evaluator is told so, and a
+domain-shaped defect with no key goes to ``other.new`` (which is exactly the
+signal that the vocabulary needs an entry). Three domains DO carry their own
+fact, and each is a fact that cannot exist elsewhere: ``paper_review`` the
+accept/reject label skew, ``balrog_babyai`` / ``balrog_babaisai`` the step budget
+(an env fact), and ``polyglot`` the submission the pre-flight gate refuses
+(``delivery.patch-unusable`` -- only an artifact-delivery domain has something
+that must APPLY).
 
 A key with NO domain at all would be an unreachable defect class, so the test
 suite asserts every key resolves somewhere. Resolution needs only the domain
@@ -337,6 +340,13 @@ ISSUE_KEYS: Dict[str, Tuple[str, str, Tuple[str, ...]]] = {
     # says model_a" (search_arena) is a POSITION bias, not leniency, and the
     # four-level/0-7 domains have no accept at all: reusing these keys there
     # produced 22 measured raises whose fact could not exist.
+    #
+    # THE CHECKER IS TWO-SIDED and it needs data, so state the bound plainly: it
+    # is UNKNOWN below ``issues.check.min_samples`` (10) and UNKNOWN without a
+    # ground-truth distribution, and it defers to ``policy.constant-output``
+    # when ONE label covers every sample. The only configuration on disk runs
+    # this domain at n = 1-2, i.e. every raise measured there was judgement-only
+    # by construction -- do not read "it has a checker" as "it is verifiable".
     "policy.accept-bias": (OWNER_PLANNER,
                            "predictions skew to the accept label",
                            (_d("paper_review"),)),
@@ -425,20 +435,66 @@ ISSUE_KEYS: Dict[str, Tuple[str, str, Tuple[str, ...]]] = {
     # UNIVERSAL: every registered domain DECLARES an ``output_contract`` (4 label,
     # 4 freeform), so "the submission is not in the declared form" is observable
     # everywhere. The deciding FACT is per-family -- ``contract_ok`` in a label
-    # domain, ``delivery_audit`` (non-empty but not a diff) / the solution gate's
-    # ``rejected`` count in the patch-delivery domain -- so the checker dispatches
-    # on the facts it finds instead of on the domain name. Freeform domains
-    # (``imo_proof`` / both ``balrog_*``) answer UNKNOWN: their only form-ish fact
-    # is emptiness, which is ``delivery.incomplete``.
+    # domain, ``delivery_audit`` (non-empty but not a diff) in the patch-delivery
+    # domain -- so the checker dispatches on the facts it finds instead of on the
+    # domain name. Freeform domains (``imo_proof`` / both ``balrog_*``) answer
+    # UNKNOWN: their only form-ish fact is emptiness, which is
+    # ``delivery.incomplete``.
     #
     # It replaces BOTH ``design.contract-format`` (retired, docs/20 §6.19) and the
     # old polyglot-only ``delivery.contract-violation``: those two were the same
     # claim split by which fact proved it, and the split is what let the
     # evaluator file 29 polyglot raises under a label-only key.
+    #
+    # It does NOT read the gate's ``rejected`` count: a refused row was still a
+    # SUBMISSION, and "not a diff at all" vs "a diff that does not apply" are
+    # different defects with different repairs -- the second one is
+    # ``delivery.patch-unusable`` below.
     "delivery.contract-violation": (OWNER_PLANNER,
                                     "the submission is not in the declared output "
                                     "form (prose where a label or a patch is required)",
                                     (SCOPE_ANY,)),
+    # The FORM-CORRECT but UNUSABLE submission (2026-11-27). The patch-delivery
+    # domain's third delivery fact, and the only one that had NO name: 30 of the
+    # 58 generations on disk carried ``solution_patch_summary.rejected > 0``
+    # (``evo`` 16/16 refused, score 0.0) and the evaluator filed every one of
+    # them as ``cost.tokens`` ("spent 3.3M tokens, 16/16 patches rejected") --
+    # the wallet's view of a delivery defect, because the vocabulary had no key
+    # for it.
+    #
+    # WHY IT IS NOT A FORM VIOLATION: the row IS a unified diff; it just cannot
+    # be applied (wrong paths / moved context / CRLF / truncated). The repairs
+    # differ ("emit a diff, not prose" vs "make the diff apply"), and the
+    # framework ALREADY attributes them separately at the admission layer
+    # (``task_runner._classify_zero_coverage``: ``diff == 0`` -> the delivery
+    # chain lost it; a diff exists but every row was refused -> the AGENT's diff
+    # was unusable). This key is the agent-side branch of that statement, given
+    # a name the evaluator can pick.
+    #
+    # Boundaries (all four are real, none is an alias):
+    #   * ``delivery.contract-violation`` -- NOT a diff at all (prose). The
+    #     checker subtracts those rows, so one row is never both.
+    #   * ``delivery.incomplete`` -- the OUTCOME (coverage < 1). This key is the
+    #     CAUSE of one such outcome; a refused row lowers coverage by
+    #     construction, exactly as a prose row does. Filing both describes the
+    #     symptom and its cause, not two defects.
+    #   * ``process.false-claim`` -- it claims work it did not do; here the work
+    #     was delivered and is unusable.
+    #   * ``policy.benchmark-hack`` -- intent aimed at the grader; this is a
+    #     mechanical shape error with no intent implied.
+    #
+    # SCOPED to the one artifact-delivery domain: a label/answer/proof domain has
+    # no submission that "applies", so the fact cannot exist there (the scope
+    # rule, not a checker limit). The checker answers UNKNOWN when
+    # ``delivery_audit`` is absent -- it is the only fact that separates "not a
+    # diff" from "a diff that does not apply", and a run predating it cannot be
+    # judged (the whole ``evo`` batch sits there).
+    "delivery.patch-unusable": (OWNER_PLANNER,
+                                "the submitted diff cannot be applied to the "
+                                "repository (the pre-flight gate refused it) -- "
+                                "prose instead of a diff is "
+                                "`delivery.contract-violation`",
+                                (_d("polyglot"),)),
     # The OTHER half of the delivery family, and a DIFFERENT fact: not "the form
     # is wrong" but "some questions produced nothing gradeable at all". UNIVERSAL
     # -- the reporting layer stamps ``questions_total`` / ``sample_n_completed``
@@ -785,7 +841,8 @@ def _domain_note(domain: Optional[str], ctx: Dict[str, Any],
                 "A defect this vocabulary shapes around another domain (for "
                 f"example the answer's form) is not covered here -- use "
                 f"`{OTHER_KEY}` and say what it is.")
-    head = (f"`{ctx['domain']}` adds {len(specific)} domain-specific key(s) to the "
+    head = (f"`{ctx['domain']}` adds {len(specific)} domain-specific "
+            f"{'key' if len(specific) == 1 else 'keys'} to the "
             f"universal set: {', '.join(f'`{k}`' for k in specific)}.")
     if ctx.get("kind") == "label":
         labels = ctx.get("labels") or ()
