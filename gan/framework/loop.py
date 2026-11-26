@@ -5817,6 +5817,10 @@ class GanLoop:
                         plan_result = self._empty_plan_result(parent_cfg)
                         self.log_event({"type": "ablation_skip_plan", "genid": str(genid)})
                     else:
+                        if (parent_challenges and hasattr(self.task_runner, "proof_challenge_cases")
+                                and self._accepts_kwarg(self.planner.plan, "proof_cases")):
+                            plan_challenge_kwargs["proof_cases"] = self.task_runner.proof_challenge_cases(
+                                parent, parent_challenges)
                         plan_result = self.planner.plan(
                             parent_summary=self._parent_summary(parent),
                             parents=[self._parent_summary(p) for p in parents],

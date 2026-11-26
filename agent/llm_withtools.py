@@ -624,12 +624,15 @@ def chat_with_agent(
               # worker); None = pre-D behaviour (no seam at all).
                           # -> $GAN_TOOLS_LOAD_REPORT env fallback (legacy).
     response_format=None,  # Optional fixed-judge JSON constraint, forwarded unchanged.
+    single_turn=False,  # Structured proof stages: exactly one call, no tool/format retries.
+    max_output_tokens=None,  # None retains the native client default.
 ):
     # One binding covers all call turns below (initial, budget-exhausted,
     # malformed-feedback, repeat-break, tool-result): the knob is per-SESSION
     # config, identical on every turn.
     get_response_fn = partial(get_response_from_llm,
                               reasoning_effort=reasoning_effort, api_key=api_key,
+                              **({"max_tokens": max_output_tokens} if max_output_tokens is not None else {}),
                               **({"response_format": response_format} if response_format is not None else {}))
 
     # Per-call LLM records (agent/llm.py `llm_call` rows) go to a SIDECAR next
@@ -824,7 +827,7 @@ def chat_with_agent(
         # explicit final answer (same pattern as the malformed-JSON feedback
         # below). Later prose responses are legitimate session endings and are
         # NOT retried; sessions without a toolset are unaffected.
-        if all_tools and not tool_uses and "<json>" not in response and not malformed:
+        if not single_turn and all_tools and not tool_uses and "<json>" not in response and not malformed:
             _emit(logging, trajectory_file, "tool_output", tool="<no_tool_call>",
                   output="first response announced intent but emitted no tool call; "
                          "one feedback turn issued")
@@ -845,7 +848,7 @@ def chat_with_agent(
         _repeat_count = 0
         repeat_break = False
         _ctx_retry_count = 0
-        while tool_uses or retry_tool_use or malformed:
+        while not single_turn and (tool_uses or retry_tool_use or malformed):
             # Reserved cost keys (docs/10 §10): per-session token soft stop,
             # checked BEFORE the next tool turn is started (the call that
             # crossed the budget already completed; its usage stays in the

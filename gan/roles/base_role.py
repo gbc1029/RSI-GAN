@@ -316,6 +316,9 @@ class Role(AgentSystem):
         tool_repeat_limit: Optional[int] = None,
         token_budget: Optional[int] = None,
         cm: Any = None,
+        single_turn: bool = False,
+        response_format: Optional[dict] = None,
+        max_output_tokens: Optional[int] = None,
     ):
         full_msg = f"{self.current_prompt()}\n\n# Task\n{instruction}"
         path = trajectory_file or getattr(self, "trajectory_file", None)
@@ -348,6 +351,12 @@ class Role(AgentSystem):
         # worker start; read-only here). Sent per call as an explicit api_key.
         proxy_token = os.environ.get(f"GAN_PROXY_{self.role.upper()}_TOKEN")
         chat_kwargs = {}
+        if single_turn:
+            chat_kwargs["single_turn"] = True
+        if response_format is not None:
+            chat_kwargs["response_format"] = response_format
+        if max_output_tokens is not None:
+            chat_kwargs["max_output_tokens"] = max_output_tokens
         if tool_repeat_limit is not None:
             chat_kwargs["tool_repeat_limit"] = tool_repeat_limit
         # Context-management session (docs/10 §11 D10): explicit arg > the

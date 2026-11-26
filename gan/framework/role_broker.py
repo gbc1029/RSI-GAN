@@ -195,10 +195,11 @@ def _copy_runtime_projection(code_root: str, role: str) -> str:
                 f"gan/tools/work/{role}"):
         copy_tree(rel)
 
+    role_helpers = ("gan/roles/proof_rules.py",) if role == "planner" else ()
     for rel in ("gan/__init__.py", "gan/patch.py", "gan/summary.py",
                 "gan/tools/__init__.py", "gan/tools/assembly.py",
                 "gan/roles/base_role.py",
-                f"gan/roles/{role}.py"):
+                f"gan/roles/{role}.py", *role_helpers):
         src = os.path.join(code_root, rel)
         if os.path.isfile(src):
             if os.path.islink(src):

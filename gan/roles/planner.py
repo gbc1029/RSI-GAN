@@ -72,10 +72,110 @@ _CHALLENGE_DESIGN_NOTE = (
     "child cannot become a parent."
 )
 
+_PROOF_REVIEW_CAPABILITY = (
+    "\n## Available task execution capability\n"
+    "For imo_proof, R2 is enabled by default: one fresh-history independent reconstruction "
+    "from the problem and reusable guidance only (it does not see the draft), and "
+    "one revision after the task draft. Both use the task model, no tools and "
+    "the remaining shared per-question soft token budget, including draft and format repair. "
+    "proof_review is optional additional reusable checking guidance (at most 6000 chars), "
+    "not an enable/disable switch. The consumer is "
+    "`task_agent.py:TaskAgent._review_proof`; it records actual stage execution. "
+    "A completed reconstruction is not mathematical acceptance."
+)
+
+_PROOF_REPAIR_EXECUTION_NOTE = (
+    "\n## Design a repair that executes\n"
+    "Choose a small reusable capability from the evidence, not another blanket "
+    "reminder to be careful. Preserve concrete mathematical methods and their "
+    "hypotheses when they apply beyond this instance; make their applicability "
+    "conditional so unrelated problems retain their existing strategy. Connect "
+    "each diagnosed failure to an actual solving, checking or revision step. "
+    "The R2 workflow is the default; component/source edits "
+    "remain available under the existing grants when needed. Do not confuse "
+    "adding/selecting a checker with executing it, or keyword/length checks "
+    "with mathematical verification. Include general case closure and downstream "
+    "consistency, not just the currently named formula or final answer. Explain "
+    "what task behavior should change and what observed failure would falsify "
+    "your proposal. Use permitted evidence only; never put qids, instance answers "
+    "or private judge analysis in the task artifact. Do not claim success before "
+    "the independent adjudication."
+)
+
 
 class Planner(Role):
     def __init__(self, model: str, output_dir: str, instance: Optional[str] = None, **kwargs):
         super().__init__("planner", model, output_dir, load_seed("planner"), instance=instance, **kwargs)
+
+    def plan_challenge_rules(self, config, cases, complete, *, mode="derive", emit=None, audit=None):
+        """Per-challenge authoring; derive is the default formal G2 path.
+
+        The caller meters every call and supplies public single-problem evidence.
+        Empty cases request the normal planner path, rather than clearing rules.
+        """
+        from gan.roles.proof_rules import plan_rulepacks
+        return plan_rulepacks(config, cases, complete, mode=mode,
+                              policy=self.current_prompt(), emit=emit, audit=audit)
+
+    def _default_proof_rules(self, config, challenges, cases, plan_ctx, traj):
+        """Run G2 with independent native allowances, then publish through design operators."""
+        from gan.framework.context import shallow_op_error
+        from gan.tools.design.set_param import tool_function as set_param
+        from gan.tools.work.planner.respond_challenge import tool_function as record_response
+        def respond(cid, kind, feedback):
+            status = record_response(cid, kind, feedback)
+            if status.startswith("Error:"):
+                raise ValueError(status)
+
+        proof = [c for c in challenges if "defect_type" in c]
+        if not proof:
+            return
+        blocked = shallow_op_error("set_param")
+        by_id = {str(c["diagnostic"]["challenge_id"]): c for c in (cases or [])}
+        selected = []
+        for challenge in proof:
+            cid = str(challenge["challenge_id"])
+            case = by_id.get(cid)
+            if blocked or case is None:
+                respond(cid, "deferred", blocked or "Public same-question parent proof unavailable.")
+                continue
+            fields = ("challenge_id", "qid", "defect_type", "claim", "evidence_ref", "repair_criterion")
+            if any(case["diagnostic"].get(k) != challenge.get(k) for k in fields):
+                raise ValueError("G2 public evidence binding mismatch")
+            selected.append(case)
+
+        def complete(stage, cid, prompt, schema, cap):
+            # The native client cap is 32768. No tools, retries or shared small
+            # planning pool: each of the 2N stages has its own output allowance.
+            prompt += "\nRequired JSON schema:\n" + json.dumps(schema, ensure_ascii=False)
+            hist = self.run(prompt, msg_history=[], tools_available=[], max_tool_calls=0,
+                            token_budget=0, single_turn=True,
+                            max_output_tokens=cap,
+                            response_format={"type": "json_object"}, trajectory_file=traj)
+            info = self.last_run_info or {}
+            text = next((r.get("content", "") for r in reversed(hist)
+                         if r.get("role") == "assistant"), "")
+            return {"choices": [{"finish_reason": info.get("finish_reason"),
+                                 "message": {"content": text}}]}
+
+        if not selected:
+            return
+        result = self.plan_challenge_rules(config, selected, complete)
+        self.log(json.dumps({"kind": "proof_rule_generation", "mode": "G2",
+                             "budget": result["budget"], "complete": result["complete"],
+                             "per_challenge": result["per_challenge"]}, ensure_ascii=False))
+        plan_ctx.record("proof_rule_generation", mode="G2", complete=result["complete"],
+                        budget=result["budget"], per_challenge=result["per_challenge"])
+        if not result["complete"]:
+            # All other challenges have already run and are auditable. An
+            # incomplete submission cannot silently become an accepted child.
+            raise ValueError("G2 submission incomplete; see proof_rule_generation audit")
+        status = set_param("proof_rulepacks", result["config"]["params"]["proof_rulepacks"])
+        if status.startswith("Error:"):
+            raise ValueError(status)
+        for row in result["per_challenge"]:
+            response = row["response"]
+            respond(response["challenge_id"], response["response_kind"], response["feedback"])
 
     # -- instruction -------------------------------------------------------
     def _plan_instruction(
@@ -99,6 +199,12 @@ class Planner(Role):
         challenge_results: Optional[List[Dict[str, Any]]] = None,
     ) -> str:
         parts = ["Improve the task agent's DESIGN for the next generation."]
+        parts.append(
+            "For IMO proof tasks, R2 independent reconstruction/revision is the default after a valid draft. "
+            "Reconstruction sees only the problem and reusable guidance; revision compares both drafts. "
+            "proof_review supplies additional reusable guidance, not an on/off switch. "
+            "Public proof challenges are handled separately by the default per-challenge G2 "
+            "derivation/extraction stages; do not duplicate their responses in this ordinary planning pass.")
         if task_brief:
             parts.append(f"\n## Task brief (the task the agent must solve)\n{task_brief}")
         rr = render_receipt(receipt)
@@ -164,6 +270,8 @@ class Planner(Role):
                 f"```json\n{json.dumps(proof_challenges, ensure_ascii=False, indent=2)}\n```"
             )
             parts.append(_CHALLENGE_DESIGN_NOTE)
+            parts.append(_PROOF_REVIEW_CAPABILITY)
+            parts.append(_PROOF_REPAIR_EXECUTION_NOTE)
         if challenge_results:
             parts.append(
                 "\n## Settled challenge results on this selected parent\n"
@@ -252,6 +360,7 @@ class Planner(Role):
         challenges: Optional[List[Dict[str, Any]]] = None,
         parent_challenges: Optional[List[Dict[str, Any]]] = None,
         challenge_results: Optional[List[Dict[str, Any]]] = None,
+        proof_cases: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         if parent_feedback is not None and not validate_feedback(parent_feedback):
             raise ValueError("incompatible feedback schema_version")
@@ -318,11 +427,16 @@ class Planner(Role):
                     if broker is not None else False,
                     require_deep_patch=require_deep_patch,
                     carried_over=carried_over,
-                    parent_challenges=parent_challenges,
+                    # Proof challenges are handled individually by default G2,
+                    # not combined into the ordinary tool-planning conversation.
+                    parent_challenges=[c for c in (parent_challenges or []) if "defect_type" not in c],
                     challenge_results=challenge_results),
                 max_tool_calls=max_tool_calls, tool_repeat_limit=tool_repeat_limit,
                 trajectory_file=traj)
             _absorb_run_flags()
+
+            self._default_proof_rules(task_design, parent_challenges or [], proof_cases,
+                                      plan_ctx, traj)
 
             if parent_challenges:
                 expected = {str(row.get("challenge_id")) for row in parent_challenges}

@@ -111,7 +111,10 @@ def _task_change_summary(submitted_patch: Any, config: Any,
                                      default=str)
             except (TypeError, ValueError):
                 encoded = str(after)
-            changed[str(key)] = encoded[:2400]
+            # The fixed judge must see every mathematical rule, just as task
+            # does. Keep the historical cap for unrelated config changes.
+            changed[str(key)] = (encoded if key == "params" and isinstance(after, dict)
+                                 and "proof_rulepacks" in after else encoded[:2400])
     return {
         "submitted_patch_added": added_patch[:6000],
         "config_changed": changed,
@@ -509,6 +512,34 @@ class DomainTaskRunner:
                                "telemetry channel delivered nothing (see the "
                                "harness '[WARN] f5 audit channel delivered 0' "
                                "line in logs/task_runner.log)")
+
+    def proof_challenge_cases(self, parent: Node,
+                              challenges: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Root-side public train projection; no labels or grader artifacts cross IPC."""
+        if self.domain != "imo_proof" or not challenges:
+            return []
+        if "train" not in self.subset or "val" in self.subset:
+            raise ValueError("G2 evidence requires the training subset")
+        frame, id_col, _ = tx.load_dataset_frame(self.repo_root, self.domain, self.subset)
+        public = frame[[id_col, "Problem"]].copy()
+        public[id_col] = public[id_col].astype(str)
+        if public[id_col].duplicated().any():
+            raise ValueError("duplicate training problem ids")
+        problems = dict(zip(public[id_col], public["Problem"]))
+        proof_path = os.path.join(paths.runs_dir(self.output_dir, parent.genid), "predictions.csv")
+        proofs = {}
+        if os.path.isfile(proof_path):
+            with open(proof_path, encoding="utf-8", newline="") as stream:
+                for row in csv.DictReader(stream):
+                    qid = str(row.get("Problem ID") or "")
+                    if qid in proofs:
+                        raise ValueError("duplicate archived proof ids")
+                    proofs[qid] = str(row.get("prediction") or "")
+        fields = ("challenge_id", "qid", "defect_type", "claim", "evidence_ref", "repair_criterion")
+        return [{"diagnostic": {k: c.get(k) for k in fields},
+                 "problem": str(problems[str(c["qid"])]), "proof": proofs[str(c["qid"])]}
+                for c in challenges if str(c.get("qid")) in problems
+                and proofs.get(str(c.get("qid")), "").strip()]
 
     def adjudicate_proof_challenges(
         self, parent: Node, child: Node, challenges: List[Dict[str, Any]],

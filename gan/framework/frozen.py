@@ -36,6 +36,7 @@ TASK_SOURCE: List[str] = [
 
 PLANNER_SELF: List[str] = [
     "gan/roles/planner.py",
+    "gan/roles/proof_rules.py",
     "gan/tools/work/planner/**",
     "gan/components/planner/**",
     "gan/registries/planner.json",

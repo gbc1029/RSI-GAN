@@ -23,6 +23,8 @@ from gan.framework.access import SourceAccessDisabled
 # Both ends are spawned from the SAME code tree, so the bump only turns a
 # stale/mismatched child into a loud protocol error instead of a vague
 # "invalid role state".
+# The additive token_budget state mirrors the parent's already-clamped stamp;
+# old state without it is accepted as an unset soft budget.
 _PROTOCOL_VERSION = 2
 _MAX_MESSAGE_BYTES = 64 * 1024 * 1024
 _ROLE_METHODS = {
@@ -270,6 +272,16 @@ def _purge_role_workspace(output_dir: str, role: str, instance: str) -> List[str
 def _dict_list(value: Any, label: str) -> None:
     if not isinstance(value, list) or not all(isinstance(v, dict) for v in value):
         raise RoleProcessError(f"{label} must be a list of objects")
+
+
+def _validated_role_state(state: Any) -> Dict[str, Any]:
+    old = {"attempt_id", "tool_timeout_s", "cm"}
+    if not isinstance(state, dict) or set(state) not in (old, old | {"token_budget"}):
+        raise RoleProcessError("invalid role state")
+    budget = state.get("token_budget")
+    if budget is not None and (type(budget) is not int or budget <= 0):
+        raise RoleProcessError("invalid role token budget")
+    return dict(state, token_budget=budget)
 
 
 def _validated_result(method: str, value: Any) -> Any:
@@ -699,6 +711,7 @@ class RoleProcess:
                     "role_state": {
                         "attempt_id": self.attempt_id,
                         "tool_timeout_s": self.tool_timeout_s,
+                        "token_budget": getattr(self, "session_token_budget", None),
                         # CM session descriptor (protocol 2): the child builds
                         # the session in ITS name space from these clamped keys
                         # + stems. ``None`` = no seam for this call (identical
@@ -1423,10 +1436,8 @@ def _worker_main() -> None:
                     or not isinstance(request["args"], list)
                     or not isinstance(request["kwargs"], dict)):
                 raise RoleProcessError("invalid role call request")
-            state = request["role_state"]
-            if (not isinstance(state, dict)
-                    or set(state) != {"attempt_id", "tool_timeout_s", "cm"}):
-                raise RoleProcessError("invalid role state")
+            state = _validated_role_state(request["role_state"])
+            role.session_token_budget = state["token_budget"]
             role.attempt_id = state["attempt_id"]
             role.tool_timeout_s = state["tool_timeout_s"]
             # Reserved cost keys / CM seam (docs/10 §11 D10-D11) ACROSS the
