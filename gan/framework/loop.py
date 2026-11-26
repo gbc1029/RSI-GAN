@@ -697,10 +697,16 @@ class GanLoop:
         # int bucket values assert the built-in count (fail loud on mismatch);
         # list values are explicit boundaries. Resolved eagerly so a bad config
         # refuses the run at construction instead of silently degrading.
+        # `mome.z_buckets` was retired with the eval-point channel: refuse a
+        # stale override instead of silently accepting a key with no consumer.
+        if cfg.get("mome.z_buckets") is not None:
+            raise ValueError(
+                "mome.z_buckets was retired (docs/20 §6.30); remove it from "
+                "loop.yaml overrides -- the z axis is a constant compatibility "
+                "slot in the cell key, not a configurable bucket")
         from gan.framework.archive import resolve_buckets
         self.buckets = resolve_buckets(cfg.get("mome.x_buckets"),
-                                       cfg.get("mome.y_buckets"),
-                                       cfg.get("mome.z_buckets"))
+                                       cfg.get("mome.y_buckets"))
         self.beta_variance = float(cfg.get("fitness.beta_variance", 0.1))
         self.lambda_novelty = float(cfg.get("fitness.lambda_novelty", 0.2))
         self.w1_calibration = float(cfg.get("fitness.w1_calibration", 0.6))
@@ -3716,7 +3722,6 @@ class GanLoop:
                 max_elites_per_cell=self.max_elites_per_cell,
                 x_ops=self.buckets[0],
                 y_edges=self.buckets[1],
-                z_edges=self.buckets[2],
             )
         return self._archive
 

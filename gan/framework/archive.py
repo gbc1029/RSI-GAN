@@ -4,12 +4,14 @@ A derived index over ``ckpt/supernodes/*.json``: each supernode maps to a fixed
 (X, Y, Z) cell and is kept in that cell's Pareto frontier over $(F_p, F_e)$,
 with a per-cell capacity and a rolling reference window (the "season").
 
-Bucket boundaries default to the FIXED palette of docs/14 §3.3 (so a supernode's
-cell is stable across a whole run), but they are CONFIG-DRIVEN
-(``mome.x_buckets`` / ``y_buckets`` / ``z_buckets``): an **int** asserts the
-declared count of the built-in boundaries (a mismatch fails loud instead of
-silently doing nothing), a **list** supplies explicit boundaries — that is the
-ablation knob (coarser/finer cells).
+X/Y bucket boundaries default to the FIXED palette of docs/14 §3.3 (so a
+supernode's cell is stable across a whole run), and are CONFIG-DRIVEN
+(``mome.x_buckets`` / ``y_buckets``): an **int** asserts the declared count of
+the built-in boundaries (a mismatch fails loud instead of silently doing
+nothing), a **list** supplies explicit boundaries — that is the ablation knob
+(coarser/finer cells). The Z axis is NOT configurable: it was retired with the
+eval-point channel (docs/20 §6.25/§6.30) and survives only as a constant
+compatibility slot in ``cell_key`` so pre-retirement archives keep resolving.
 """
 from __future__ import annotations
 
@@ -34,8 +36,6 @@ _OP_OTHER = len(DEFAULT_X_OPS)
 
 # Y-axis: average issue count/task -> 5 buckets (edges are INCLUSIVE uppers).
 DEFAULT_Y_EDGES: Tuple[float, ...] = (0.0, 0.5, 1.0, 2.0)
-# Z-axis: RESERVED -- always bucket 0 since the eval-point channel was retired.
-DEFAULT_Z_EDGES: Tuple[float, ...] = (1.0, 2.0)
 
 
 def _bucket_by_edges(value: float, edges: Tuple[float, ...]) -> int:
@@ -53,13 +53,14 @@ def _count_mismatch(*, key: str, declared: int, built_in: int, hint: str) -> Val
     )
 
 
-def resolve_buckets(x: Any = None, y: Any = None, z: Any = None
-                    ) -> Tuple[Tuple[str, ...], Tuple[float, ...], Tuple[float, ...]]:
-    """Normalize the three ``mome.*_buckets`` config values.
+def resolve_buckets(x: Any = None, y: Any = None
+                    ) -> Tuple[Tuple[str, ...], Tuple[float, ...]]:
+    """Normalize the configurable ``mome.x_buckets`` / ``y_buckets`` values.
 
     ``None`` -> built-in palette. ``int`` -> assertion on the built-in count
     (fails loud on mismatch). ``list``/``tuple`` -> explicit boundaries:
-    op names for X, inclusive upper edges for Y/Z.
+    op names for X, inclusive upper edges for Y. Z is a constant compatibility
+    slot, not a config value (docs/20 §6.30).
     """
     x_ops = DEFAULT_X_OPS
     if x is not None:
@@ -81,16 +82,7 @@ def resolve_buckets(x: Any = None, y: Any = None, z: Any = None
         else:
             y_edges = tuple(float(v) for v in y)
 
-    z_edges = DEFAULT_Z_EDGES
-    if z is not None:
-        if isinstance(z, int) and not isinstance(z, bool):
-            if int(z) != len(DEFAULT_Z_EDGES) + 1:
-                raise _count_mismatch(key="z_buckets", declared=int(z),
-                                      built_in=len(DEFAULT_Z_EDGES) + 1,
-                                      hint="z_buckets: [1.0, 2.0]")
-        else:
-            z_edges = tuple(float(v) for v in z)
-    return x_ops, y_edges, z_edges
+    return x_ops, y_edges
 
 
 def bucket_x(op_dist: Optional[Dict[str, Any]], ops: Optional[Tuple[str, ...]] = None) -> int:
@@ -153,13 +145,12 @@ def _pareto_prune(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 class MomeArchive:
     def __init__(self, output_dir: str, *, reference_window: int = 10,
                  max_elites_per_cell: int = 3,
-                 x_ops: Any = None, y_edges: Any = None, z_edges: Any = None):
+                 x_ops: Any = None, y_edges: Any = None):
         self.output_dir = os.path.abspath(output_dir)
         self.reference_window = max(1, int(reference_window))
         self.max_elites_per_cell = max(1, int(max_elites_per_cell))
-        # mome.{x,y,z}_buckets (int = count assertion, list = explicit).
-        self.x_ops, self.y_edges, self.z_edges = resolve_buckets(
-            x_ops, y_edges, z_edges)
+        # mome.x_buckets / y_buckets (int = count assertion, list = explicit).
+        self.x_ops, self.y_edges = resolve_buckets(x_ops, y_edges)
         self.cells: Dict[str, Dict[str, Any]] = {}
         self.reference: List[int] = []
         self.load()
@@ -188,9 +179,9 @@ class MomeArchive:
         """Insert one supernode entry; returns its cell key (or None if invalid).
 
         ``entry`` carries ``outer``, ``fitness_p``, ``fitness_e``,
-        ``design_hash`` and either explicit ``x``/``y``/``z`` or the raw stats
-        (``op_dist`` / ``issues_per_task``) to bucket from; the z dimension is
-        reserved (bucket 0) -- see ``bucket_z``.
+        ``design_hash`` and either explicit ``x``/``y``/``z`` (old archives) or
+        the raw stats (``op_dist`` / ``issues_per_task``) to bucket from; a new
+        entry without an explicit z lands in bucket 0 -- see ``bucket_z``.
         Re-upserting the same outer replaces its previous entry (idempotent).
         """
         outer = entry.get("outer")

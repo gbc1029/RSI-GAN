@@ -454,7 +454,8 @@ ISSUE_KEYS: Dict[str, Tuple[str, str, Tuple[str, ...]]] = {
     # ``delivery.patch-unusable`` below.
     "delivery.contract-violation": (OWNER_PLANNER,
                                     "the submission is not in the declared output "
-                                    "form (prose where a label or a patch is required)",
+                                    "form (out-of-set label/action, or non-diff "
+                                    "text where a patch is required)",
                                     (SCOPE_ANY,)),
     # The FORM-CORRECT but UNUSABLE submission (2026-11-27). The patch-delivery
     # domain's third delivery fact, and the only one that had NO name: 30 of the

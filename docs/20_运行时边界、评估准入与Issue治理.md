@@ -2285,3 +2285,27 @@ PRESENT iff unusable > 0
   引用时必须写明"这是校准/动机，不是当前状态的证据"。
 - 推论：`verdict_stability`、`repaired`、断流触发率等"当前行为指标"，在拿到新 run 之前
   只有历史值，任何"框架在这里坏了"的断言都需要先用 ①② 复现。
+
+### 6.29 键措辞修订留痕（2026-11-27）
+
+提交 `9681538` 只改注入文案与注释，**未改** checker、阈值、键集合与档案行为：
+
+- `prompt_block` 删掉已无 live 键使用的 `evaluator` owner 分句；域注把"本域没有专属键"的说明改为点名 universal 的交付键。
+- `cost.tokens` 删掉与 `cost.concentration` 重复的分句并显式把 runaway 问题路由给后者；`process.dead-end` 的措辞改成 checker 实际读的两个信号；`policy.constant-output` 去掉不可观察的 "logic"；`delivery.contract-violation` 的括号改成三家族的中立形态枚举（集合外标签/动作，或该给 patch 时给了非 diff 文本）。
+- 两份 seed 修正：`out_of_scope` 只认 `framework` owner（与 planner seed 一致），`solution_patch_summary` 补上 `repaired` / `questions_total` / `gated_patches` 公式，去掉"补一枪"的试探性上报措辞，并删掉退役 `calibration.*` 的说明。
+- 注释侧：`generation_facts.stop` 指向 12 字段定义、`harness.infra` 说明"confirm-only = 有 checker 但绝不判 ABSENT"、planner 通道缺口的两层都已有键、`_PAIR_CHECKERS` 记录保留理由。
+- A2（planner seed 的行为指标）与 A8（结算阶段重复注入词表）明确不在本批。
+
+**只追加说明、不覆写旧节**：本节是对 §6.13–§6.28 的留痕补充，旧描述的语义以本节为准。
+
+### 6.30 `mome.z_buckets` 退役（2026-11-27）
+
+**背景**：§6.25 退役 eval_point 通道时决定"z 轴保留但为常数"，因为 `cell_key` 是 `x|y|z`，旧档案的 z=1/2 cell 必须继续解析。之后 `bucket_z()` 被固定为无参恒 0，使这一不变量由实现保证而非数据 accident。
+
+**删除**：`loop.yaml` 的 `mome.z_buckets: 3`；`loop.py` 的配置读取与 `z_edges=self.buckets[2]` 透传；`archive.resolve_buckets` 的 z 参数、int 桶数断言与 list 边界；`MomeArchive.__init__` 的 `z_edges` 参数与 `self.z_edges`；`DEFAULT_Z_EDGES`。
+
+**保留**：`bucket_z() -> 0`、`cell_key(x, y, z)`、旧档案 z=1/2 cell 原样解析、父代选择（`select_parent` 按 cell 均匀抽样）不变。不做档案迁移。
+
+**兼容**：旧 override 中残留的 `mome.z_buckets` 不再被静默忽略——`GanLoop.__init__` 在构造期拒绝并提示删除该键，避免"有配置、无消费者"让实验者误以为消融臂仍生效。这是键退役的负向守卫，不是新的分桶消费者。
+
+**取证**：本机 26 份 `mome.json` 共 32 个 cell（z=2 ×28 / z=0 ×3 / z=1 ×1），全部为退役前写入；新 run 只写 z=0。按 §6.28，此统计仅作描述性背景。

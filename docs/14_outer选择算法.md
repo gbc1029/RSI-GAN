@@ -395,3 +395,11 @@ eval:
 4. **反馈漂移**（低危）：evaluator 标准变化使 planner 追着改，可能振荡；属学习动力学，不影响选择器。
 
 > 前三项均不影响 `outer_select.enabled=false` 的默认行为。
+
+### 附记：`mome.z_buckets` 退役（追加，不覆写 §3.2/§3.3）
+
+2026-11-27 起 `mome.z_buckets` 不再是分桶旋钮，原文中的相关描述以本附记为准：
+
+- eval_point 通道退役后（docs/20 §6.25）z 轴就没有信息源：新 supernode 恒落 z=0；旧档案的 z=1/2 cell 原样保留，供 `cell_key = x|y|z` 继续解析。
+- `mome.z_buckets` 已从 `loop.yaml` 删除；`resolve_buckets` / `MomeArchive` 不再接收 `z_edges`。旧 override 里残留该键会在 `GanLoop` 构造期被拒绝（docs/20 §6.30）。
+- §3.2 示例 `"x2|y3|z1"` 是退役前格式的历史示例；§3.3、配置表与"已接入 consumer"清单中的 z 桶描述均已失效。
