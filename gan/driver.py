@@ -733,7 +733,7 @@ def _launch_budget(cfg: Any, inner: Optional[int], *, paired_val: bool = False,
     if cfg.get("challenge.enabled", False) and cfg.get("challenge.mode", "qid_replay") == "anchored_generation":
         from gan.framework.challenge_questions import challenge_limits
         k, _ = challenge_limits(cfg, "imo_proof")
-        # Up to 8 verifier + 2 probe judges per anchor, each with one retry;
+        # Up to 4 proof audits + 4 alignment checks + 2 probe judges per anchor, each with one retry;
         # parent/hidden each retry once; one extra source-judge retry per edge.
         # One selected parent's pending production/consumption can also be
         # recovered in the ACTIVE outer. Reserve the same finite families;

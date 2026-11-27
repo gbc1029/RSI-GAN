@@ -545,6 +545,26 @@ class DomainTaskRunner:
                 for c in challenges if str(c.get("qid")) in problems
                 and proofs.get(str(c.get("qid")), "").strip()]
 
+    def author_challenge_cases(self, parent: Node,
+                               challenges: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Author-only training references; never use this projection for G2."""
+        from domains.imo.question_source import resolve_questions
+        public = self.proof_challenge_cases(parent, challenges)
+        if not public:
+            return []
+        qids = [str(case["diagnostic"]["qid"]) for case in public]
+        records = resolve_questions(qids, dataset_root=self.repo_root, subset=self.subset,
+                                    output_dir=self.output_dir)
+        references = {}
+        for record in records:
+            if record.get("scope") == "eval":
+                raise ValueError("hidden generated reference cannot become an author source")
+            references[str(record["Problem ID"])] = {
+                "solution": str(record["Solution"]),
+                "grading_guidelines": str(record["Grading guidelines"])}
+        return [{**case, "source_reference": references[str(case["diagnostic"]["qid"])]}
+                for case in public]
+
     def adjudicate_proof_challenges(
         self, parent: Node, child: Node, challenges: List[Dict[str, Any]],
         *, outer: int, retry: int = 0,

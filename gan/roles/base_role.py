@@ -319,6 +319,7 @@ class Role(AgentSystem):
         single_turn: bool = False,
         response_format: Optional[dict] = None,
         max_output_tokens: Optional[int] = None,
+        retry_transient: bool = True,
     ):
         full_msg = f"{self.current_prompt()}\n\n# Task\n{instruction}"
         path = trajectory_file or getattr(self, "trajectory_file", None)
@@ -351,6 +352,8 @@ class Role(AgentSystem):
         # worker start; read-only here). Sent per call as an explicit api_key.
         proxy_token = os.environ.get(f"GAN_PROXY_{self.role.upper()}_TOKEN")
         chat_kwargs = {}
+        if not retry_transient:
+            chat_kwargs["retry_transient"] = False
         if single_turn:
             chat_kwargs["single_turn"] = True
         if response_format is not None:

@@ -393,51 +393,10 @@ class Evaluator(Role):
         """Generate a fresh problem pair in a separate, read-only evaluator seat."""
         from gan.framework import paths
         from gan.framework.imo_author_contract import (
-            author_response_format, validate_anchor, validate_candidates,
+            author_instruction, author_response_format, validate_candidates,
         )
-        locked_anchor = validate_anchor(anchor)
-        if not isinstance(request_id, str) or not request_id:
-            raise ValueError("author request_id must be non-empty")
-        if not isinstance(source_case, dict) or any(
-                not isinstance(source_case.get(key), str) or not source_case[key].strip()
-                for key in ("problem", "proof")):
-            raise ValueError("author requires the public source problem and parent proof")
-        diagnostic = source_case.get("diagnostic") or {}
-        if not isinstance(diagnostic, dict):
-            raise ValueError("source diagnostic must be an object")
-        source = {
-            "diagnostic": {key: diagnostic[key] for key in (
-                "challenge_id", "qid", "defect_type", "claim", "evidence_ref",
-                "repair_criterion") if key in diagnostic},
-            "problem": source_case["problem"], "proof": source_case["proof"],
-        }
-        revisions = list(feedback or [])
-        if revisions:
-            if any(not isinstance(row, dict) or row.get("slot") not in ("train", "eval")
-                   for row in revisions):
-                raise ValueError("author revision feedback must identify train/eval slots")
-            slots = tuple(slot for slot in ("train", "eval")
-                          if any(row["slot"] == slot for row in revisions))
-        else:
-            slots = ("train", "eval")
-        instruction = (
-            "Author new rigorous mathematical proof problems that test the locked "
-            "anchor below. Return exactly one candidate per requested slot. Each "
-            "candidate needs a complete reference proof, usable IMO 0..7 grading "
-            "guidelines, an anchor_witness locating the target structure and proof "
-            "obligation, and p_target_failure: your probability that the frozen "
-            "parent will reproduce the TARGET defect. The probability is locked "
-            "before the parent is run. Do not infer it from a revealed score.\n"
-            "The problems must be true, solvable, nontrivial, and substantially "
-            "different from the source and each other. Preserve the failure "
-            "mechanism while changing conditions, quantifiers, object representation "
-            "or proof bridges; renaming variables or changing numbers is insufficient. "
-            "Accept correct alternative proofs. Do not make a particular technique "
-            "mandatory. Only generate the requested slots; accepted slots are frozen.\n"
-            + json.dumps({"request_id": request_id, "anchor": locked_anchor,
-                          "source_case": source, "requested_slots": list(slots),
-                          "verification_feedback": revisions}, ensure_ascii=False)
-        )
+        instruction, slots = author_instruction(anchor, source_case,
+            request_id=request_id, feedback=feedback)
         request_key = hashlib.sha256(request_id.encode("utf-8")).hexdigest()[:20]
         trajectory = paths.session_traj_file(
             self.output_dir, self.traj_outer if self.traj_outer is not None else self.outer,
@@ -451,6 +410,7 @@ class Evaluator(Role):
                 instruction, msg_history=[], tools_available=[], max_tool_calls=0,
                 trajectory_file=trajectory, single_turn=True,
                 response_format=author_response_format(slots), max_output_tokens=32768,
+                retry_transient=False,
             )
         finally:
             if tok_access is not None:

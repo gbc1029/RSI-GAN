@@ -626,12 +626,14 @@ def chat_with_agent(
     response_format=None,  # Optional fixed-judge JSON constraint, forwarded unchanged.
     single_turn=False,  # Structured proof stages: exactly one call, no tool/format retries.
     max_output_tokens=None,  # None retains the native client default.
+    retry_transient=True,  # False delegates transport retries to the caller.
 ):
     # One binding covers all call turns below (initial, budget-exhausted,
     # malformed-feedback, repeat-break, tool-result): the knob is per-SESSION
     # config, identical on every turn.
     get_response_fn = partial(get_response_from_llm,
                               reasoning_effort=reasoning_effort, api_key=api_key,
+                              **({"retry_transient": False} if not retry_transient else {}),
                               **({"max_tokens": max_output_tokens} if max_output_tokens is not None else {}),
                               **({"response_format": response_format} if response_format is not None else {}))
 

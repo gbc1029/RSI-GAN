@@ -168,7 +168,7 @@ def fixed_complete(runner, *, stage, prompt, response_format, outer, genid,
                    call_index, writer):
     """Run one fixed completion through the privileged harness, once per scope."""
     _guard(runner, writer)
-    if stage not in {"blind_solve", "audit", "probe_adjudication"}:
+    if stage not in {"audit", "alignment", "probe_adjudication"}:
         raise ValueError("unknown fixed generated-problem stage")
     for value in (outer, genid, call_index):
         if not str(value).isdigit():

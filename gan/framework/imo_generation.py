@@ -8,6 +8,7 @@ import os
 
 from gan.framework import challenge_ledger as ledger, paths
 from gan.framework.ledger import guard_writer
+from gan.framework.imo_author_contract import AUDIT_PROTOCOL
 
 
 def enabled(loop):
@@ -132,7 +133,7 @@ def materialize_node(loop, node, challenge_ids, outer):
     data = ledger.load(loop.output_dir)
     rows = [data["challenges"][cid] for cid in challenge_ids]
     cases = {c["diagnostic"]["challenge_id"]: c
-             for c in loop.task_runner.proof_challenge_cases(node, rows)}
+             for c in loop.task_runner.author_challenge_cases(node, rows)}
     for row in rows:
         if not row.get("anchor"):
             raise ledger.ChallengeError("anchored generation requires an anchor")
@@ -146,14 +147,23 @@ def materialize_node(loop, node, challenge_ids, outer):
         def author_call(*, anchor, source_case, request_id, feedback=None):
             nonlocal revision
             cache = os.path.join(paths.challenge_generations_dir(loop.output_dir),
-                                 request_id + f"-author-{revision}.json")
+                                 request_id + f"-{AUDIT_PROTOCOL}-author-{revision}.json")
             revision += 1
+            from gan.framework import models
+            request_hash = hashlib.sha256(json.dumps({
+                "anchor": anchor, "source_case": source_case, "request_id": request_id,
+                "feedback": feedback, "producer_version": row["producer_evaluator_version"],
+                "model": models.resolve_entry("gan.evaluator")}, ensure_ascii=False,
+                sort_keys=True).encode()).hexdigest()
             if os.path.isfile(cache):
                 with open(cache, encoding="utf-8") as stream:
-                    return json.load(stream)
+                    saved = json.load(stream)
+                if saved.get("protocol") != AUDIT_PROTOCOL or saved.get("request_sha256") != request_hash:
+                    raise ledger.ChallengeError("author cache input or protocol changed")
+                return saved["response"]
             if str(loop._frozen_role_version("evaluator")) != str(row["producer_evaluator_version"]):
                 raise ledger.ChallengeError("pending author requires its frozen producer evaluator version")
-            author_request_id = request_id + f"-r{revision - 1}"
+            author_request_id = request_id + f"-{AUDIT_PROTOCOL}-r{revision - 1}"
             session_id = hashlib.sha256(author_request_id.encode()).hexdigest()[:20]
             keys, clamps = loop._effective_cost_keys("evaluator", {"author_token_budget": 32768})
             author.session_token_budget = keys.get("author_token_budget")
@@ -168,7 +178,8 @@ def materialize_node(loop, node, challenge_ids, outer):
                 summary = loop._seat_cm_summary(author, role="evaluator", seat="author", keys=keys, outer=outer)
                 loop._record_session_cost("evaluator", "author", outer, session_id, cm_summary=summary)
                 loop._seat_cm_clear(author)
-            _write(cache, response, loop.ledger_writer)
+            _write(cache, {"protocol": AUDIT_PROTOCOL, "request_sha256": request_hash,
+                           "response": response}, loop.ledger_writer)
             return response
         result = materialize_pair(row["anchor"], case, author=author_call,
             complete=_completion(loop, outer=outer, genid=node.genid), request_id=row["challenge_id"])
@@ -188,7 +199,7 @@ def materialize_node(loop, node, challenge_ids, outer):
                     "author_model": models.resolve_entry("gan.evaluator"),
                     "verifier_model": models.resolve_entry("domains.imo_problem_verification"),
                     "probe_judge_model": models.resolve_entry("domains.imo_probe_adjudication"),
-                    "verification_protocol": "imo_problem_verification_v1",
+                    "verification_protocol": AUDIT_PROTOCOL,
                     "probe_protocol": "imo_generated_probe_v1",
                     "source_input_sha256": hashlib.sha256(json.dumps(
                         {"anchor": row["anchor"], "case": case}, ensure_ascii=False,
