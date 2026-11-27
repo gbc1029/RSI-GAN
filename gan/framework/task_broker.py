@@ -38,7 +38,9 @@ _SCOPE_RE = re.compile(
     r"|eval_outer(?:0|[1-9][0-9]{0,11})_s(?:0|[1-9][0-9]{0,11})"
     r"|cval_outer(?:0|[1-9][0-9]{0,11})"
     r"|taskval_outer(?:0|[1-9][0-9]{0,11})_(?:candidate|parent|noop[1-9][0-9]{0,11})"
-    r"|challenge_outer(?:0|[1-9][0-9]{0,11})_gen(?:0|[1-9][0-9]{0,11})"
+    r"|challenge_outer(?:0|[1-9][0-9]{0,11})_gen(?:0|[1-9][0-9]{0,11})(?:_r[01])?"
+    r"|igen(?:verify|judge)_outer(?:0|[1-9][0-9]{0,11})_gen(?:0|[1-9][0-9]{0,11})_call(?:0|[1-9][0-9]{0,11})(?:_r[01])?"
+    r"|igen(?:parent|hidden)_outer(?:0|[1-9][0-9]{0,11})_gen(?:0|[1-9][0-9]{0,11})(?:_r[01])?"
     r")\Z")
 _MAX_REQUEST_BYTES = 16 * 1024
 _MAX_OUTPUT_BYTES = 1024 * 1024
@@ -273,9 +275,15 @@ class _TaskBrokerState:
         from gan.framework import task_execution as tx
         from gan.framework.loader import load_registry, resolve_domain
 
+        generated_completion = scope_id.startswith(("igenverify_", "igenjudge_"))
+        generated_probe = scope_id.startswith(("igenparent_", "igenhidden_"))
+        if (generated_completion or generated_probe) and not self.config.get("generation_enabled"):
+            raise PermissionError("anchored generation is disabled for this run")
         challenge_adjudication = scope_id.startswith("challenge_outer")
         domain = ("imo_challenge_adjudication" if challenge_adjudication
                   else str(self.config["domain"]))
+        if generated_completion:
+            domain = "imo_generation"
         model = str(self.config["model"])
         effort = self.config.get("reasoning_effort")
         if challenge_adjudication:
@@ -284,6 +292,12 @@ class _TaskBrokerState:
                 raise RuntimeError("independent challenge adjudicator model is not configured")
             model, effort = str(entry["model"]), entry.get("reasoning_effort")
 
+        if generated_completion:
+            label = "problem_verifier" if scope_id.startswith("igenverify_") else "probe_adjudicator"
+            entry = self.config.get("generation_entries", {}).get(label) or {}
+            if not entry.get("model"):
+                raise RuntimeError("fixed generation model is not configured")
+            model, effort = str(entry["model"]), entry.get("reasoning_effort")
         parent_scored = bool(self.config["parent_scored"])
         # IMO proof train runs materialize the exact train batch in
         # ``input/questions.csv`` so challenge anchors cannot be lost to a
@@ -323,7 +337,7 @@ class _TaskBrokerState:
                 raise RuntimeError(str(exc)) from exc
             launch_num_samples = int(fixed_plan["num_samples"])
             grading_subset = str(fixed_plan["subset"])
-        if challenge_adjudication or (imo_proof_task and not fixed_eval):
+        if generated_completion or generated_probe or challenge_adjudication or (imo_proof_task and not fixed_eval):
             import pandas as pd
             launch_num_samples = len(pd.read_csv(questions_path, dtype=str))
             if launch_num_samples < 1:
@@ -343,7 +357,8 @@ class _TaskBrokerState:
             scope_id,
             model,
             ttl_s=float(self.config["timeout"]) + 60.0,
-            max_calls=int(self.config["task_llm_max_calls"]),
+            max_calls=min(16, int(self.config["task_llm_max_calls"])) if generated_completion
+                      else int(self.config["task_llm_max_calls"]),
             peer_uid=int(self.config["sandbox_uid"]),
         )
         try:
@@ -445,7 +460,23 @@ class _TaskBrokerState:
                 except (OSError, ValueError, KeyError):
                     sample_seed = None  # fall back to the legacy prefix slice
             agent_path = "./task_agent.py"
-            if challenge_adjudication:
+            if generated_completion:
+                # Pin the helper's entire cost config at the privileged boundary.
+                # The outer caller cannot widen it via its runtime design file.
+                design = os.path.join(run_dir, ".gan_runtime", "design.json")
+                fd = os.open(design, os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC)
+                try:
+                    payload = b'{"cost":{"per_question_token_budget":65536,"per_question_max_tool_calls":0}}'
+                    with os.fdopen(fd, "wb", closefd=False) as stream:
+                        stream.write(payload)
+                        stream.flush()
+                    os.fchmod(fd, 0o644)
+                finally:
+                    os.close(fd)
+                agent_path = tx._write_fixed_completion_shim(run_dir,
+                    expected_owner_uid=int(self.config["owner_uid"]),
+                    expected_owner_gid=int(self.config["owner_gid"]))
+            elif challenge_adjudication:
                 tx._require_sandboxable_proofgrader(
                     "proofgrader.challenge_agent",
                     trusted_prefix=str(self.config["python_prefix"]), expected_protocol=PROTOCOL_VERSION,
@@ -519,6 +550,7 @@ class _TaskBrokerState:
                     num_workers=int(self.config["harness_num_workers"]),
                     dataset_root=str(self.config["repo_root"]),
                     subset=grading_subset,
+                    generated_output_dir=str(self.config["output_dir"]) if self.config.get("generation_enabled") else None,
                 )
                 output = f"{output}\n[imo_proof_grading]\n{grading_output}"
                 rc = grading_rc

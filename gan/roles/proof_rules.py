@@ -127,6 +127,10 @@ def plan_rulepacks(config, cases, complete, *, mode="derive", policy="", emit=No
             ("challenge_id", "qid", "claim", "defect_type", "evidence_ref", "repair_criterion")},
             "problem": case["problem"], "proof": case["proof"]}
         prefix = policy + "\n" + COMMON + "\nIncumbent general strategy:\n" + str(config.get("prompt") or "")
+        if case.get("train_probe") is not None:
+            probe = case["train_probe"]
+            public["train_probe"] = {key: probe[key] for key in ("qid", "problem", "proof")}
+            public["anchor"] = case.get("anchor") or {}
         public_text = "\nSingle public training case:\n" + json.dumps(public, ensure_ascii=False)
         row = {"challenge_id": cid, "qid": diagnostic["qid"]}
         working = None

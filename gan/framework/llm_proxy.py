@@ -29,9 +29,14 @@ def model_for_scope(models: Dict[str, str], scope: Dict[str, Any]) -> Optional[s
     """Only root-issued challenge capabilities use the separate judge model."""
     role = scope.get("role")
     if (role == "task" and re.fullmatch(
-            r"challenge_outer(?:0|[1-9][0-9]{0,11})_gen(?:0|[1-9][0-9]{0,11})",
+            r"challenge_outer(?:0|[1-9][0-9]{0,11})_gen(?:0|[1-9][0-9]{0,11})(?:_r[01])?",
             str(scope.get("scope_id") or ""))):
         return models.get("challenge_adjudicator")
+    if role == "task" and re.fullmatch(
+            r"igen(?:verify|judge)_outer(?:0|[1-9][0-9]{0,11})_gen(?:0|[1-9][0-9]{0,11})_call(?:0|[1-9][0-9]{0,11})(?:_r[01])?",
+            str(scope.get("scope_id") or "")):
+        return models.get("problem_verifier" if str(scope["scope_id"]).startswith("igenverify")
+                          else "probe_adjudicator")
     return models.get(role)
 
 
@@ -318,7 +323,7 @@ class ParentLLMProxy:
                     peer_uid: Optional[int] = None) -> str:
         role_seats = {
             "planner": {"plan", "self_improve"},
-            "evaluator": {"evaluate", "self_improve"},
+            "evaluator": {"evaluate", "author", "self_improve"},
         }
         if role in role_seats:
             if seat not in role_seats[role]:
@@ -511,7 +516,11 @@ class ParentLLMProxy:
         gw_request_id: Optional[str] = None
         gw_error_code: Optional[str] = None
         gw_error_type: Optional[str] = None
+        failure_origin: Optional[str] = None
+        exception_class: Optional[str] = None
         delivered = True
+        payload = None
+        upstream_phase = "configuration"
         try:
             if not self.upstream_base or not self.upstream_key:
                 raise RuntimeError("trusted upstream base/key is not configured")
@@ -525,9 +534,12 @@ class ParentLLMProxy:
                 headers={"Content-Type": "application/json",
                          "Authorization": f"Bearer {self.upstream_key}"},
             )
+            upstream_phase = "response_headers"
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                upstream_phase = "response_body"
                 raw = response.read(self.max_request_bytes)
                 status = int(response.status)
+            upstream_phase = "response_decode"
             decoded = json.loads(raw.decode("utf-8"))
             usage = (decoded.get("usage") or {}) if isinstance(decoded, dict) else {}
             if isinstance(decoded, dict):
@@ -535,9 +547,11 @@ class ParentLLMProxy:
                 # response header, which this reply path does not forward)
                 rid = decoded.get("id")
                 gw_request_id = str(rid)[:64] if rid else None
+            upstream_phase = "client_reply"
             delivered = handler._reply(
                 status, decoded if isinstance(decoded, dict) else {"data": decoded})
         except urllib.error.HTTPError as exc:
+            failure_origin, exception_class = "upstream_http", type(exc).__name__
             status = int(exc.code)
             raw = exc.read(self.max_request_bytes)
             try:
@@ -552,10 +566,20 @@ class ParentLLMProxy:
                 gw_error_type = decoded["error"].get("type")
             delivered = handler._reply(status, decoded)
 
-        except Exception:
+        except Exception as exc:
             status = 502
+            exception_class = type(exc).__name__
+            cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+            if isinstance(cause, TimeoutError):
+                failure_origin = "transport_timeout"
+            elif isinstance(exc, (UnicodeDecodeError, json.JSONDecodeError)):
+                failure_origin = "invalid_upstream_response"
+            elif isinstance(exc, (urllib.error.URLError, OSError, http.client.HTTPException)):
+                failure_origin = "upstream_transport"
+            else:
+                failure_origin = "proxy_internal"
             delivered = handler._reply(
-                502, {"error": {"message": "upstream proxy failure"}})
+                502, {"error": {"message": "upstream proxy failure", "code": failure_origin}})
         finally:
             with self._token_lock:
                 current = self._inflight.get(token, 1)
@@ -571,6 +595,17 @@ class ParentLLMProxy:
                          "gw_request_id": gw_request_id,
                          "gw_error_code": gw_error_code,
                          "gw_error_type": gw_error_type,
+                         "failure_origin": failure_origin,
+                         "failure_phase": upstream_phase if failure_origin else None,
+                         "exception_class": exception_class,
+                         "upstream_timeout_s": self.timeout,
+                         "request_bytes": len(payload) if payload is not None else None,
+                         "max_output_tokens": (body.get("max_completion_tokens", body.get("max_tokens"))
+                             if type(body.get("max_completion_tokens", body.get("max_tokens"))) is int else None),
+                         "response_format_type": ((body.get("response_format") or {}).get("type")
+                             if isinstance(body.get("response_format"), dict)
+                             and body["response_format"].get("type") in {"json_schema", "json_object", "text"}
+                             else None),
                          "prompt_tokens": usage.get("prompt_tokens"),
                          "completion_tokens": usage.get("completion_tokens"),
                          "total_tokens": usage.get("total_tokens"),

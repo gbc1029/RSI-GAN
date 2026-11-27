@@ -24,7 +24,7 @@ _INSTANCE_RE = re.compile(r"outer_(0|[1-9][0-9]{0,11})(_eval)?\Z")
 _MAX_AUTH_BYTES = 16 * 1024
 _ROLE_SEATS = {
     "planner": {"plan", "self_improve"},
-    "evaluator": {"evaluate", "self_improve"},
+    "evaluator": {"evaluate", "author", "self_improve"},
 }
 
 
@@ -417,12 +417,12 @@ def _seat_mounts(role: str, seat: str, instance: Any, outer: Any) -> Tuple[List[
         # stream. Reads were already broker RPC (read_trajectory /
         # read_session_trajectory / session_trajectory_index).
     ]
-    if seat != "evaluate":
+    if seat not in ("evaluate", "author"):
         writable.insert(0, os.path.join("workspaces", role, f"{instance}__{seat}"))
     if seat == "self_improve":
         writable.append(os.path.join("ckpt", "design", role))
     readonly: List[str] = []
-    if seat == "evaluate":
+    if seat in ("evaluate", "author"):
         readonly.append(os.path.join("workspaces", role, f"{instance}__{seat}"))
     if seat == "self_improve":
         try:
@@ -623,9 +623,10 @@ class _RoleBrokerState:
         seen_tokens = set()
         for role, seats in _ROLE_SEATS.items():
             supplied = proxy_tokens.get(role)
-            if not isinstance(supplied, dict) or set(supplied) != seats:
+            allowed = (seats, seats - {"author"}) if role == "evaluator" else (seats,)
+            if not isinstance(supplied, dict) or set(supplied) not in allowed:
                 raise ValueError("invalid role broker seat registration")
-            for seat in seats:
+            for seat in supplied:
                 value = supplied.get(seat)
                 # 固定 root 评估（docs/14 §5.5）需要一个独立的 planner 实例：
                 # planner 的 plan 座可以带第二个 token（list/tuple 长度 2）。

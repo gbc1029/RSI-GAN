@@ -543,6 +543,7 @@ def get_response_from_llm(
     reasoning_effort: str | None = None,
     api_key: str | None = None,
     response_format: dict | None = None,
+    retry_transient: bool = True,
 ) -> Tuple[str, list, dict]:
     if msg_history is None:
         msg_history = []
@@ -561,7 +562,10 @@ def get_response_from_llm(
     ctx_tok = _LLM_CALL_CTX.set(ctx)
     try:
         try:
-            response = _completion_with_backoff(
+            # Fixed generation helpers own their two attempts at the broker
+            # scope level. Avoid multiplying those attempts inside the client.
+            completion = _completion_with_backoff if retry_transient else _attempt_completion
+            response = completion(
                 model, new_msg_history, temperature, max_tokens,
                 reasoning_effort=reasoning_effort, api_key=api_key,
                 call_id=ctx.call_id, response_format=response_format)

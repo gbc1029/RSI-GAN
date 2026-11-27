@@ -25,7 +25,8 @@ _WRITE_MODES = {"w", "wb", "wt", "a", "ab", "at", "x", "xb", "xt", "w+", "w+b", 
 # Heuristic by construction: ``from gan.design import store``-style package
 # attribute access and importlib indirection are invisible here.
 _GUARDED_WRITER_MODULES = ("gan.framework.scores", "gan.design.store",
-                           "gan.framework.checkpoint")
+                           "gan.framework.checkpoint", "domains.imo.question_source",
+                           "gan.framework.imo_generation", "gan.framework.imo_probe_runner")
 
 
 def framework_owned(relpath: str) -> bool:

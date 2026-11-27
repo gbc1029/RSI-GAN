@@ -88,7 +88,11 @@ def main() -> None:
     loop.resume = True  # load trees/state produced by previous outers
     loop.resume_boundary = args.resume_boundary
 
-    loop.run(only_outer=args.outer)
+    try:
+        loop.run(only_outer=args.outer)
+    finally:
+        from gan.framework.imo_generation import close_author
+        close_author(loop)
 
 
 if __name__ == "__main__":

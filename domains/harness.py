@@ -1315,6 +1315,7 @@ if __name__ == "__main__":
             "imo_proof",
             "imo_proof_grading",  # To grade generated proofs with an agent
             "imo_challenge_adjudication",
+            "imo_generation",
         ],
         required=True,
         help="Domain to evaluate",
@@ -1430,7 +1431,7 @@ if __name__ == "__main__":
 
     # Human preferences domains
     if domain in ["search_arena", "paper_review", "imo_grading", "imo_proof",
-                  "imo_proof_grading", "imo_challenge_adjudication"]:
+                  "imo_proof_grading", "imo_challenge_adjudication", "imo_generation"]:
         output_folder = harness(
             agent_path=args.agent_path,
             output_dir=args.output_dir,

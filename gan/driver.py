@@ -279,6 +279,13 @@ def _load_events(output_dir: str) -> List[Dict[str, Any]]:
 
 
 def _cost_role_of(e: Dict[str, Any]) -> str:
+    scope = str(e.get("scope_id") or "")
+    if scope.startswith("igenverify_"):
+        return "generation_verification"
+    if scope.startswith("igenjudge_"):
+        return "generation_adjudication"
+    if scope.startswith(("igenparent_", "igenhidden_")):
+        return "generation_probe"
     # genid-scoped calls are the task child's; outer-scoped carry role directly.
     return "task" if e.get("scope_type") == "genid" else str(e.get("role") or "unknown")
 
@@ -294,7 +301,8 @@ def _cost_rollup(output_dir: str, *, label: str, since_ts: float = 0.0) -> float
 
     def agg(items: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
         out: Dict[str, Dict[str, Any]] = {}
-        for role in ("planner", "evaluator", "task", "unknown"):
+        for role in ("planner", "evaluator", "task", "generation_verification",
+                     "generation_adjudication", "generation_probe", "unknown"):
             sel = [e for e in items if _cost_role_of(e) == role]
             if not sel:
                 continue
@@ -721,7 +729,17 @@ def _launch_budget(cfg: Any, inner: Optional[int], *, paired_val: bool = False,
     adjudication_rounds = inner_generations if challenge_adjudication else 0
     challenge_val_rounds = (1 if bool(cfg.get("challenge.enabled", False))
                             and not challenge_adjudication else 0)
-    extra_rounds = eval_rounds + paired_val_rounds + adjudication_rounds + challenge_val_rounds
+    generation_rounds = 0
+    if cfg.get("challenge.enabled", False) and cfg.get("challenge.mode", "qid_replay") == "anchored_generation":
+        from gan.framework.challenge_questions import challenge_limits
+        k, _ = challenge_limits(cfg, "imo_proof")
+        # Up to 8 verifier + 2 probe judges per anchor, each with one retry;
+        # parent/hidden each retry once; one extra source-judge retry per edge.
+        # One selected parent's pending production/consumption can also be
+        # recovered in the ACTIVE outer. Reserve the same finite families;
+        # cached or skipped work does not spend a launch.
+        generation_rounds = inner_generations * (40 * k + 11)
+    extra_rounds = eval_rounds + paired_val_rounds + adjudication_rounds + challenge_val_rounds + generation_rounds
     return inner_generations, extra_rounds, inner_generations + extra_rounds
 
 
@@ -939,6 +957,12 @@ def run_gan_driver(
     if domain == "imo_proof" and bool(cfg.get("challenge.enabled", False)):
         adjudicator_entry = model_registry.resolve_entry("domains.imo_challenge_adjudication")
         models["challenge_adjudicator"] = adjudicator_entry["model"]
+    generation_entries = {}
+    if domain == "imo_proof" and cfg.get("challenge.enabled", False) and cfg.get("challenge.mode", "qid_replay") == "anchored_generation":
+        for label, key in (("problem_verifier", "domains.imo_problem_verification"),
+                           ("probe_adjudicator", "domains.imo_probe_adjudication")):
+            generation_entries[label] = model_registry.resolve_entry(key)
+            models[label] = generation_entries[label]["model"]
     proxy_dir = tempfile.mkdtemp(prefix="rsi-gan-proxy-", dir=_trusted_ipc_parent())
     os.chmod(proxy_dir, 0o711)
     try:
@@ -993,7 +1017,11 @@ def run_gan_driver(
     # question sets -- otherwise every evaluation launch is refused ("task
     # launch budget exhausted") or killed by a too-short wall clock. The
     # evaluation set itself was resolved + bounded above, before any side effect.
-    questions_per_run = max(int(num_samples), eval_questions)
+    generation_k = 0
+    if generation_entries:
+        from gan.framework.challenge_questions import challenge_limits
+        generation_k, _ = challenge_limits(cfg, domain)
+    questions_per_run = max(int(num_samples), eval_questions, 2 * generation_k)
     # Harness wall budget: THE shared formula (task_execution.harness_total_timeout)
     # -- the broker registration and the outer worker's per-generation harness
     # wait must never disagree (they were two hand-copied formulae that agreed
@@ -1014,6 +1042,8 @@ def run_gan_driver(
         "num_samples": int(num_samples),
         "model": models["task"],
         "adjudicator_entry": adjudicator_entry,
+        "generation_entries": generation_entries,
+        "generation_enabled": bool(generation_entries),
         # Same models.yaml entry as ``model``; resolve_entry() validated it at
         # startup. Rides the broker config (like the model), never the env.
         "reasoning_effort": model_registry.resolve_entry("gan.task").get("reasoning_effort"),
@@ -1324,7 +1354,10 @@ def run_gan_driver(
 
         if preflight:
             from gan.framework import preflight as preflight_mod
-            results = preflight_mod.preflight(["gan.task", "gan.planner", "gan.evaluator"])
+            preflight_keys = ["gan.task", "gan.planner", "gan.evaluator"]
+            if generation_entries:
+                preflight_keys.extend(["domains.imo_problem_verification", "domains.imo_probe_adjudication"])
+            results = preflight_mod.preflight(preflight_keys)
             _log_event(output_dir, {"type": "preflight", "results": results})
             if not preflight_mod.all_ok(results):
                 raise RuntimeError(f"model preflight failed: {results}")
@@ -1343,7 +1376,7 @@ def run_gan_driver(
                     seat: proxy.issue_scope(
                         "evaluator", str(outer), models["evaluator"], seat=seat,
                         peer_uid=int(role_accounts["evaluator"]["uid"]))
-                    for seat in ("evaluate", "self_improve")
+                    for seat in ("evaluate", "author", "self_improve")
                 },
             }
             # Fixed-root evaluation (docs/14 §5.5) needs a SECOND planner

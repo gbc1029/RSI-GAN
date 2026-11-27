@@ -521,6 +521,10 @@ class DomainTaskRunner:
         if "train" not in self.subset or "val" in self.subset:
             raise ValueError("G2 evidence requires the training subset")
         frame, id_col, _ = tx.load_dataset_frame(self.repo_root, self.domain, self.subset)
+        if any(str(c["qid"]).startswith("GEN-") for c in challenges):
+            from domains.imo.question_source import resolve_questions
+            frame = pd.DataFrame(resolve_questions([str(c["qid"]) for c in challenges],
+                dataset_root=self.repo_root, subset=self.subset, output_dir=self.output_dir))
         public = frame[[id_col, "Problem"]].copy()
         public[id_col] = public[id_col].astype(str)
         if public[id_col].duplicated().any():
@@ -543,12 +547,16 @@ class DomainTaskRunner:
 
     def adjudicate_proof_challenges(
         self, parent: Node, child: Node, challenges: List[Dict[str, Any]],
-        *, outer: int,
+        *, outer: int, retry: int = 0,
     ) -> Dict[str, Dict[str, Any]]:
         """Run the fixed parent/child adjudicator through the task broker."""
         if self.domain != "imo_proof" or not challenges:
             return {}
         scope_id = f"challenge_outer{int(outer)}_gen{int(child.genid)}"
+        if any(row.get("mode") == "anchored_generation" for row in challenges):
+            if retry not in (0, 1):
+                raise ValueError("source adjudication retry must be 0 or 1")
+            scope_id += f"_r{retry}"
         node_dir = paths.work_dir(self.output_dir, scope_id)
         source_root = self.code_root or self.repo_root
         run_dir, _ = tx.prepare_run_dir(
@@ -578,6 +586,10 @@ class DomainTaskRunner:
         child_proofs = proof_rows(child)
         dataset, question_id_col, ground_truth_key = tx.load_dataset_frame(
             self.repo_root, "imo_proof", self.subset)
+        if any(str(c["qid"]).startswith("GEN-") for c in challenges):
+            from domains.imo.question_source import resolve_questions
+            dataset = pd.DataFrame(resolve_questions([str(c["qid"]) for c in challenges],
+                dataset_root=self.repo_root, subset=self.subset, output_dir=self.output_dir))
         trusted = dataset.copy()
         trusted[question_id_col] = trusted[question_id_col].astype(str)
         trusted = trusted.set_index(question_id_col, drop=False)
@@ -1071,6 +1083,7 @@ class DomainTaskRunner:
                         self.num_samples, sample_seed=per_gen_seed,
                         anchor_ids=self.anchor_ids,
                         challenge_ids=active_challenge_ids,
+                        generated_output_dir=self.output_dir,
                     )
                     rc, _out = tx.run_harness_and_report(
                         self.python, run_dir, self.domain, run_id, self.subset,
@@ -1253,9 +1266,16 @@ class DomainTaskRunner:
             from utils.soft_fail import soft_fail
             soft_fail(f"report.json exists but is unparseable for genid {genid} "
                       f"(score will read None/failed): {report_path}")
+        if self.domain == "imo_proof" and sample_info.get("generated_ids") and report is not None:
+            from gan.framework.imo_generation import partition_report
+            report = partition_report(report, sample_info)
+            with open(report_path, "w", encoding="utf-8") as stream:
+                json.dump(report, stream, ensure_ascii=False, indent=2)
         score = tx.extract_score(report, self.score_key, self.domain,
                                  score_divisor=self.score_divisor)
-        report_summary = tx.compute_report_summary(report, self.num_samples, self.output_contract)
+        report_summary = tx.compute_report_summary(report,
+            len(sample_info["static_ids"]) if sample_info.get("generated_ids") else self.num_samples,
+            self.output_contract)
         # ABORTED-ROUND GUARD (P2-16b). Episode domains declare
         # ``domains.yaml max_aborted_ratio``; when too many episodes died to
         # infrastructure the mean is depressed by 0.0 rows, so the round must
@@ -1374,6 +1394,8 @@ class DomainTaskRunner:
                 "final_output_summary": final_output_summary,
                 "sample_mode": sample_info.get("mode"),
                 "sample_seed": sample_info.get("sample_seed"),
+                "static_ids": list(sample_info.get("static_ids") or []),
+                "generated_ids": list(sample_info.get("generated_ids") or []),
                 "sampled_ids": list(sample_info.get("sampled_ids") or []),
                 "sample_anchor_ids": list(sample_info.get("anchor_ids") or []),
                 "sample_challenge_ids": list(sample_info.get("challenge_ids") or []),

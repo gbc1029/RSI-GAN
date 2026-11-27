@@ -87,7 +87,7 @@ _SANDBOXED_BALROG_DOMAINS = {"balrog_babyai", "balrog_babaisai"}
 _UNWIRED_BALROG_DOMAINS = ("balrog_minihack", "balrog_nle", "balrog_crafter",
                            "balrog_textworld")
 _SANDBOXED_HARNESS_DOMAINS = _SANDBOXED_BALROG_DOMAINS | {
-    "imo_proof", "imo_proof_grading", "imo_challenge_adjudication",
+    "imo_proof", "imo_proof_grading", "imo_challenge_adjudication", "imo_generation",
 }
 _SANDBOX_USER_ENV = "GAN_TASK_SANDBOX_USER"
 _SANDBOX_PROFILE_KEYS = {
@@ -2073,6 +2073,7 @@ def prepare_questions(
     sample_seed: Optional[int] = None,
     anchor_ids: Optional[List[str]] = None,
     challenge_ids: Optional[List[str]] = None,
+    generated_output_dir: Optional[str] = None,
 ) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
     """Write questions-only input and retain ground truth in parent memory.
 
@@ -2081,11 +2082,27 @@ def prepare_questions(
     """
     dataset, question_id_col, ground_truth_key = load_dataset_frame(
         dataset_root, domain, subset)
+    generated = []
+    if domain == "imo_proof" and generated_output_dir and challenge_ids:
+        from domains.imo.question_source import resolve_questions
+        static_ids = set(dataset[question_id_col].astype(str))
+        generated = [q for q in challenge_ids if str(q) not in static_ids]
+        if generated:
+            records = resolve_questions(generated, dataset_root=dataset_root,
+                subset=subset, output_dir=generated_output_dir)
+            if any(row.get("scope") == "eval" for row in records):
+                raise ValueError("hidden generated problem cannot enter training")
+            dataset = pd.concat([dataset, pd.DataFrame(records)], ignore_index=True)
     dataset, sample_info = select_samples(
         dataset, question_id_col, num_samples,
         sample_seed=sample_seed, anchor_ids=anchor_ids,
         challenge_ids=challenge_ids,
     )
+    if generated_output_dir and domain == "imo_proof":
+        sample_info["generated_ids"] = [str(row[question_id_col]) for _, row in dataset.iterrows()
+                                        if row.get("origin") == "generated"]
+        sample_info["static_ids"] = [str(q) for q in sample_info["sampled_ids"]
+                                    if str(q) not in set(sample_info["generated_ids"])]
     return _write_questions(dataset, question_id_col, ground_truth_key, run_dir, sample_info)
 
 
@@ -2095,6 +2112,7 @@ def prepare_questions_by_ids(
     domain: str,
     subset: str,
     question_ids: List[str],
+    generated_output_dir: Optional[str] = None,
 ) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
     """Write questions-only input for an EXPLICIT question-id list.
 
@@ -2113,6 +2131,10 @@ def prepare_questions_by_ids(
     dataset, question_id_col, ground_truth_key = load_dataset_frame(
         dataset_root, domain, subset)
     requested = [str(q) for q in (question_ids or [])]
+    if generated_output_dir and domain == "imo_proof":
+        from domains.imo.question_source import resolve_questions
+        dataset = pd.DataFrame(resolve_questions(requested, dataset_root=dataset_root,
+            subset=subset, output_dir=generated_output_dir))
     wanted = set(requested)
     positions: List[int] = []
     seen: Dict[str, int] = {}
@@ -2145,7 +2167,10 @@ def _write_questions(
     ground_truth_by_id = dict(
         zip(dataset[question_id_col].tolist(), dataset[ground_truth_key].tolist())
     )
-    questions = dataset.drop(columns=[ground_truth_key])
+    # IMO task input is an explicit projection, including no grading guidelines.
+    questions = (dataset[[question_id_col, "Problem"]].copy()
+                 if question_id_col == "Problem ID" and "Problem" in dataset.columns
+                 else dataset.drop(columns=[ground_truth_key]))
     input_dir = os.path.join(run_dir, "input")
     os.makedirs(input_dir, exist_ok=True)
     questions_path = os.path.join(input_dir, "questions.csv")
@@ -3392,6 +3417,40 @@ def _write_challenge_adjudicator_shim(
     return "./.gan_runtime/challenge_agent.py"
 
 
+def _write_fixed_completion_shim(run_dir, expected_owner_uid=None, expected_owner_gid=None):
+    """The broker supplies a frozen entry, never the task agent's implementation."""
+    runtime_dir = os.path.join(run_dir, ".gan_runtime")
+    os.makedirs(runtime_dir, exist_ok=True)
+    with open(os.path.join(os.path.dirname(__file__), "imo_fixed_agent.py"), "rb") as stream:
+        payload = stream.read()
+    target = os.path.join(runtime_dir, "imo_fixed_agent.py")
+    if expected_owner_uid is None:
+        with open(target, "xb") as stream:
+            stream.write(payload)
+        return "./.gan_runtime/imo_fixed_agent.py"
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    directory = os.open(runtime_dir, flags)
+    try:
+        if os.fstat(directory).st_uid != int(expected_owner_uid):
+            raise RuntimeError("fixed completion runtime owner mismatch")
+        descriptor = os.open("imo_fixed_agent.py", os.O_WRONLY | os.O_CREAT | os.O_EXCL |
+                             os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=directory)
+        try:
+            offset = 0
+            while offset < len(payload):
+                written = os.write(descriptor, payload[offset:])
+                if written <= 0:
+                    raise OSError("short fixed completion shim write")
+                offset += written
+            os.fchown(descriptor, int(expected_owner_uid), int(expected_owner_gid))
+            os.fchmod(descriptor, 0o644)
+        finally:
+            os.close(descriptor)
+    finally:
+        os.close(directory)
+    return "./.gan_runtime/imo_fixed_agent.py"
+
+
 def _require_sandboxable_proofgrader(
     module: str = "proofgrader.task_agent",
     trusted_prefix: Optional[str] = None,
@@ -3522,6 +3581,7 @@ def _prepare_imo_proof_grading_input(
     subset: str,
     expected_owner_uid: Optional[int],
     expected_owner_gid: Optional[int],
+    generated_output_dir: Optional[str] = None,
 ) -> str:
     """Join task predictions with trusted proof metadata for the grader only."""
     predictions_path = os.path.join(predictions_dir, "predictions.csv")
@@ -3537,6 +3597,11 @@ def _prepare_imo_proof_grading_input(
     dataset, question_id_col, ground_truth_key = load_dataset_frame(
         dataset_root, "imo_proof", subset,
     )
+    if generated_output_dir:
+        from domains.imo.question_source import resolve_questions, grading_projection
+        dataset = pd.DataFrame(grading_projection(resolve_questions(
+            predictions[question_id_col].astype(str).tolist(), dataset_root=dataset_root,
+            subset=subset, output_dir=generated_output_dir)))
     required = {
         question_id_col, "Problem", ground_truth_key, "Grading guidelines",
     }
@@ -3647,6 +3712,7 @@ def run_imo_proof_grading(
     num_workers: int = 5,
     dataset_root: Optional[str] = None,
     subset: str = "",
+    generated_output_dir: Optional[str] = None,
 ) -> Tuple[int, str]:
     """Grade generated proofs through the same scoped, sandboxed task path."""
     predictions_dir = os.path.join(run_dir, "outputs", run_id)
@@ -3665,6 +3731,7 @@ def run_imo_proof_grading(
         subset,
         expected_owner_uid,
         expected_owner_gid,
+        generated_output_dir=generated_output_dir,
     )
     _require_sandboxable_proofgrader(trusted_prefix=python_prefix)
     grading_run_id = f"{run_id}_proof_grading"

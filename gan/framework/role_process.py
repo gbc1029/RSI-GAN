@@ -29,10 +29,11 @@ _PROTOCOL_VERSION = 2
 _MAX_MESSAGE_BYTES = 64 * 1024 * 1024
 _ROLE_METHODS = {
     "planner": {"plan", "self_improve"},
-    "evaluator": {"evaluate", "self_improve"},
+    "evaluator": {"evaluate", "author_challenge", "self_improve"},
 }
-_BROKER_POSITION = {"plan": 6, "evaluate": 3, "self_improve": 1}
-_METHOD_SEAT = {"plan": "plan", "evaluate": "evaluate", "self_improve": "self_improve"}
+_BROKER_POSITION = {"plan": 6, "evaluate": 3, "author_challenge": 2, "self_improve": 1}
+_METHOD_SEAT = {"plan": "plan", "evaluate": "evaluate", "author_challenge": "author",
+                "self_improve": "self_improve"}
 _MISSING = object()
 
 
@@ -287,6 +288,24 @@ def _validated_role_state(state: Any) -> Dict[str, Any]:
 def _validated_result(method: str, value: Any) -> Any:
     if not isinstance(value, dict):
         raise RoleProcessError(f"{method} result must be an object")
+    if method == "author_challenge":
+        _exact_keys(value, {"candidates", "truncated", "token_budget_exhausted"},
+                    "author_challenge result")
+        from gan.framework.imo_author_contract import validate_candidate
+        _dict_list(value["candidates"], "author candidates")
+        slots = []
+        try:
+            for candidate in value["candidates"]:
+                row = validate_candidate(candidate)
+                slots.append(row["slot"])
+        except ValueError as exc:
+            raise RoleProcessError(str(exc)) from exc
+        if not slots or len(set(slots)) != len(slots):
+            raise RoleProcessError("author candidate slots must be non-empty and unique")
+        for field in ("truncated", "token_budget_exhausted"):
+            if type(value[field]) is not bool:
+                raise RoleProcessError(f"author {field} must be a boolean")
+        return value
     if method == "evaluate":
         fields = {
             "predicted_score", "issues", "fix_verdicts", "penalties",
@@ -410,9 +429,14 @@ class RoleProcess:
         attempt_id: Optional[str] = None,
         reasoning_effort: Optional[str] = None,
         inactivity_timeout_s: Optional[float] = None,
+        initial_seat: Optional[str] = None,
     ):
         if role not in _ROLE_METHODS:
             raise ValueError(f"unsupported role process: {role}")
+        seat = (initial_seat if initial_seat is not None
+                else "plan" if role == "planner" else "evaluate")
+        if seat not in {_METHOD_SEAT[method] for method in _ROLE_METHODS[role]}:
+            raise ValueError(f"unsupported initial seat for {role}: {seat}")
         self.role = role
         self.model = model
         self.output_dir = os.path.abspath(output_dir)
@@ -453,7 +477,7 @@ class RoleProcess:
         self._writer: Optional[TextIO] = None
         self._seat: Optional[str] = None
         try:
-            self._start_worker("plan" if role == "planner" else "evaluate")
+            self._start_worker(seat)
         except Exception:
             self.close()
             raise
@@ -613,6 +637,11 @@ class RoleProcess:
         if self.role != "evaluator":
             raise AttributeError("planner role has no evaluate method")
         return self._invoke("evaluate", args, kwargs)
+
+    def author_challenge(self, *args: Any, **kwargs: Any) -> Dict[str, Any]:
+        if self.role != "evaluator":
+            raise AttributeError("planner role has no author_challenge method")
+        return self._invoke("author_challenge", args, kwargs)
 
     def self_improve(self, *args: Any, **kwargs: Any) -> Dict[str, Any]:
         return self._invoke("self_improve", args, kwargs)

@@ -19,6 +19,21 @@ def tool_info():
                 "claim": {"type": "string"},
                 "evidence_ref": {"type": "string"},
                 "repair_criterion": {"type": "string"},
+                "anchor": {
+                    "type": "object",
+                    "description": "Required in anchored_generation: mathematical failure "
+                                   "mechanism and proof obligation, without framework IDs.",
+                    "additionalProperties": False,
+                    "properties": {
+                        "concepts": {"type": "array", "items": {"type": "string"},
+                                     "minItems": 1},
+                        "failure_mechanism": {"type": "string"},
+                        "trigger_structure": {"type": "string"},
+                        "proof_obligation": {"type": "string"},
+                    },
+                    "required": ["concepts", "failure_mechanism", "trigger_structure",
+                                 "proof_obligation"],
+                },
             },
             "required": ["qid", "defect_type", "claim", "evidence_ref",
                           "repair_criterion"],
@@ -26,7 +41,8 @@ def tool_info():
     }
 
 
-def tool_function(qid, defect_type, claim, evidence_ref, repair_criterion, **kwargs):
+def tool_function(qid, defect_type, claim, evidence_ref, repair_criterion, *,
+                  anchor=None, **kwargs):
     ctx = get_eval_context()
     if ctx is None:
         return "Error: no eval context"
@@ -37,6 +53,18 @@ def tool_function(qid, defect_type, claim, evidence_ref, repair_criterion, **kwa
         return "Error: challenge submission is available only in the blind phase"
     if len(ctx.challenges) >= config["max_k"]:
         return f"Error: challenge limit exhausted (max_k={config['max_k']})"
+    mode = config.get("mode", "qid_replay")
+    normalized_anchor = None
+    if mode == "anchored_generation":
+        from gan.framework.imo_author_contract import ANCHOR_FIELDS, validate_anchor
+        try:
+            if isinstance(anchor, dict) and set(anchor) - set(ANCHOR_FIELDS):
+                raise ValueError("anchor may contain only the four mathematical fields")
+            normalized_anchor = validate_anchor(anchor)
+        except ValueError as exc:
+            return f"Error: {exc}"
+    elif anchor is not None:
+        return "Error: anchor is available only in anchored_generation mode"
     try:
         row = validate_candidate(
             {"qid": qid, "defect_type": defect_type, "claim": claim,
@@ -46,6 +74,8 @@ def tool_function(qid, defect_type, claim, evidence_ref, repair_criterion, **kwa
         )
     except ChallengeError as exc:
         return f"Error: {exc}"
+    if normalized_anchor is not None:
+        row["anchor"] = normalized_anchor
     ctx.challenges.append(row)
     return f"challenge recorded for train qid '{row['qid']}'"
 

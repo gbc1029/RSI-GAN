@@ -68,6 +68,7 @@ SEAT_WRITE: Dict[str, Dict[str, List[str]]] = {
     },
     "evaluator": {
         "evaluate": [],
+        "author": [],
         "self_improve": EVALUATOR_SELF,
     },
     "task": {"task": []},

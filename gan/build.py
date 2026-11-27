@@ -237,7 +237,7 @@ def build_gan_loop(
             raise ValueError("IMO challenge.max_k must be positive when enabled")
         base_anchor_k = len(dict.fromkeys(str(q) for q in (anchor_ids or [])))
         validate_challenge_sampling_capacity(
-            num_samples, base_anchor_k, challenge_max_k,
+            num_samples, base_anchor_k, challenge_max_k * (2 if cfg.get("challenge.mode", "qid_replay") == "anchored_generation" else 1),
             random_min=max(0, challenge_random_min))
     repo_root = os.path.abspath(repo_root)
 
@@ -362,8 +362,8 @@ def build_gan_loop(
                            reasoning_effort=p_effort,
                            inactivity_timeout_s=role_inactivity_timeout_s)
 
-    def _evaluator_factory(outer: int, attempt: str, instance: Optional[str] = None):
-        return RoleProcess("evaluator", e_model, output_dir,
+    def _evaluator_factory(outer: int, attempt: str, instance: Optional[str] = None, initial_seat=None):
+        return RoleProcess("evaluator", e_model, output_dir, initial_seat=initial_seat,
                            instance=(instance or f"outer_{outer}"),
                            code_root=code_root, attempt_id=attempt,
                            reasoning_effort=e_effort,
@@ -506,6 +506,8 @@ def build_gan_loop(
     model_keys = ["gan.task", "gan.planner", "gan.evaluator"]
     if domain == "imo_proof" and cfg.get("challenge.enabled", False):
         model_keys.append("domains.imo_challenge_adjudication")
+        if cfg.get("challenge.mode", "qid_replay") == "anchored_generation":
+            model_keys.extend(["domains.imo_problem_verification", "domains.imo_probe_adjudication"])
     loop.log_event({"type": "model_config", **model_registry.describe(model_keys)})
     if code_root:
         loop.log_event({"type": "code_init", "code_root": code_root, "layout": layout})
@@ -539,7 +541,10 @@ def build_gan_loop(
         loop.log_event({"type": "preflight_tools_warning",
                         "hint": "loop.toolset_preflight=false; not failing fast"})
     if preflight:
-        results = preflight_mod.preflight(["gan.task", "gan.planner", "gan.evaluator"])
+        preflight_keys = ["gan.task", "gan.planner", "gan.evaluator"]
+        if challenge_enabled and cfg.get("challenge.mode", "qid_replay") == "anchored_generation":
+            preflight_keys.extend(["domains.imo_problem_verification", "domains.imo_probe_adjudication"])
+        results = preflight_mod.preflight(preflight_keys)
         loop.log_event({"type": "preflight", "results": results})
         if not preflight_mod.all_ok(results):
             raise RuntimeError(f"model preflight failed: {results}")

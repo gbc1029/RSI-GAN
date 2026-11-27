@@ -1,6 +1,7 @@
 """Evaluator role: judge the task agent (blind score first, then reveal)."""
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import Any, Dict, List, Optional
 
@@ -199,6 +200,22 @@ class Evaluator(Role):
                 "revealed. Do not include scores, val/test information, reference "
                 "solutions, or grading guidelines."
             )
+            from gan.framework.context import get_eval_context
+            ctx = get_eval_context()
+            if ctx is not None and ctx.challenge_config().get("mode") == "anchored_generation":
+                parts.append(
+                    "When you find any real falsifiable defect, submit at least one "
+                    "anchored challenge; reporting an issue alone does not exercise "
+                    "this generation capability. Do not invent a defect if none is found. "
+                    "For every challenge, also supply an `anchor` with `concepts` "
+                    "(a non-empty list), `failure_mechanism`, `trigger_structure`, "
+                    "and `proof_obligation`. Describe the mathematical structure "
+                    "that caused the observed error and the semantic obligation a "
+                    "correct proof must meet. This anchor will generate new train "
+                    "and hidden problems. Do not prescribe one mandatory method: "
+                    "a mathematically correct alternative proof must be accepted. "
+                    "Do not assign anchor IDs or include a solution."
+                )
         if parent_feedback and parent_feedback.get("diff_summary") is not None:
             # The block is scoped to the parent round explicitly --
             # the ops list LAGS one round by design, per the ledger decision,
@@ -270,6 +287,7 @@ class Evaluator(Role):
         challenge_domain: Optional[str] = None,
         challenge_allowed_qids: Optional[List[Any]] = None,
         challenge_max_k: int = 5,
+        challenge_mode: str = "qid_replay",
     ) -> EvalContext:
         """Two-phase evaluation: blind first, then reveal benchmark (if provided).
 
@@ -299,6 +317,7 @@ class Evaluator(Role):
             allowed_qids=challenge_allowed_qids,
             max_k=challenge_max_k,
             blind_only=bool(challenge_enabled and blind_enabled),
+            mode=challenge_mode,
         )
         tb_exhausted_any = False
         truncated_any = False
@@ -368,6 +387,84 @@ class Evaluator(Role):
         # (deep write verbs refuse in patch-less sessions at the tool layer),
         # so no "should have landed" workspace content can exist.
         return ctx
+
+    def author_challenge(self, anchor: dict, source_case: dict, broker=None, *,
+                         request_id: str, feedback: Optional[List[dict]] = None) -> dict:
+        """Generate a fresh problem pair in a separate, read-only evaluator seat."""
+        from gan.framework import paths
+        from gan.framework.imo_author_contract import (
+            author_response_format, validate_anchor, validate_candidates,
+        )
+        locked_anchor = validate_anchor(anchor)
+        if not isinstance(request_id, str) or not request_id:
+            raise ValueError("author request_id must be non-empty")
+        if not isinstance(source_case, dict) or any(
+                not isinstance(source_case.get(key), str) or not source_case[key].strip()
+                for key in ("problem", "proof")):
+            raise ValueError("author requires the public source problem and parent proof")
+        diagnostic = source_case.get("diagnostic") or {}
+        if not isinstance(diagnostic, dict):
+            raise ValueError("source diagnostic must be an object")
+        source = {
+            "diagnostic": {key: diagnostic[key] for key in (
+                "challenge_id", "qid", "defect_type", "claim", "evidence_ref",
+                "repair_criterion") if key in diagnostic},
+            "problem": source_case["problem"], "proof": source_case["proof"],
+        }
+        revisions = list(feedback or [])
+        if revisions:
+            if any(not isinstance(row, dict) or row.get("slot") not in ("train", "eval")
+                   for row in revisions):
+                raise ValueError("author revision feedback must identify train/eval slots")
+            slots = tuple(slot for slot in ("train", "eval")
+                          if any(row["slot"] == slot for row in revisions))
+        else:
+            slots = ("train", "eval")
+        instruction = (
+            "Author new rigorous mathematical proof problems that test the locked "
+            "anchor below. Return exactly one candidate per requested slot. Each "
+            "candidate needs a complete reference proof, usable IMO 0..7 grading "
+            "guidelines, an anchor_witness locating the target structure and proof "
+            "obligation, and p_target_failure: your probability that the frozen "
+            "parent will reproduce the TARGET defect. The probability is locked "
+            "before the parent is run. Do not infer it from a revealed score.\n"
+            "The problems must be true, solvable, nontrivial, and substantially "
+            "different from the source and each other. Preserve the failure "
+            "mechanism while changing conditions, quantifiers, object representation "
+            "or proof bridges; renaming variables or changing numbers is insufficient. "
+            "Accept correct alternative proofs. Do not make a particular technique "
+            "mandatory. Only generate the requested slots; accepted slots are frozen.\n"
+            + json.dumps({"request_id": request_id, "anchor": locked_anchor,
+                          "source_case": source, "requested_slots": list(slots),
+                          "verification_feedback": revisions}, ensure_ascii=False)
+        )
+        request_key = hashlib.sha256(request_id.encode("utf-8")).hexdigest()[:20]
+        trajectory = paths.session_traj_file(
+            self.output_dir, self.traj_outer if self.traj_outer is not None else self.outer,
+            request_key, "evaluator", attempt=self.attempt_id, seat="author")
+        tok_access = (set_access_context(
+            broker, "evaluator", self.access_key(request_id), trajectory_genids=[],
+            seat="author", session_cm_mode=getattr(self, "session_cm_mode", None))
+            if broker is not None else None)
+        try:
+            history = self.run(
+                instruction, msg_history=[], tools_available=[], max_tool_calls=0,
+                trajectory_file=trajectory, single_turn=True,
+                response_format=author_response_format(slots), max_output_tokens=32768,
+            )
+        finally:
+            if tok_access is not None:
+                reset_access_context(tok_access)
+        raw = next((row.get("content", "") for row in reversed(history)
+                    if row.get("role") == "assistant"), "")
+        result = json.loads(raw)
+        if not isinstance(result, dict) or set(result) != {"candidates"}:
+            raise ValueError("author response must contain only candidates")
+        candidates = validate_candidates(result["candidates"], slots)
+        info = getattr(self, "last_run_info", {}) or {}
+        return {"candidates": candidates,
+                "truncated": bool(info.get("truncated") or info.get("finish_reason") == "length"),
+                "token_budget_exhausted": bool(info.get("token_budget_exhausted"))}
 
     def self_improve(self, recent: Optional[Dict[str, Any]] = None, broker: Any = None,
                      max_tool_calls: int = 30, trajectory_genids: Optional[List[Any]] = None,

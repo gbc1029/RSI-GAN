@@ -661,6 +661,16 @@ class GanLoop:
         # ------------------------------------------------------------------
         self.challenge_enabled = bool(cfg.get("challenge.enabled", False))
         self.challenge_domain = (self.domains[0] if self.domains else "")
+        self.challenge_mode = str(cfg.get("challenge.mode", "qid_replay"))
+        if self.challenge_mode not in {"qid_replay", "anchored_generation"}:
+            raise ValueError("unknown challenge.mode")
+        if self.challenge_enabled and self.challenge_domain == "imo_proof" and self.challenge_mode == "anchored_generation":
+            self.challenge_fitness_enabled = False  # New generation rewards replace unresolved bonuses.
+        self.generation_lambda_e = float(cfg.get("challenge.generation.lambda_e", 0.05))
+        self.generation_lambda_p = float(cfg.get("challenge.generation.lambda_p", 0.10))
+        self._generation_author = None
+        if self.task_runner is not None:
+            self.task_runner.prune_generated_workdirs = not self.keep_workdirs
         from gan.framework.challenge_questions import challenge_limits
         self.challenge_max_k, self.challenge_random_min = challenge_limits(
             cfg, self.challenge_domain)
@@ -3206,7 +3216,9 @@ class GanLoop:
         """Project unconsumed IMO challenges for the next planner session."""
         if not getattr(self, "challenge_enabled", False) or not self._proof_challenges_enabled() or parent is None:
             return []
-        from gan.framework import challenge_ledger
+        from gan.framework import challenge_ledger, imo_generation
+        if imo_generation.enabled(self):
+            return imo_generation.public_parent_challenges(self, parent)
         rows = challenge_ledger.available_for_parent(
             challenge_ledger.load(self.output_dir), parent_node=parent.genid)
         fields = ("challenge_id", "qid", "defect_type", "claim",
@@ -3251,6 +3263,20 @@ class GanLoop:
             data, parent_node=parent.genid)
         if not producer_rows:
             return []
+        from gan.framework import imo_generation
+        if imo_generation.enabled(self):
+            actual = {"sampled_ids": child.meta.get("sampled_ids") or [],
+                      "challenge_ids": child.meta.get("sample_challenge_ids") or []}
+            proof_ids = set(imo_generation._proofs(self.output_dir, child.genid))
+            expected = {str(q) for row in producer_rows if row.get("instances")
+                        for q in (row["qid"], row["instances"]["train_qid"])}
+            if not expected <= proof_ids:
+                raise challenge_ledger.ChallengeError("missing archived source/train execution evidence")
+            consumed = imo_generation.consume_anchored_challenge(data,
+                parent_node=parent.genid, child_node=child.genid, actual_sample_info=actual,
+                planner_version=self._frozen_role_version("planner"))
+            challenge_ledger.save(self.output_dir, data, self.ledger_writer)
+            return consumed
         expected_qids = {str(row.get("qid")) for row in producer_rows}
         actual_qids = {str(qid) for qid in (child.meta.get("sample_challenge_ids") or [])}
         missing_qids = sorted(expected_qids - actual_qids)
@@ -3276,7 +3302,11 @@ class GanLoop:
         if not getattr(self, "challenge_enabled", False) or not self._proof_challenges_enabled():
             return []
         from gan.framework import challenge_ledger
+        from gan.framework import imo_generation
         data = challenge_ledger.load(self.output_dir)
+        if imo_generation.enabled(self) and any(not row.get("anchor")
+                for row in (getattr(ctx, "challenges", []) or [])):
+            raise challenge_ledger.ChallengeError("anchored generation requires every anchor")
         ids = challenge_ledger.lock(
             data,
             outer=outer,
@@ -3287,6 +3317,12 @@ class GanLoop:
             max_k=self.challenge_max_k,
         )
         challenge_ledger.save(self.output_dir, data, self.ledger_writer)
+        if imo_generation.enabled(self) and ids:
+            try:
+                imo_generation.materialize_node(self, child, ids, outer)
+            except Exception as exc:
+                self.log_event({"type": "imo_generation_pending", "genid": str(child.genid),
+                    "reason": type(exc).__name__ + ":" + str(exc)[:300]})
         return [str(value) for value in ids]
 
     def _proof_challenge_evidence(self, node: Any, qid: Any) -> Dict[str, Any]:
@@ -3368,7 +3404,7 @@ class GanLoop:
         self.log_event({"type": "challenge_response_audit", "genid": str(child.genid),
                         **{key: value for key, value in audit.items() if key != "rows"}})
 
-    def _settle_parent_challenges(self, parent: Any, child: Any) -> List[Dict[str, Any]]:
+    def _settle_parent_challenges(self, parent: Any, child: Any, *, settlement_outer=None) -> List[Dict[str, Any]]:
         """Persist conservative parent/child challenge adjudications."""
         if not getattr(self, "challenge_enabled", False) or not self._proof_challenges_enabled() or parent is None:
             return []
@@ -3379,10 +3415,22 @@ class GanLoop:
                 and str(row.get("consumed_child_node")) == str(child.genid)]
         verdicts: Dict[str, Dict[str, Any]] = {}
         is_imo_proof = bool(self.domains) and self.domains[0] == "imo_proof"
-        if rows and is_imo_proof:
+        from gan.framework import imo_generation
+        active_outer = int(settlement_outer if settlement_outer is not None
+                           else (child.meta or {}).get("outer_id", 0))
+        judge_rows = ([row for row in rows if not row.get("adjudication")]
+                      if imo_generation.enabled(self) else rows)
+        if judge_rows and is_imo_proof:
             try:
-                verdicts = self.task_runner.adjudicate_proof_challenges(
-                    parent, child, rows, outer=int((child.meta or {}).get("outer_id")))
+                for retry in range(2 if imo_generation.enabled(self) else 1):
+                    try:
+                        kwargs = {"retry": retry} if imo_generation.enabled(self) else {}
+                        verdicts = self.task_runner.adjudicate_proof_challenges(
+                            parent, child, judge_rows, outer=active_outer, **kwargs)
+                        break
+                    except Exception:
+                        if retry == (1 if imo_generation.enabled(self) else 0):
+                            raise
             except Exception as exc:  # noqa: BLE001 -- becomes UNDECIDABLE
                 soft_fail(
                     f"fixed challenge adjudicator failed for child {child.genid}: {exc}",
@@ -3396,6 +3444,14 @@ class GanLoop:
             parent_evidence = self._proof_challenge_evidence(parent, qid)
             child_evidence = self._proof_challenge_evidence(child, qid)
             verdict = verdicts.get(str(row.get("challenge_id")))
+            if imo_generation.enabled(self) and row.get("adjudication"):
+                result = row["adjudication"]
+                settled.append({"challenge_id": row["challenge_id"], "qid": qid,
+                    "state": result["state"], "reason": result["reason"],
+                    "modification_scope": result.get("modification_scope")})
+                continue
+            if imo_generation.enabled(self) and verdict is None:
+                continue  # Provider failure remains pending rather than an immutable false label.
             if verdict is not None:
                 parent_evidence["challenge_verdict"] = verdict
                 child_evidence["challenge_verdict"] = verdict
@@ -3420,6 +3476,13 @@ class GanLoop:
             })
         if rows:
             challenge_ledger.save(self.output_dir, data, self.ledger_writer)
+        from gan.framework import imo_generation
+        if imo_generation.enabled(self) and rows:
+            try:
+                imo_generation.settle_probes(self, parent, child, active_outer)
+            except Exception as exc:
+                self.log_event({"type": "imo_generation_probe_pending", "genid": str(child.genid),
+                    "reason": type(exc).__name__ + ":" + str(exc)[:300]})
         return settled
 
     def _challenge_metrics_for_outer(self, outer: int,
@@ -3822,6 +3885,18 @@ class GanLoop:
                 self.log_event({"type": "challenge_fitness_selection", "outer": outer,
                                 "activation": activation,
                                 "dynamic_evaluator_candidates": len(evaluator_fitness)})
+            from gan.framework import imo_generation
+            if imo_generation.enabled(self):
+                from gan.framework.supernode import load_supernode
+                for entry in arch.elite_entries():
+                    candidate = load_supernode(self.output_dir, int(entry["outer"]))
+                    if not candidate:
+                        continue
+                    version = candidate.get("evaluator_version_id") or candidate.get("evaluator_design_hash")
+                    base = entry.get("fitness_e_base")
+                    if isinstance(base, (int, float)):
+                        generated = imo_generation.metrics(self, evaluator_version=version)
+                        evaluator_fitness[int(entry["outer"])] = base + self.generation_lambda_e * generated["generation"]["reward"]
             sn, report = select_and_restore(
                 self.output_dir, arch, self._roles_root(), self.ledger_writer,
                 self._outer_select_rng, tournament_k=self.tournament_k,
@@ -3951,6 +4026,25 @@ class GanLoop:
                 if isinstance(precision, (int, float)):
                     fe += self.challenge_lambda_precision * F.z_ref(
                         float(precision), ref_precision)
+            from gan.framework import imo_generation
+            if imo_generation.enabled(self):
+                version = sn.get("evaluator_version_id") or sn.get("evaluator_design_hash")
+                benchmark = sn.get("benchmark") or {}
+                not_worse = (benchmark.get("task_val_n_valid") == 2
+                    and benchmark.get("task_val_candidate_coverage") == 1.0
+                    and benchmark.get("task_val_parent_coverage") == 1.0
+                    and isinstance(benchmark.get("task_val_delta"), (int, float))
+                    and benchmark["task_val_delta"] >= 0)
+                candidate_id = benchmark.get("task_val_candidate_genid")
+                generated = imo_generation.metrics(self, evaluator_version=version,
+                    child_ids=[candidate_id] if candidate_id is not None else [],
+                    fixed_val_not_worse=not_worse)
+                sn["generated_challenges"] = generated
+                if isinstance(fe, (int, float)):
+                    fe += self.generation_lambda_e * generated["generation"]["reward"]
+                if isinstance(fp, (int, float)):
+                    fp += self.generation_lambda_p * generated["transfer"]["transfer_credit"]
+                update_supernode(self.output_dir, outer, sn, writer=self.ledger_writer)
             # An entry with no benchmark at all has NO comparable F_p: it would
             # never be pruned (_dominates returns False on None), would occupy a
             # per-cell capacity slot, and could win a tournament draw when its
@@ -4606,6 +4700,10 @@ class GanLoop:
                 if candidate_val is not None and parent_val is not None
                 and (not authored or candidate_val["coverage"] == parent_val["coverage"] == 1.0)
                 else None)
+            from gan.framework import imo_generation
+            if imo_generation.enabled(self):
+                benchmark["task_val_candidate_coverage"] = (candidate_val or {}).get("coverage")
+                benchmark["task_val_parent_coverage"] = (parent_val or {}).get("coverage")
             if authored:
                 benchmark["task_val_candidate_coverage"] = (candidate_val or {}).get("coverage")
                 benchmark["task_val_parent_coverage"] = (parent_val or {}).get("coverage")
@@ -4661,6 +4759,8 @@ class GanLoop:
         # resolves the OUTER-level file exactly once), otherwise session content
         # and stop records can land on different names. Signature probing keeps
         # legacy single-arg factories (tests, injected instances) working.
+        from gan.framework import imo_generation
+        imo_generation.close_author(self)
         if self.broker is not None:
             for role in ("planner", "evaluator"):
                 self.broker.clear_workspace(role)
@@ -5695,6 +5795,9 @@ class GanLoop:
                 self._parent_receipt = parent_receipt
                 self._parent_digest = (
                     None if cross_outer else parent_meta.get("feedback_digest"))
+                from gan.framework import imo_generation
+                if imo_generation.enabled(self) and str(parent.genid) != "initial":
+                    imo_generation.recover_pending(self, outer, [parent.genid])
                 parent_challenges = self._available_parent_challenges(parent)
                 parent_challenge_results = self._public_challenge_results(
                     [parent.genid])
@@ -5821,6 +5924,10 @@ class GanLoop:
                                 and self._accepts_kwarg(self.planner.plan, "proof_cases")):
                             plan_challenge_kwargs["proof_cases"] = self.task_runner.proof_challenge_cases(
                                 parent, parent_challenges)
+                            from gan.framework import imo_generation
+                            if imo_generation.enabled(self):
+                                plan_challenge_kwargs["proof_cases"] = imo_generation.public_cases(
+                                    self, plan_challenge_kwargs["proof_cases"])
                         plan_result = self.planner.plan(
                             parent_summary=self._parent_summary(parent),
                             parents=[self._parent_summary(p) for p in parents],
@@ -5888,8 +5995,9 @@ class GanLoop:
                             outer=outer, inner=inner)
                         self._save_checkpoint("inner", outer, inner)
                         continue
-                    task_challenge_kwargs["challenge_ids"] = [
-                        str(row.get("qid")) for row in parent_challenges]
+                    task_challenge_kwargs["challenge_ids"] = list(dict.fromkeys(
+                        str(q) for row in parent_challenges
+                        for q in (row.get("qid"), row.get("train_qid")) if q))
                 try:
                     child = self.task_runner(
                         plan=plan_result, parent=parent, genid=genid,
@@ -6085,6 +6193,8 @@ class GanLoop:
                         "challenge_allowed_qids": list(child.meta.get("sampled_ids") or []),
                         "challenge_max_k": self.challenge_max_k,
                     }
+                    if self._accepts_kwarg(self.evaluator.evaluate, "challenge_mode"):
+                        challenge_fields["challenge_mode"] = self.challenge_mode
                     if all(self._accepts_kwarg(self.evaluator.evaluate, key)
                            for key in challenge_fields):
                         challenge_eval_kwargs.update(challenge_fields)
@@ -6353,6 +6463,9 @@ class GanLoop:
                                     "anchor_parent_points": anc_parent})
                     break
 
+            from gan.framework import imo_generation
+            if imo_generation.enabled(self):
+                imo_generation.recover_pending(self, outer, outer_genids)
             # Active-version boundary: record, evaluate, and archive the
             # version that actually completed this outer's inner work before
             # self-improvement produces the next candidate.
@@ -6378,6 +6491,15 @@ class GanLoop:
             # The digests list is the experience stream; ``last_feedback`` is not
             # part of this payload.
             public_challenge_results = self._public_challenge_results(outer_genids)
+            from gan.framework import imo_generation
+            if imo_generation.enabled(self):
+                generated_stats = imo_generation.metrics(self,
+                    evaluator_version=self._frozen_role_version("evaluator"), child_ids=outer_genids)
+                # Content-free new-topic diagnostics are part of self-improvement.
+                public_challenge_results = public_challenge_results + [{
+                    "generated_quality": generated_stats["generation"],
+                    "hidden_transfer": generated_stats["transfer"]}]
+                imo_generation.close_author(self)
             recent_eval = {"digests": self._digests[-I_max:],
                            "challenge_results": public_challenge_results,
                            "toolset_report": getattr(self.evaluator, "assembly_report", None)}

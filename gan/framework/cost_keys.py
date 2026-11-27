@@ -86,6 +86,10 @@ _SPECS: Dict[str, Dict[str, Dict[str, Any]]] = {
         },
     },
     "evaluator": {
+        "author_token_budget": {
+            "type": "int", "min": 2_000, "max": 5_000_000, "default": 32768,
+            "consumer": "loop stamp Role.session_token_budget (author seat)",
+        },
         "evaluate_token_budget": {
             "type": "int", "min": 2_000, "max": 5_000_000, "default": None,
             "consumer": "loop stamp Role.session_token_budget (evaluate seat)",

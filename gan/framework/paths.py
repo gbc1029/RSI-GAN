@@ -263,6 +263,26 @@ def session_traj_file(output_dir: str, outer, genid: Optional[object], role: str
     return os.path.join(base, name)
 
 
+# -- generated mathematics --------------------------------------------------
+def generated_questions_dir(output_dir: str) -> str:
+    return os.path.join(ckpt_dir(output_dir), "generated_questions")
+
+def generated_question_index_path(output_dir: str) -> str:
+    return os.path.join(generated_questions_dir(output_dir), "index.json")
+
+def generated_question_path(output_dir: str, qid: str) -> str:
+    if not qid or os.path.basename(qid) != qid or ".." in qid:
+        raise ValueError("invalid generated question id")
+    return os.path.join(generated_questions_dir(output_dir), qid + ".json")
+
+def challenge_generations_dir(output_dir: str) -> str:
+    return os.path.join(ckpt_dir(output_dir), "challenge_generations")
+
+def challenge_generation_path(output_dir: str, request_id: str) -> str:
+    if not request_id or os.path.basename(request_id) != request_id or ".." in request_id:
+        raise ValueError("invalid generation request id")
+    return os.path.join(challenge_generations_dir(output_dir), request_id + ".json")
+
 # -- other ------------------------------------------------------------------
 def runs_dir(output_dir: str, genid: Optional[object] = None) -> str:
     base = os.path.join(output_dir, "runs")

@@ -423,7 +423,7 @@ def audit_single_question_hardcoding(
             "modification_scope": None}
 
 def _validate_proof_candidate(item: Mapping[str, Any], *, allowed_qids: Iterable[Any],
-                       seen_qids: Iterable[Any] = ()) -> Dict[str, str]:
+                       seen_qids: Iterable[Any] = ()) -> Dict[str, Any]:
     """Validate one blind candidate without mutating or revealing ledger state."""
     if not isinstance(item, Mapping):
         raise ChallengeError("each challenge must be an object")
@@ -437,6 +437,15 @@ def _validate_proof_candidate(item: Mapping[str, Any], *, allowed_qids: Iterable
         raise ChallengeError(f"challenge qid is not an allowed train qid: {row['qid']}")
     if row["qid"] in {str(qid) for qid in seen_qids}:
         raise ChallengeError(f"duplicate challenge qid: {row['qid']}")
+    if item.get("anchor") is not None:
+        from gan.framework.imo_author_contract import validate_anchor, ANCHOR_FIELDS
+        if not isinstance(item["anchor"], Mapping) or set(item["anchor"]) - set(ANCHOR_FIELDS):
+            raise ChallengeError("blind anchor must not contain framework identity fields")
+        try:
+            row["anchor"] = validate_anchor(item["anchor"])
+        except ValueError as exc:
+            raise ChallengeError(str(exc)) from exc
+        row["mode"] = "anchored_generation"
     return row
 
 def _lock_proof(
@@ -492,6 +501,12 @@ def _lock_proof(
             ADJUDICATION_FIELD: None,
         }
         ids.append(challenge_id)
+        if row.get("anchor") is not None:
+            import hashlib
+            record = records[challenge_id]
+            record["anchor"] = {**copy.deepcopy(row["anchor"]),
+                "anchor_id": hashlib.sha256(challenge_id.encode()).hexdigest()[:24],
+                "source_challenge_id": challenge_id, "source_qid": row["qid"]}
     locks[key] = {"payload": copy.deepcopy(payload), "challenge_ids": ids}
     return ids
 

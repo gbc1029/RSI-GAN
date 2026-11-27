@@ -113,7 +113,8 @@ class EvalContext:
         })
 
     def configure_challenges(self, *, domain: Optional[str], allowed_qids,
-                             max_k: int, blind_only: bool) -> None:
+                             max_k: int, blind_only: bool, mode: str = "qid_replay") -> None:
+        self._challenge_mode = str(mode)
         self._challenge_domain = str(domain or "")
         self._challenge_allowed_qids = frozenset(
             str(qid) for qid in (allowed_qids or []))
@@ -126,6 +127,7 @@ class EvalContext:
             "allowed_qids": getattr(self, "_challenge_allowed_qids", frozenset()),
             "max_k": getattr(self, "_challenge_max_k", 0),
             "blind_only": getattr(self, "_challenge_blind_only", False),
+            "mode": getattr(self, "_challenge_mode", "qid_replay"),
         }
 
 

@@ -222,6 +222,16 @@ domains:
       gpu: none
       read_only_assets: [domains/imo]
 
+  imo_generation:
+    score_key: coverage
+    question_timeout_s: 2400
+    harness_num_workers: 1
+    sandbox:
+      enabled: true
+      network: none
+      gpu: none
+      read_only_assets: []
+
   imo_proof_grading:
     score_key: overall_accuracy
     ensembled: false
