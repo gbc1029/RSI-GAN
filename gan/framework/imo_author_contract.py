@@ -21,7 +21,7 @@ def proof_audit_valid(verification):
     if not isinstance(verification, Mapping):
         return False
     checks = verification.get("proof_checks")
-    return (verification.get("valid") is True
+    return (verification.get("valid") is True and not verification.get("contract_errors")
             and isinstance(verification.get("provenance"), Mapping)
             and verification["provenance"].get("protocol") == AUDIT_PROTOCOL
             and isinstance(checks, Mapping) and set(checks) == set(PROOF_CHECKS)

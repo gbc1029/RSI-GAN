@@ -18,6 +18,9 @@ from gan.framework.imo_author_contract import (
 )
 
 CHECK_FIELDS = VERIFICATION_FIELDS
+# One source policy shared by request schema and returned-evidence validation.
+CHECK_SOURCES = {"statement": "P", "derivation": "R", "hypotheses": "PR",
+                 "boundary_cases": "PR", "completeness": "R", "grading": "C"}
 
 
 class ChallengeSpaceError(ValueError):
@@ -63,8 +66,12 @@ AUDIT_PROMPT = """You are a fixed mathematics proof reviewer. The ONLY object
 under review is candidate below, not any other problem. No source problem or
 source solution is supplied. Do not solve the problem independently. Check the
 submitted proof's actual deductions, not what its rubric asks a solver to prove.
-For every non-uncertain check cite numbered candidate lines: P=problem,
-R=reference_solution, C=grading_guidelines. Derivation and completeness must cite
+For EVERY check, including uncertain, cite at least one actual line: for a missing
+argument cite the supplied claim whose justification is missing. Cite ONLY the literal bracketed line identifiers
+actually present in the candidate: P=problem, R=reference_solution,
+C=grading_guidelines. Rubric item 3 is NOT C0003 unless a [C0003] line exists.
+When a whole rubric is on [C0001], cite C0001 and name item 3 in evidence text.
+Use individual allowed identifiers, never invented step numbers or ranges. Derivation and completeness must cite
 R lines, grading must cite C lines, statement must cite P lines. Explain the
 actual calculation or implication checked. Test small substitutions and parity
 when relevant. The statement is immutable: changing it inside the proof is a
@@ -72,7 +79,8 @@ rejection. Contradictory draft calculations or an incorrect formula rewarded by
 the rubric are invalid. If justification is missing, mark uncertain; do not
 invent a replacement proof. Set valid=true only if all proof checks are verified.
 findings lists defects only, never praise. Echo the supplied candidate_sha256.
-Return only the requested JSON.
+Evidence must explain a specific check or missing obligation in at least eight
+characters, not punctuation or an empty placeholder. Return only the requested JSON.
 INPUT:\n"""
 
 ALIGNMENT_PROMPT = """Review anchor alignment and structural distinction only.
@@ -101,14 +109,22 @@ def audit_request(candidate, anchor, source_case, *, peer=None):
     validate_anchor(anchor)
     _validate_source(source_case)
     source_reference(source_case)
-    check = object_schema({
+    # Physical source lines are the sole address space. Rubric item numbers
+    # and proof step numbers must never be interpreted as line identifiers.
+    allowed_refs = [f"{prefix}{index:04d}"
+                    for prefix, field in (("P", "problem"), ("R", "reference_solution"),
+                                          ("C", "grading_guidelines"))
+                    for index, line in enumerate(item[field].splitlines(), 1) if line.strip()]
+    checks = {key: object_schema({
         "status": {"type": "string", "enum": ["verified", "refuted", "uncertain"]},
-        "refs": {"type": "array", "items": {"type": "string", "minLength": 1}},
-        "evidence": {"type": "string", "minLength": 1},
-    })
+        "refs": {"type": "array", "minItems": 1,
+                 "items": {"type": "string", "enum": [ref for ref in allowed_refs
+                            if ref[0] in CHECK_SOURCES[key]]}},
+        "evidence": {"type": "string", "minLength": 8},
+    }) for key in PROOF_CHECKS}
     fmt = response_format(AUDIT_PROTOCOL, object_schema({
-        "candidate_sha256": {"type": "string"}, "valid": {"type": "boolean"},
-        "proof_checks": object_schema({key: copy.deepcopy(check) for key in PROOF_CHECKS}),
+        "candidate_sha256": {"type": "string", "enum": [_candidate_hash(item)]}, "valid": {"type": "boolean"},
+        "proof_checks": object_schema(checks),
         "findings": {"type": "array", "items": {"type": "string", "minLength": 1}},
         "evidence": {"type": "string", "minLength": 1},
     }))
@@ -130,29 +146,64 @@ def verify_problem(candidate, anchor, source_case, *, complete, peer=None):
             or not isinstance(audited["findings"], list)
             or not all(_text(x) for x in audited["findings"]) or not _text(audited["evidence"])):
         raise ChallengeSpaceError("invalid_candidate_proof_audit")
+    raw_audit = copy.deepcopy(audited)
     checks = audited["proof_checks"]
-    if not isinstance(checks, Mapping) or set(checks) != set(PROOF_CHECKS):
+    if not isinstance(checks, Mapping):
         raise ChallengeSpaceError("invalid_proof_checks")
+    contract_errors = []
+    for unexpected in set(checks) - set(PROOF_CHECKS):
+        contract_errors.append("unexpected_proof_check@" + str(unexpected))
     sources = {"P": item["problem"], "R": item["reference_solution"], "C": item["grading_guidelines"]}
-    for key, check in checks.items():
-        if (not isinstance(check, Mapping) or set(check) != {"status", "refs", "evidence"}
-                or check["status"] not in {"verified", "refuted", "uncertain"} or not _text(check["evidence"])
-                or not isinstance(check["refs"], list)):
-            raise ChallengeSpaceError("invalid_proof_check@" + key)
-        quotes, prefixes = [], set()
-        for ref in check["refs"]:
-            prefix = ref[0] if isinstance(ref, str) and ref else ""
-            if prefix not in sources:
-                raise ChallengeSpaceError("wrong_candidate_evidence_source@" + key)
-            quotes.extend(resolve_refs([ref], sources[prefix], prefix, key + ".refs"))
-            prefixes.add(prefix)
-        required = {"statement": "P", "derivation": "R", "completeness": "R", "grading": "C"}.get(key)
-        if check["status"] != "uncertain" and (not quotes or (required and required not in prefixes)):
-            raise ChallengeSpaceError("candidate_check_without_required_evidence@" + key)
+    normalized = {}
+    for key in PROOF_CHECKS:
+        raw_check = checks.get(key)
+        errors = []
+        check = copy.deepcopy(raw_check) if isinstance(raw_check, Mapping) else {}
+        if set(check) != {"status", "refs", "evidence"}:
+            errors.append("invalid_check_fields")
+        if not isinstance(check.get("status"), str) or check["status"] not in {"verified", "refuted", "uncertain"}:
+            errors.append("invalid_status")
+        evidence = check.get("evidence")
+        if (not isinstance(evidence, str) or len(evidence.strip()) < 8
+                or not any(char.isalnum() for char in evidence)):
+            errors.append("missing_substantive_evidence")
+        refs = check.get("refs")
+        quotes = []
+        if not isinstance(refs, list) or not refs:
+            errors.append("missing_refs")
+        else:
+            for ref in refs:
+                prefix = ref[0] if isinstance(ref, str) and ref else ""
+                if not prefix or prefix not in CHECK_SOURCES[key]:
+                    errors.append("wrong_candidate_evidence_source")
+                    continue
+                if re.fullmatch(r"[PRC][0-9]{4,}", ref) is None:
+                    errors.append("invalid_or_out_of_range_ref")
+                    continue
+                try:
+                    quotes.extend(resolve_refs([ref], sources[prefix], prefix, key + ".refs"))
+                except ValueError:
+                    errors.append("invalid_or_out_of_range_ref")
+        # Retain the model's exact labels and evidence. A bad check can never
+        # become verified by clipping/remapping refs or inventing an argument.
         check["quotes"] = quotes
-    if any(check["status"] != "verified" for check in checks.values()):
+        if errors:
+            check["contract_errors"] = list(dict.fromkeys(errors))
+            contract_errors.extend(error + "@" + key for error in check["contract_errors"])
+        normalized[key] = check
+    audited["proof_checks"] = normalized
+    audited["contract_errors"] = contract_errors
+    audited["contract_status"] = "invalid_evidence" if contract_errors else "complete"
+    if contract_errors:
+        audited["raw_audit"] = raw_audit
+        # A valid local refutation is still useful rejection evidence. Without
+        # one, preserve the distinction between an invalid audit and false math.
+        audited["valid"] = (False if any(check.get("status") == "refuted"
+                            and not check.get("contract_errors") for check in normalized.values()) else None)
+        audited["findings"].extend("audit_contract:" + error for error in contract_errors)
+    elif any(check["status"] != "verified" for check in normalized.values()):
         audited["valid"] = False
-    proof_ok = audited["valid"] and not audited["findings"]
+    proof_ok = audited["valid"] is True and not contract_errors and not audited["findings"]
     gates = dict.fromkeys(CHECK_FIELDS[1:], False)
     alignment_hash = None
     if proof_ok:
