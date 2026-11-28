@@ -300,7 +300,8 @@ def _validated_result(method: str, value: Any) -> Any:
                 slots.append(row["slot"])
         except ValueError as exc:
             raise RoleProcessError(str(exc)) from exc
-        if not slots or len(set(slots)) != len(slots):
+        if ((not slots and not (value["truncated"] or value["token_budget_exhausted"]))
+                or len(set(slots)) != len(slots)):
             raise RoleProcessError("author candidate slots must be non-empty and unique")
         for field in ("truncated", "token_budget_exhausted"):
             if type(value[field]) is not bool:
@@ -397,6 +398,9 @@ def _remote_exception(error: Dict[str, Any]) -> BaseException:
     message = error["message"]
     if not all(isinstance(v, str) for v in (module, name, message)):
         raise RoleProcessError("remote error fields must be strings")
+    if module == "gan.framework.imo_author_contract" and name == "AuthorConstructionError":
+        from gan.framework.imo_author_contract import AuthorConstructionError
+        return AuthorConstructionError(message)
     if module == "gan.framework.code_repo" and name == "RepoIntegrityError":
         from gan.framework.code_repo import RepoIntegrityError
         return RepoIntegrityError(message)

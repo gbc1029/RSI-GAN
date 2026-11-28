@@ -13,7 +13,7 @@ from typing import Mapping
 from domains.imo.challenge_contract import resolve_refs
 
 from gan.framework.imo_author_contract import (
-    AUDIT_PROTOCOL, PROOF_CHECKS, VERIFICATION_FIELDS, source_reference,
+    AUDIT_PROTOCOL, PROOF_CHECKS, VERIFICATION_FIELDS, source_reference, AuthorConstructionError,
     validate_anchor, validate_candidate, verification_passed,
 )
 
@@ -62,13 +62,22 @@ def _fingerprint(problem):
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
-AUDIT_PROMPT = """You are a fixed mathematics proof reviewer. The ONLY object
-under review is candidate below, not any other problem. No source problem or
-source solution is supplied. Do not solve the problem independently. Check the
-submitted proof's actual deductions, not what its rubric asks a solver to prove.
+AUDIT_PROMPT = """Review a newly authored problem, its proposed reference proof,
+and its proposed grading rubric for mathematical correctness. This is problem-bank
+quality review. The proof UNDER REVIEW is candidate.proof_under_review, numbered R.
+It is the author's reference_solution being audited, NOT a trusted answer key.
+There is NO separate student/task/candidate proof to look for. All deductions on
+R lines ARE the submitted proof's deductions; assess them directly. A missing
+additional proof field is not a defect when R lines are supplied. The rubric on
+C lines is also under review, not an external authoritative requirement.
+Do not solve the problem independently. Check the supplied R proof against the
+P statement and check the C rubric against that same R proof. A named standard
+theorem may be cited when its hypotheses hold; demand justification for a specific
+missing implication, not merely a second copy of the proof. Detect actual errors,
+unsupported steps, incomplete classifications and incorrect rubric claims.
 For EVERY check, including uncertain, cite at least one actual line: for a missing
 argument cite the supplied claim whose justification is missing. Cite ONLY the literal bracketed line identifiers
-actually present in the candidate: P=problem, R=reference_solution,
+actually present in the candidate: P=problem, R=proof_under_review,
 C=grading_guidelines. Rubric item 3 is NOT C0003 unless a [C0003] line exists.
 When a whole rubric is on [C0001], cite C0001 and name item 3 in evidence text.
 Use individual allowed identifiers, never invented step numbers or ranges. Derivation and completeness must cite
@@ -87,7 +96,9 @@ ALIGNMENT_PROMPT = """Review anchor alignment and structural distinction only.
 Candidate mathematics has already undergone a separate, source-free proof audit.
 The SOURCE is context, not the candidate being reviewed. Check that the source
 parent proof actually has the anchor defect and that the candidate instantiates
-that same semantic failure mechanism. Accept valid alternative methods. Changing
+that same semantic failure mechanism. Numerical formulas and proposed answers in
+the anchor are fallible diagnostic claims, not axioms: preserve the semantic
+obligation without requiring incorrect formulas. Accept valid alternative methods. Changing
 constants or renaming variables alone is not structural novelty. Check nontriviality
 and distinction from source and peer. Do not re-solve either problem. findings
 lists failed checks only. Echo candidate_sha256. Return the requested JSON.
@@ -130,7 +141,7 @@ def audit_request(candidate, anchor, source_case, *, peer=None):
     }))
     payload = {"candidate_sha256": _candidate_hash(item), "candidate": {
         "problem": _numbered(item["problem"], "P"),
-        "reference_solution": _numbered(item["reference_solution"], "R"),
+        "proof_under_review": _numbered(item["reference_solution"], "R"),
         "grading_guidelines": _numbered(item["grading_guidelines"], "C")}}
     return AUDIT_PROMPT + json.dumps(payload, ensure_ascii=False, sort_keys=True), fmt
 
@@ -259,10 +270,20 @@ def materialize_pair(anchor, source_case, *, author, complete, request_id):
         pending = [slot for slot in ("train", "eval") if slot not in admitted]
         if revision:
             allocated += len(pending)
-        reply = parse_object(author(anchor=copy.deepcopy(anchor), source_case=copy.deepcopy(source_case),
-                                    request_id=request_id, feedback=feedback))
+        author_failure = None
+        try:
+            reply = parse_object(author(anchor=copy.deepcopy(anchor), source_case=copy.deepcopy(source_case),
+                                        request_id=request_id, feedback=feedback))
+        except AuthorConstructionError as exc:
+            # A bad construction consumes this attempt; transport failures still propagate.
+            author_failure = str(exc)
+            reply = {"candidates": []}
         if set(reply) - {"candidates", "truncated", "token_budget_exhausted"}:
             raise ChallengeSpaceError("invalid_author_result")
+        if reply.get("token_budget_exhausted"):
+            author_failure = "author_token_budget_exhausted"
+        elif reply.get("truncated"):
+            author_failure = "author_output_truncated"
         candidates = [] if reply.get("truncated") or reply.get("token_budget_exhausted") else reply.get("candidates")
         if not isinstance(candidates, list):
             candidates = []
@@ -281,8 +302,8 @@ def materialize_pair(anchor, source_case, *, author, complete, request_id):
             try:
                 item = validate_candidate(raw)
             except ValueError as exc:
-                attempt["reason"] = str(exc)
-                feedback.append({"slot": slot, "findings": [str(exc)]})
+                attempt["reason"] = author_failure or str(exc)
+                feedback.append({"slot": slot, "findings": [attempt["reason"]]})
             else:
                 peer_slot = "eval" if slot == "train" else "train"
                 peer = admitted.get(peer_slot) or by_slot.get(peer_slot)

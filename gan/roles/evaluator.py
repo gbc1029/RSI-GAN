@@ -392,11 +392,9 @@ class Evaluator(Role):
                          request_id: str, feedback: Optional[List[dict]] = None) -> dict:
         """Generate a fresh problem pair in a separate, read-only evaluator seat."""
         from gan.framework import paths
-        from gan.framework.imo_author_contract import (
-            author_instruction, author_response_format, validate_candidates,
-        )
-        instruction, slots = author_instruction(anchor, source_case,
-            request_id=request_id, feedback=feedback)
+        from gan.framework.imo_author_contract import author_instruction, run_author_pipeline
+        # Validate the private source before entering the model/seat.
+        author_instruction(anchor, source_case, request_id=request_id, feedback=feedback)
         request_key = hashlib.sha256(request_id.encode("utf-8")).hexdigest()[:20]
         trajectory = paths.session_traj_file(
             self.output_dir, self.traj_outer if self.traj_outer is not None else self.outer,
@@ -405,26 +403,48 @@ class Evaluator(Role):
             broker, "evaluator", self.access_key(request_id), trajectory_genids=[],
             seat="author", session_cm_mode=getattr(self, "session_cm_mode", None))
             if broker is not None else None)
-        try:
+        budget = getattr(self, "session_token_budget", None) or 32768
+        used, stopped = 0, {"truncated": False, "token_budget_exhausted": False}
+
+        class AuthorStopped(Exception):
+            pass
+
+        def complete(*, stage, prompt, response_format):
+            nonlocal used
+            remaining = budget - used
+            if remaining <= 0:
+                stopped["token_budget_exhausted"] = True
+                raise AuthorStopped
             history = self.run(
-                instruction, msg_history=[], tools_available=[], max_tool_calls=0,
-                trajectory_file=trajectory, single_turn=True,
-                response_format=author_response_format(slots), max_output_tokens=32768,
+                prompt, msg_history=[], tools_available=[], max_tool_calls=0,
+                trajectory_file=trajectory, single_turn=True, token_budget=remaining,
+                response_format=response_format, max_output_tokens=min(32768, remaining),
                 retry_transient=False,
             )
+            info = getattr(self, "last_run_info", {}) or {}
+            tokens = info.get("total_tokens")
+            if not isinstance(tokens, int) or tokens <= 0:
+                raise RuntimeError("author token usage unavailable; cannot meter another stage")
+            used += tokens
+            stopped["truncated"] |= bool(info.get("truncated") or info.get("finish_reason") == "length")
+            stopped["token_budget_exhausted"] |= bool(info.get("token_budget_exhausted") or used >= budget)
+            if any(stopped.values()):
+                raise AuthorStopped
+            return next((row.get("content", "") for row in reversed(history)
+                         if row.get("role") == "assistant"), "")
+
+        try:
+            try:
+                candidates = run_author_pipeline(anchor, source_case, request_id=request_id,
+                                                 feedback=feedback, complete=complete)
+            except AuthorStopped:
+                candidates = []
         finally:
+            self.last_run_info = {**(getattr(self, "last_run_info", {}) or {}),
+                                  **stopped, "total_tokens": used or None}
             if tok_access is not None:
                 reset_access_context(tok_access)
-        raw = next((row.get("content", "") for row in reversed(history)
-                    if row.get("role") == "assistant"), "")
-        result = json.loads(raw)
-        if not isinstance(result, dict) or set(result) != {"candidates"}:
-            raise ValueError("author response must contain only candidates")
-        candidates = validate_candidates(result["candidates"], slots)
-        info = getattr(self, "last_run_info", {}) or {}
-        return {"candidates": candidates,
-                "truncated": bool(info.get("truncated") or info.get("finish_reason") == "length"),
-                "token_budget_exhausted": bool(info.get("token_budget_exhausted"))}
+        return {"candidates": candidates, **stopped}
 
     def self_improve(self, recent: Optional[Dict[str, Any]] = None, broker: Any = None,
                      max_tool_calls: int = 30, trajectory_genids: Optional[List[Any]] = None,

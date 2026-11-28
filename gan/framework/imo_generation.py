@@ -8,7 +8,7 @@ import os
 
 from gan.framework import challenge_ledger as ledger, paths
 from gan.framework.ledger import guard_writer
-from gan.framework.imo_author_contract import AUDIT_PROTOCOL
+from gan.framework.imo_author_contract import AUDIT_PROTOCOL, AUTHOR_PROTOCOL
 
 
 def enabled(loop):
@@ -147,12 +147,13 @@ def materialize_node(loop, node, challenge_ids, outer):
         def author_call(*, anchor, source_case, request_id, feedback=None):
             nonlocal revision
             cache = os.path.join(paths.challenge_generations_dir(loop.output_dir),
-                                 request_id + f"-{AUDIT_PROTOCOL}-author-{revision}.json")
+                                 request_id + f"-{AUDIT_PROTOCOL}-{AUTHOR_PROTOCOL}-author-{revision}.json")
             revision += 1
             from gan.framework import models
             request_hash = hashlib.sha256(json.dumps({
                 "anchor": anchor, "source_case": source_case, "request_id": request_id,
-                "feedback": feedback, "producer_version": row["producer_evaluator_version"],
+                "feedback": feedback, "author_protocol": AUTHOR_PROTOCOL,
+                "producer_version": row["producer_evaluator_version"],
                 "model": models.resolve_entry("gan.evaluator")}, ensure_ascii=False,
                 sort_keys=True).encode()).hexdigest()
             if os.path.isfile(cache):
@@ -163,7 +164,7 @@ def materialize_node(loop, node, challenge_ids, outer):
                 return saved["response"]
             if str(loop._frozen_role_version("evaluator")) != str(row["producer_evaluator_version"]):
                 raise ledger.ChallengeError("pending author requires its frozen producer evaluator version")
-            author_request_id = request_id + f"-{AUDIT_PROTOCOL}-r{revision - 1}"
+            author_request_id = request_id + f"-{AUDIT_PROTOCOL}-{AUTHOR_PROTOCOL}-r{revision - 1}"
             session_id = hashlib.sha256(author_request_id.encode()).hexdigest()[:20]
             keys, clamps = loop._effective_cost_keys("evaluator", {"author_token_budget": 32768})
             author.session_token_budget = keys.get("author_token_budget")
@@ -200,6 +201,7 @@ def materialize_node(loop, node, challenge_ids, outer):
                     "verifier_model": models.resolve_entry("domains.imo_problem_verification"),
                     "probe_judge_model": models.resolve_entry("domains.imo_probe_adjudication"),
                     "verification_protocol": AUDIT_PROTOCOL,
+                    "author_protocol": AUTHOR_PROTOCOL,
                     "probe_protocol": "imo_generated_probe_v1",
                     "source_input_sha256": hashlib.sha256(json.dumps(
                         {"anchor": row["anchor"], "case": case}, ensure_ascii=False,
