@@ -3,7 +3,8 @@
 > **状态**：~~待确认，未开工~~（2026-11-19 立项口径）→ **§12–§17、§19–§21 已实现并验收**
 > （2026-11-19 → 2026-11-23：阶段 1 八次真实跑 PASS；出题指标接入；13 个机械判定器；
 > issue↔challenge 软绑定；P2 出清守卫；P1-B 投影 + `process.step-exhaustion`）。
-> §18 为缺号（编号跳过，无删节）。§22 为自 `AGENTS.md` 迁入的 balrog harness 契约备忘。
+> §18 为缺号（编号跳过，无删节）。§22 为自 `AGENTS.md` 迁入的 balrog harness 契约备忘；
+> 最新增量见 §23：Balrog challenge 保障对齐（2026-11-24，IMO 出题暂缓）。
 > **上游参考**：`origin/challenge_design` 分支的 IMO challenge 实现（只读借鉴，**本分支不合并**）
 > **前置成果**：`docs/20_L1行为事实与死局判据改造.md`（阶段 1–4 已完成：循环退化、无进展分型、
 > 动作类别占比、`process.dead-end` 机械判据）
@@ -1205,3 +1206,11 @@ balrog 12 套 + 框架 9 套 + `compileall` 全绿。`test_challenge_flow.py` �
 - 本地驱动脚本（不入库）：`run_full_arm.sh`（`<messages> <out_dir> [seed_from_dir]`，
   拒绝钉死步数）、`run_full_ab_chain.sh`（A/B 对比链）；`check_history_delivery.py`、
   `verify_episode_history.py`（30 checks）。
+## 23. Balrog challenge 保障对齐（2026-11-24）
+
+- **准入**：旧诊断实例与新 train/eval 题对使用同一可解性和难度档校验；修复条件冻结为机械判据的规范义务，原提案另存；排除旧布局及固定题集 seed。题对生成成功后再原子落账，失败不留可消费空锁；issue 仍软绑定，带代号的错误引用拒收。
+- **消费与门禁**：实际 episode plan 含唯一 train 实例才消费。未调度则释放预留；中断、缺证据、重复 ID 和非法 progression 不授修复信用。task 运行前检查旧题、train、eval 标识及受保护答案字段，命中则拒绝修改；逐条响应、有限补录和实际修改分开审计，补录仅开放 respond_challenge。
+- **机械裁决**：保留两个缺陷类及进度不降约束；记录 checker 摘要、父子证据摘要、实例身份和进度变化。缺旧题难度证据的历史记录保守判未知；已结算结果不重写。机械可判性不等于修改具备语义可迁移性，未命中硬编码扫描不再自动标成 transferable_strategy。
+- **验证对象**：固定集父子比较与隐藏题使用同一实际候选。固定集保持原评测题目；隐藏题仅取该候选实际消费的挑战，不扫描历史挑战。使用持久化代码及配置，结束恢复主线；多题同族时补齐各族固定槽位，避免随机填充。缺失、aborted 或执行失败的隐藏结果保留未知。
+- **信用**：evaluator 仍只使用原 claim-accuracy blend。planner gate 复用现有开关（默认关闭），按 progression 口径读取候选挑战；正向信用要求同候选的固定集父子完整覆盖并改善，partial 均分保留但不足以证明改善。隐藏结果单列，不覆盖训练裁决或重复奖励。启动预算和成本归因覆盖 taskval/cval。
+- **范围**：Balrog 仍采用旧实例对新实例的同族验收，不能视为同题因果配对或全面语义可信证明。IMO 模型、v3 协议和原题流程保持；IMO 出题和 planner 指导探索另议。

@@ -162,6 +162,8 @@ class Evaluator(Role):
         benchmark_score: Optional[float] = None,
         carried_over: Optional[List[Dict[str, Any]]] = None,
         issue_glossary: str = "",
+        challenge_enabled: bool = False,
+        challenge_max_k: int = 5,
     ) -> str:
         parts = [
             "Evaluate the task agent this round.",
@@ -313,7 +315,21 @@ class Evaluator(Role):
                 "\n## Feedback digest on YOUR previous issues (text; no scores)\n"
                 f"{parent_feedback.get('digest')}"
             )
+        # One rendering only: the base's inline issue blocks were replaced by
+        # _issue_board (docs/20 §6 three-set J/C/R model). Keep that helper and
+        # graft the remote challenge block after it -- no duplicate judge_fix
+        # instructions, no carried-over block outside the phase-aware helper.
         parts.extend(self._issue_board("blind", parent_feedback, carried_over, None))
+        if challenge_enabled and blind_enabled:
+            parts.append(
+                "\n## BLIND CHALLENGE PHASE\n"
+                "For each real, falsifiable proof defect worth testing, you may call "
+                f"`submit_challenge` at most {int(challenge_max_k)} times. Bind each "
+                "challenge to a train qid and provide a short evidence pointer plus "
+                "a concrete repair criterion. Do this before the benchmark score is "
+                "revealed. Do not include scores, val/test information, reference "
+                "solutions, or grading guidelines."
+            )
         if parent_feedback and parent_feedback.get("diff_summary") is not None:
             # The block is scoped to the parent round explicitly --
             # the ops list LAGS one round by design, per the ledger decision,
@@ -397,6 +413,10 @@ class Evaluator(Role):
         issue_glossary: str = "",
         issue_domain: Optional[str] = None,
         issue_contract: Optional[Dict[str, Any]] = None,
+        challenge_enabled: bool = False,
+        challenge_domain: Optional[str] = None,
+        challenge_allowed_qids: Optional[List[Any]] = None,
+        challenge_max_k: int = 5,
     ) -> EvalContext:
         """Two-phase evaluation: blind first, then reveal benchmark (if provided).
 
@@ -439,6 +459,14 @@ class Evaluator(Role):
         # as the flags above. Absent = unclassified = fail-open (no narrowing).
         ctx.issue_domain = issue_domain
         ctx.issue_contract = issue_contract if isinstance(issue_contract, dict) else None
+        # Challenge projection (IMO qid-bound): distinct instance-private
+        # config read by submit_challenge via ctx.challenge_config().
+        ctx.configure_challenges(
+            domain=challenge_domain,
+            allowed_qids=challenge_allowed_qids,
+            max_k=challenge_max_k,
+            blind_only=bool(challenge_enabled and blind_enabled),
+        )
         tb_exhausted_any = False
         truncated_any = False
 
@@ -465,7 +493,9 @@ class Evaluator(Role):
                                                     cost_statement=cost_statement,
                                                     benchmark_score=(benchmark_score if not blind_enabled else None),
                                                     carried_over=carried_over,
-                                                    issue_glossary=issue_glossary),
+                                                    issue_glossary=issue_glossary,
+                                                    challenge_enabled=challenge_enabled,
+                                                    challenge_max_k=challenge_max_k),
                             max_tool_calls=blind_cap,
                             tool_repeat_limit=tool_repeat_limit,
                             trajectory_file=self.session_trajectory(node_id))
@@ -525,6 +555,7 @@ class Evaluator(Role):
         from gan.framework.trajectory import outer_session_index
         digests = (recent or {}).get("digests") or []
         digest_text = "\n\n".join(str(d)[:2000] for d in digests[-3:]) or "(no digests yet)"
+        challenge_results = list((recent or {}).get("challenge_results") or [])
         # seat="self_improve": the self seat writes OUTER-level files, so the
         # prompt must list ITS OWN sessions (not the plan/evaluate ones).
         sessions = outer_session_index(self.output_dir,
@@ -571,6 +602,11 @@ class Evaluator(Role):
             + ((f"\n{cost_stmt}\n") if cost_stmt else "")
             + ((f"\n## Recent costs (per-session, framework-measured; your own sessions)\n"
                 f"{costs_json}\n") if costs_json else "")
+            + (("\n## Framework-adjudicated challenge outcomes\n"
+                "Use these public states to improve challenge precision and difficulty; "
+                "they contain no private reference or val evidence.\n"
+                f"{json.dumps(challenge_results, ensure_ascii=False)[:4000]}\n")
+               if challenge_results else "")
             + ((f"\n## Your context-manager assembly (framework-measured; fix it with "
                 f"`request_source_access` + `edit_source`)\n"
                 f"{cm_json}\n") if cm_json else "")

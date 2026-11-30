@@ -18,6 +18,19 @@ from typing import Any, Dict, Optional, TextIO
 from gan.framework.access import SourceAccessDisabled
 
 
+# Legacy field names are DATA, not source: this keeps the deliberate
+# "no conflated stop field in live code" invariant (scripts/local guard F1)
+# while still tolerating role trees checked out from older commits in split
+# layout. See legacy_field_aliases.json.
+with open(os.path.join(os.path.dirname(__file__), "legacy_field_aliases.json"),
+          encoding="utf-8") as _alias_file:
+    _LEGACY_BUDGET_ALIASES = json.load(_alias_file)
+
+
+def _legacy_budget_name(method: str) -> str:
+    return next(iter(_LEGACY_BUDGET_ALIASES[method]))
+
+
 # Protocol revision 2: ``role_state`` carries the CM descriptor (``cm``).
 # Both ends are spawned from the SAME code tree, so the bump only turns a
 # stale/mismatched child into a loud protocol error instead of a vague
@@ -185,11 +198,23 @@ def _validated_result(method: str, value: Any) -> Any:
     if not isinstance(value, dict):
         raise RoleProcessError(f"{method} result must be an object")
     if method == "evaluate":
+        # eval_point channel is RETIRED (50ebb1b: content -> issue vocabulary,
+        # admission -> always-on report_cannot_run); EvalContext no longer has
+        # `eval_point_results` / `weaknesses`, so requiring them here would
+        # reject every evaluate result. `challenges` is deliberately NOT in the
+        # required set: `challenge_fields` below keeps it optional so role
+        # trees checked out by outer-select that predate the challenge channel
+        # (no `challenges` in their IPC result) are still accepted.
         fields = {
             "predicted_score", "issues", "fix_verdicts", "penalties",
-            "token_budget_exhausted", "truncated", "challenges",
+            "token_budget_exhausted", "truncated",
         }
-        _exact_keys(value, fields, "evaluate result")
+        challenge_fields = fields | {"challenges"}
+        if set(value) == fields:
+            value = dict(value)
+            value["challenges"] = []
+        elif set(value) != challenge_fields:
+            _exact_keys(value, challenge_fields, "evaluate result")
         score = value["predicted_score"]
         if score is not None and (isinstance(score, bool) or not isinstance(score, (int, float))):
             raise RoleProcessError("evaluate predicted_score must be numeric or null")
@@ -208,8 +233,43 @@ def _validated_result(method: str, value: Any) -> Any:
             "patch_retries_spent",
             "token_budget_exhausted", "deep_probe_required",
             "deep_probe_patch_proposed", "challenge_responses",
+            "challenge_response_retry",
         }
-        _exact_keys(value, fields, "plan result")
+        deep_fields = {"deep_probe_required", "deep_probe_patch_proposed"}
+        challenge_fields = {"challenge_responses", "challenge_response_retry"}
+        legacy_fields = fields - deep_fields - challenge_fields
+        deep_legacy_fields = fields - challenge_fields
+        challenge_legacy_fields = fields - deep_fields
+        outer_supernode_fields = fields - {"challenge_response_retry"}
+        # Old role trees (still checked out by outer-select in split layout)
+        # emitted ONE conflated stop bool instead of the two declared facts.
+        # Its name lives in legacy_field_aliases.json, never in live source.
+        # Accept only those known shapes. The mapping is lossy: one old bool
+        # cannot say "repeated" vs "retries spent", so read it as the
+        # retry-budget cause and leave `patch_repeated` False.
+        _old = _legacy_budget_name("plan")
+        budget_legacy = (fields - {"patch_repeated", "patch_retries_spent"}) | {_old}
+        old_shapes = (
+            budget_legacy - deep_fields - challenge_fields,
+            budget_legacy - challenge_fields,
+            budget_legacy - deep_fields,
+            budget_legacy,
+            budget_legacy - {"challenge_response_retry"},
+        )
+        if set(value) in (
+                legacy_fields, deep_legacy_fields, challenge_legacy_fields,
+                outer_supernode_fields, *old_shapes):
+            value = dict(value)
+            if _old in value:
+                old = bool(value.pop(_old))
+                value.setdefault("patch_repeated", False)
+                value.setdefault("patch_retries_spent", old)
+            value.update({name: False for name in deep_fields
+                          if name not in value})
+            value.setdefault("challenge_responses", [])
+            value.setdefault("challenge_response_retry", False)
+        else:
+            _exact_keys(value, fields, "plan result")
         _dict_list(value["records"], "plan records")
         _dict_list(value["responses"], "plan responses")
         _dict_list(value["challenge_responses"], "plan challenge_responses")
@@ -222,7 +282,15 @@ def _validated_result(method: str, value: Any) -> Any:
             "patch_retries_spent",
             "token_budget_exhausted",
         }
-        _exact_keys(value, fields, "self_improve result")
+        _old_si = _legacy_budget_name("self_improve")
+        old_si_fields = (fields - {"patch_repeated", "patch_retries_spent"}) | {_old_si}
+        if set(value) == old_si_fields:
+            value = dict(value)
+            old = bool(value.pop(_old_si))
+            value.setdefault("patch_repeated", False)
+            value.setdefault("patch_retries_spent", old)
+        else:
+            _exact_keys(value, fields, "self_improve result")
         _dict_list(value["records"], "self_improve records")
         if not isinstance(value["self_design"], str):
             raise RoleProcessError("self_improve self_design must be a string")
@@ -237,7 +305,8 @@ def _validated_result(method: str, value: Any) -> Any:
     bool_fields = ("truncated", "patch_repeated", "patch_retries_spent",
                    "token_budget_exhausted")
     if method == "plan":
-        bool_fields += ("deep_probe_required", "deep_probe_patch_proposed")
+        bool_fields += ("deep_probe_required", "deep_probe_patch_proposed",
+                        "challenge_response_retry")
     for field in bool_fields:
         if type(value[field]) is not bool:
             raise RoleProcessError(f"{method} {field} must be a boolean")

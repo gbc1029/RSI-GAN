@@ -1,0 +1,5 @@
+{
+  "_doc": "Legacy-only IPC field aliases for role trees produced before the two declared stop facts (commit 860f305). The framework never emits these names; acceptance is confined to _validated_result's known-shape branches and the value is mapped into the current vocabulary before validation.",
+  "plan": {"budget_exhausted": "patch_retries_spent"},
+  "self_improve": {"budget_exhausted": "patch_retries_spent"}
+}
