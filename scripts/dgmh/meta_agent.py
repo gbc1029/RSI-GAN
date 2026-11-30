@@ -12,7 +12,7 @@ from agent.base_agent import AgentSystem
 from agent.llm_withtools import chat_with_agent
 
 class MetaAgent(AgentSystem):
-    def forward(self, repo_path, eval_path, iterations_left=None):
+    def forward(self, repo_path, eval_path, iterations_left=None, reasoning_effort=None):
         """
         A meta agent that recursively self-improves.
 
@@ -23,4 +23,4 @@ class MetaAgent(AgentSystem):
         """
         instruction = f"Modify any part of the codebase at `{repo_path}`."
 
-        new_msg_history = chat_with_agent(instruction, model=self.model, msg_history=[], logging=self.log, tools_available='all')
+        new_msg_history = chat_with_agent(instruction, model=self.model, msg_history=[], logging=self.log, tools_available='all', reasoning_effort=reasoning_effort)
