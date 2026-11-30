@@ -8,6 +8,7 @@ from gan.framework.access import reset_access_context, set_access_context
 from gan.design import load_seed
 from gan.framework.context import EvalContext, reset_eval_context, set_eval_context
 from gan.framework.receipt import render_receipt
+from gan.framework.challenge_feedback import render as render_challenge_feedback
 from gan.roles.base_role import Role
 
 # Blind-phase retry budget (docs/17 §16): ONE bounded retry when the blind
@@ -419,6 +420,7 @@ class Evaluator(Role):
                 "they contain no private reference or val evidence.\n"
                 f"{json.dumps(challenge_results, ensure_ascii=False)[:4000]}\n")
                if challenge_results else "")
+            + render_challenge_feedback((recent or {}).get("challenge_val_feedback") or {})
             + ((f"\n## Your context-manager assembly (framework-measured; fix it with "
                 f"`request_source_access` + `edit_source`)\n"
                 f"{cm_json}\n") if cm_json else "")

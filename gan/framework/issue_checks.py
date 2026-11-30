@@ -41,6 +41,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional, Tuple
 
+#: The blind-projection versions whose `predicted_score` may be pooled into a
+#: calibration estimate. Single source is `gan.framework.trajectory` (the module
+#: that owns the projection); this module only reads the epoch, so the checkers
+#: stay pure functions of the node facts.
+from gan.framework.trajectory import BLIND_VIEW_COMPARABLE
+
 STATE_PRESENT = "present"
 STATE_ABSENT = "absent"
 STATE_UNKNOWN = "unknown"
@@ -172,6 +178,10 @@ def generation_facts(node: Any) -> Dict[str, Any]:
         # the realized value, so the pair is {prediction, outcome} -- the only
         # facts `calibration.*` needs.
         "predicted_score": meta.get("predicted_score"),
+        # Which blind projection produced that prediction (trajectory module owns
+        # the vocabulary). Absent on nodes that predate the stamp, which is
+        # exactly the set whose predictions may have seen the score.
+        "blind_view_version": meta.get("blind_view_version"),
         # Grant health of the generation's outer (stamped by the loop from the
         # broker's audit): True = at least one granted path was NOT readable in
         # the workspace, False = every grant verified readable, None = no grant
@@ -485,12 +495,29 @@ def _calibration(facts: Dict[str, Any], p: Dict[str, float], *,
     tol = float(p.get("calibration_tol", DEFAULT_PARAMS["calibration_tol"]))
     diff = float(score) - float(pred)
     present = (diff > tol) if direction == "under" else ((-diff) > tol)
+    # COMPARABILITY of the underlying prediction (2026-11-24). The threshold is
+    # only meaningful against a prediction made WITHOUT the answer, and the
+    # 2026-11-24 leak made that false for every prediction made under blind-view
+    # version <= 1. The label is added to the EVIDENCE and never to `present`:
+    # a settled verdict is labelled, not rewritten (re-deriving it would change
+    # the meaning of history that already happened).
+    version = facts.get("blind_view_version")
+    versioned = isinstance(version, int) and not isinstance(version, bool)
+    basis = (f"blind_view_v{version}" if versioned
+             else "unversioned")
+    comparable = (versioned
+                  and version in BLIND_VIEW_COMPARABLE)
+    if not comparable:
+        return _unknown(
+            f"calibration pair is non-comparable ({basis}); blind prediction may "
+            "have observed the realized score")
     return _flag(
         present,
         {"predicted": float(pred), "actual": float(score),
-         "diff": diff, "tol": tol},
+         "diff": diff, "tol": tol, "basis": basis, "comparable": comparable},
         f"predicted {float(pred):.3f} vs actual {float(score):.3f} "
-        f"(diff {diff:+.3f}, tol {tol:.2f})",
+        f"(diff {diff:+.3f}, tol {tol:.2f}"
+        + ("" if comparable else f", NON-COMPARABLE: {basis}") + ")",
     )
 
 

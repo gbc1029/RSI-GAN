@@ -181,12 +181,31 @@ def check_file_report(path: str, relpath: str = "") -> dict:
 
 
 def validate_files(code_root: str, rel_files) -> List[str]:
-    """Check changed Python files, returning ``path: issue`` strings."""
+    """Check changed Python files, returning ``path: issue`` strings.
+
+    A changed path that no longer EXISTS under ``code_root`` is a file the patch
+    just DELETED. Absence is the patch's own effect, not an unreadable artifact:
+    there is no source left to police, and the deletion itself is judged by the
+    registry gate (``code_repo._registry_worsened``), which is the component that
+    knows a removal must also drop its entry. Reading it anyway turned every
+    sanctioned deep delete into ``unreadable: [Errno 2]`` -> "unsafe capability"
+    -> a DETERMINISTIC refusal, so the retry loop replayed the same wall and the
+    session's edits were dropped as ``deep_edit_dropped{phase: exhausted}``
+    (measured 2026-11-28, run `a0_full_1128a` gen_3: 13 x unregister_component,
+    refusal named ``gan/components/task/skills/bash.py`` while that file was
+    still present in the committed tree -- i.e. the patch had deleted it).
+
+    A path that EXISTS but cannot be READ still refuses through ``check_file`` --
+    that case is a real unreadable agent artifact, not a deletion.
+    """
     out: List[str] = []
     for rel in rel_files:
         rel = str(rel).replace("\\", "/")
         if not rel.endswith(".py"):
             continue
-        issues = check_file(os.path.join(code_root, rel), rel)
+        full = os.path.join(code_root, rel)
+        if not os.path.exists(full):
+            continue
+        issues = check_file(full, rel)
         out.extend(f"{rel}: {issue}" for issue in issues)
     return out

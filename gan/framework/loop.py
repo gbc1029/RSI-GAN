@@ -481,6 +481,10 @@ class GanLoop:
         self.evaluate_max_tool_calls = int(cfg.get("loop.evaluate_max_tool_calls", 30))
         self.tool_repeat_limit = int(cfg.get("loop.tool_repeat_limit", 3))
         self.patch_retry_k = int(cfg.get("loop.patch_retry_k", 2))
+        # EXTRA attempts for a role session that died on a TRANSIENT upstream
+        # failure (the retried session keeps the SAME genid, so no generation is
+        # burnt). 0 = the pre-2026-11-27 behaviour.
+        self.planner_retry_k = max(0, int(cfg.get("loop.planner_retry_k", 1)))
         # C batch: per-CALL tool budget stamped onto every refreshed role
         # instance (dispatch-level net lives in agent.llm_withtools; roles pass
         # the instance attribute through Role.run).
@@ -1242,10 +1246,24 @@ class GanLoop:
     def _record_session_cost(self, role: str, seat: str, outer: Any,
                              genid: Any = None,
                              cm_session: Any = None,
-                             cm_summary: Optional[Dict[str, Any]] = None
-                             ) -> Optional[Dict[str, Any]]:
+                             cm_summary: Optional[Dict[str, Any]] = None,
+                             failed: bool = False,
+                             error: Optional[BaseException] = None
+                a             ) -> Optional[Dict[str, Any]]:
         """Settled-session cost record (A5): append to
         ``logs/cost_sessions.jsonl`` + a ``cost_session`` event.
+
+        Records SUCCESS and FAILURE. Failure used to be dropped ("cost record
+        stays success-only"), which made a burnt session invisible: measured
+        2026-11-26, gen 2 of ``challenge_verify_1126b`` spent ~34 minutes in a
+        planner session that died on `planner_failed`, and no cost record, no
+        ``cost_session`` event and no ``runs/2/cost.json`` mentioned it -- the
+        money simply vanished from every report. A failed session's tokens are
+        REAL spend (the proxy already metered them), and the trajectory file
+        written before the crash carries them, so ``failed=True`` records the
+        same numbers with ``status: "failed"`` + ``error``. When the file is
+        missing the record still lands, with explicit ABSENCE (no token keys)
+        instead of a silent zero -- "unknown" and "no session" stay distinct.
 
         Audit-only: a ledger failure is surfaced via ``soft_fail`` and never
         fails the generation. genid-keyed seats (plan/evaluate) read the
@@ -1270,7 +1288,18 @@ class GanLoop:
                 recs = cost_ledger.self_session_costs(self.output_dir, outer, role)
                 rec = recs[0] if recs else None
             if rec is None:
-                return None
+                if not failed:
+                    return None
+                # No trajectory at all: record the FAILURE with explicit absence.
+                # Deliberately no zero token keys -- absence must not read as
+                # "spent nothing" (the same rule behaviour facts follow).
+                rec = {"role": role, "seat": seat, "outer": outer,
+                       "genid": (str(genid) if genid is not None else None),
+                       "attempt": None, "source": "no_trajectory",
+                       "ts": time.time()}
+            if failed:
+                rec["status"] = "failed"
+                rec["error"] = f"{type(error).__name__}: {error}"[:300] if error else "unknown"
             # The summary arrives EITHER as a live session object (in-process)
             # OR as the dict a cross-process seat published on the event
             # channel -- one shape, two transports (``cm_wiring.summary_of``).
@@ -1319,7 +1348,7 @@ class GanLoop:
                                 "llm_calls", "tool_calls", "tool_outputs", "prompt_tokens",
                                 "completion_tokens", "reasoning_tokens", "total_tokens",
                                 "wallclock_s", "llm_calls_failed", "llm_retry_total",
-                                "llm_time_s")}})
+                                "llm_time_s", "status", "error")}})
             return rec
         except Exception as e:  # noqa: BLE001 -- audit-only, never fatal
             soft_fail(f"cost_session record failed ({role}/{seat}, outer {outer}): {e}",
@@ -2215,6 +2244,142 @@ class GanLoop:
                     pass
         return summary
 
+    # ---------------------------------------------------------------- retries
+    # A TRANSIENT gateway failure used to cost a whole GENERATION. `genid` is
+    # taken (`_gen_counter += 1`) BEFORE the plan session runs, so
+    # `_archive_invalid("planner_failed")` + `continue` moves on to a NEW genid
+    # and the failed one is burnt: measured 2026-11-26, `challenge_verify_1126b`
+    # lost gen 2 to five back-to-back 502s at 14:42-15:02 (the gateway hangs
+    # 92-183s and THEN 502s, so the 300s retry window admitted only two
+    # attempts). Retrying the SAME session is strictly cheaper than re-running
+    # the round and keeps the genid, so the lineage is unaffected.
+    #
+    # The exception TYPE cannot cross the role-process boundary: every remote
+    # error arrives as `RoleProcessError("role worker <Name>: <message>")`
+    # (role_process._remote_exception), so the marker has to be matched in the
+    # TEXT. Deliberately narrow -- retrying a real bug would just burn money.
+    TRANSIENT_ROLE_ERROR_MARKERS = (
+        "TransientUpstreamError",       # agent/llm.py's own transient class
+        "upstream proxy failure",       # llm_proxy's SYNTHETIC 502
+        "APIConnectionError", "APITimeoutError",
+        "InternalServerError", "ServiceUnavailableError", "RateLimitError",
+        "Connection error", "connection reset", "timed out", "timeout",
+    )
+
+    @classmethod
+    def _is_transient_role_error(cls, exc: BaseException) -> bool:
+        text = f"{type(exc).__name__}: {exc}"
+        low = text.lower()
+        return any(m.lower() in low for m in cls.TRANSIENT_ROLE_ERROR_MARKERS)
+
+    def _run_plan_session(self, *, call_kwargs: Dict[str, Any], disable_plan: bool,
+                          parent_cfg: Dict[str, Any], parent: Any,
+                          parents: List[Any], genid: Any, outer: int, inner: int,
+                          plan_ck: Dict[str, Any], planner_attr: Any) -> Optional[Dict[str, Any]]:
+        """Run the plan session, retrying a TRANSIENT failure on the SAME genid.
+
+        Returns the plan result, or ``None`` when the round must be skipped (the
+        invalid node + checkpoint are already written). Bothered to be a helper
+        so the retry logic is unit-testable without a live loop.
+        """
+        from gan.framework import code_repo
+        attempt = 0
+        while True:
+            try:
+                if disable_plan:
+                    # A1: skip the planner -- task runs on the parent (seed)
+                    # config; evaluator still judges. Downstream consumers all
+                    # tolerate an empty plan_result.
+                    self.log_event({"type": "ablation_skip_plan", "genid": str(genid)})
+                    return self._empty_plan_result(parent_cfg)
+                return planner_attr.plan(**call_kwargs) or {}
+            except code_repo.RepoIntegrityError:
+                raise  # undefined code tree: never degrade to planner_failed
+            except Exception as e:  # noqa: BLE001 -- classified below
+                attempt += 1
+                if attempt <= self.planner_retry_k and self._is_transient_role_error(e):
+                    self.log_event({
+                        "type": "planner_retry", "outer": outer, "inner": inner,
+                        "genid": str(genid), "attempt": attempt,
+                        "max_attempts": self.planner_retry_k + 1,
+                        "error": f"{type(e).__name__}: {e}"[:300],
+                    })
+                    continue
+                # N5d: a FAILED session must feed the latch the same way a
+                # successful one does -- a recoverable failure has the
+                # proxy-stashed summary, and it is dropped by the clear unless
+                # read first (the ONE close helper does it).
+                summary = self._plan_seat_cm_close(planner_attr, outer=outer, keys=plan_ck)
+                if attempt > 1:
+                    self.log_event({
+                        "type": "planner_retry_exhausted", "outer": outer,
+                        "inner": inner, "genid": str(genid), "attempts": attempt,
+                        "error": f"{type(e).__name__}: {e}"[:300],
+                    })
+                self._archive_invalid("planner_failed", parent, parents, genid,
+                                      str(e), outer=outer, inner=inner)
+                # E (2026-11-27): the failed session's spend is REAL. Record it
+                # (with whatever the pre-crash trajectory already holds) and
+                # write the generation's cost.json -- an invalid round used to
+                # leave no cost trace at all.
+                self._record_session_cost("planner", "plan", outer, genid,
+                                          cm_summary=summary, failed=True, error=e)
+                self._write_gen_cost(genid, outer)
+                self._save_checkpoint("inner", outer, inner)
+                return None
+
+    def _run_evaluate_session(self, *, call_kwargs: Dict[str, Any], child: Any,
+                              genid: Any, outer: int, inner: int,
+                              eval_ck: Dict[str, Any]) -> Optional[Any]:
+        """Evaluate session with the same transient retry as the plan seat.
+
+        The child node already exists here (the task round has run and been
+        paid for), so retrying the JUDGE is the cheapest possible recovery --
+        losing the generation would throw away the task tokens too.
+        """
+        from gan.framework import code_repo
+        attempt = 0
+        while True:
+            try:
+                return self.evaluator.evaluate(**call_kwargs)
+            except code_repo.RepoIntegrityError:
+                raise  # undefined code tree: never degrade to evaluator_failed
+            except Exception as e:  # noqa: BLE001 -- classified below
+                attempt += 1
+                if attempt <= self.planner_retry_k and self._is_transient_role_error(e):
+                    self.log_event({
+                        "type": "evaluator_retry", "outer": outer, "inner": inner,
+                        "genid": str(genid), "attempt": attempt,
+                        "max_attempts": self.planner_retry_k + 1,
+                        "error": f"{type(e).__name__}: {e}"[:300],
+                    })
+                    continue
+                self._seat_cm_summary(self.evaluator, role="evaluator",
+                                      seat="evaluate", keys=eval_ck, outer=outer)
+                self._seat_cm_clear(self.evaluator)  # no stamp leak
+                child.valid_parent = False
+                child.meta["invalid"] = True
+                child.meta["invalid_reason"] = "evaluator_failed"
+                child.meta["invalid_detail"] = str(e)[:500]
+                if attempt > 1:
+                    self.log_event({
+                        "type": "evaluator_retry_exhausted", "outer": outer,
+                        "inner": inner, "genid": str(genid), "attempts": attempt,
+                        "error": f"{type(e).__name__}: {e}"[:300],
+                    })
+                # Same invalid tail as _archive_invalid -- one shared helper so
+                # both paths (and their scores row) can never drift apart.
+                self._finalize_invalid_node(child, "evaluator_failed", str(e),
+                                            outer, inner)
+                # E (2026-11-27): the judge's spend AND the task round's spend
+                # are real money -- write them instead of dropping the round's
+                # cost trace entirely.
+                self._record_session_cost("evaluator", "evaluate", outer, genid,
+                                          failed=True, error=e)
+                self._write_gen_cost(genid, outer)
+                self._save_checkpoint("inner", outer, inner)
+                return None
+
     def _task_budget_keys(self, parent: Any) -> Optional[Dict[str, Any]]:
         """Effective TASK-side reserved keys of the design the child will
         inherit (the selected parent's config) — the plan statement's
@@ -2784,6 +2949,57 @@ class GanLoop:
             self._challenge_authoring_round(genid, len(proposals), 0, judge=False)
             return []
 
+    def _challenge_fit_train_batch(self, rows: List[Dict[str, Any]],
+                                   genid: Any) -> List[Dict[str, Any]]:
+        """Keep only the challenges that can actually REPLACE a rotating slot.
+
+        A challenge's train instance enters the generation through the anchor
+        list (``task_broker`` appends ``challenge_episodes[<genid>]`` to
+        ``anchor_ids``) and ``plan_episodes`` fills slots from anchors FIRST,
+        truncated at ``num_samples``. That is exactly "the challenge replaces a
+        rotating slot of its own family" -- and it is also why a challenge can
+        only be scheduled while that family still has a rotating slot left.
+
+        Measured 2026-11-25 (`scripts/local/probe_train_channel.py`): with
+        ``num_samples=2`` a family has ONE rotating slot, so TWO challenges in
+        that family silently lost the second one -- ``plan_episodes`` truncated
+        it away, ``_challenge_consume`` then logged ``challenge_train_not_scheduled``
+        and the author's ``max_k`` slot sat unusable until a release. Silent
+        truncation is the defect; the fix is to schedule only what fits and SAY
+        which ones were deferred, so a spent slot is always explainable.
+        """
+        n = int(getattr(self.task_runner, "num_samples", 0) or 0)
+        if n <= 0:
+            # No batch size in scope (offline / loop-only construction): there is
+            # no capacity to claim, and the startup budget check already recorded
+            # that fact. Never invent a seat count.
+            return rows
+        try:
+            cfg = self._challenge_domain_cfg()
+        except Exception:  # noqa: BLE001 -- an unreadable domain keeps the old path
+            return rows
+        seats = max(0, n - self._challenge_anchor_k(cfg, n))
+        tasks = {str(t) for t in ((cfg or {}).get("episode_tasks") or [])}
+        used: Dict[str, int] = {}
+        kept: List[Dict[str, Any]] = []
+        for row in rows:
+            family = str(row.get("family") or "")
+            reason = None
+            if tasks and family not in tasks:
+                reason = "family_not_in_episode_plan"
+            elif used.get(family, 0) >= seats:
+                reason = "no_rotating_slot_left"
+            if reason is not None:
+                self.log_event({"type": "challenge_train_deferred",
+                                "genid": str(genid),
+                                "challenge_id": str(row.get("challenge_id") or ""),
+                                "family": family, "reason": reason,
+                                "seats_per_family": seats})
+                continue
+            used[family] = used.get(family, 0) + 1
+            kept.append(row)
+        return kept
+
     def _challenge_available(self, parent: Any, genid: Any) -> List[Dict[str, Any]]:
         """Challenges the parent produced and this child must answer.
 
@@ -2797,10 +3013,17 @@ class GanLoop:
         try:
             ledger = self._challenge_data()
             rows = _challenge_ledger_mod.available_for_parent(
-                ledger, parent_node=getattr(parent, "genid", parent))
+                ledger, parent_node=getattr(parent, "genid", parent),
+                # A RESUMED generation must get its own reservation back: a run
+                # killed between reserve and consume would otherwise strand the
+                # challenge in `reserved` forever (see available_for_parent).
+                child_node=genid)
             rows = [row for row in rows if all(
                 ((row.get("instances") or {}).get(side) or {}).get("episode_id")
                 for side in ("train", "eval"))]
+            if not rows:
+                return []
+            rows = self._challenge_fit_train_batch(rows, genid)
             if not rows:
                 return []
             rows = _challenge_ledger_mod.reserve_for_child(
@@ -3038,6 +3261,9 @@ class GanLoop:
 
     def _challenge_val_round(self, outer: int, candidate: Optional[Node] = None) -> None:
         """Check the selected candidate on its own hidden siblings, separately from core val."""
+        # Clear even on skipped/failed rounds: last outer's observations must
+        # never be attributed to the current self-improvement sessions.
+        self._challenge_val_last = {}
         if not self._authored_challenges_enabled() or candidate is None:
             return
         from gan.framework.supernode import load_supernode, update_supernode
@@ -3097,6 +3323,31 @@ class GanLoop:
         if sn:
             sn.setdefault("benchmark", {})["challenge_val"] = column
             update_supernode(self.output_dir, outer, sn, writer=self.ledger_writer)
+
+    def _attach_challenge_val_feedback(self, outer: int, recent_eval: Dict[str, Any],
+                                       recent_plan: Dict[str, Any]) -> None:
+        """Route aggregate cval observations into BOTH self-improve prompts.
+
+        Never fatal: this runs in the outer flow AFTER the supernode has been
+        written, so a failure here would void a round whose decision artifacts
+        are already durable -- the one thing a reporting path must not do
+        (AGENTS.md: "a clean-up path must never be able to fail a round").
+        """
+        if not self.cfg.get("challenge.val_feedback", True):
+            return
+        try:
+            from gan.framework.challenge_feedback import summarize
+            feedback = summarize(self._challenge_val_last)
+        except Exception as e:  # noqa: BLE001 -- feedback is advisory, never a gate
+            self.log_event({"type": "challenge_val_feedback_failed", "outer": outer,
+                            "error": f"{type(e).__name__}: {e}"[:300]})
+            return
+        if feedback:
+            recent_eval["challenge_val_feedback"] = deepcopy(feedback)
+            recent_plan["challenge_val_feedback"] = deepcopy(feedback)
+            self.log_event({"type": "challenge_val_feedback_ready", "outer": outer,
+                            "n_challenges": feedback["n_challenges"],
+                            "recipients": ["planner", "evaluator"]})
 
     def _challenge_val_entry(self, row: Dict[str, Any], ep: Optional[Dict[str, Any]],
                              present: Optional[bool]) -> Dict[str, Any]:
@@ -3304,13 +3555,56 @@ class GanLoop:
         return results
 
     def _consume_parent_challenges(self, parent: Any, child: Any) -> List[str]:
-        """Bind and consume a parent's challenges on a successful direct child."""
-        if not getattr(self, "challenge_enabled", False) or not self._proof_challenges_enabled() or parent is None:
+        """Bind and consume a parent's challenges on a successful direct child.
+
+        TWO modes, two EVIDENCE rules -- and the gate used to admit only one:
+
+          * ``imo_proof`` (``_proof_challenges_enabled``) replays a *qid*, so the
+            child's materialized ``sample_challenge_ids`` is the proof that it
+            really answered the parent's challenge;
+          * every AUTHORED-challenge domain (balrog: an *episode*), where there is
+            no qid channel at all: ``TaskRunner`` leaves ``sample_info`` EMPTY on
+            the train path (only the pinned-eval and polyglot/imo branches fill
+            it), so ``sample_challenge_ids`` is always ``[]`` and the qid rule
+            would refuse every correct round. The evidence there is the frozen
+            ``runs/<genid>/episode_plan.json``, which is exactly what
+            ``_challenge_consume`` already checks.
+
+        Why this matters (measured 2026-11-27, run ``challenge_verify_1126b``):
+        the gate was ``_proof_challenges_enabled()`` ONLY, i.e. this whole method
+        was UNREACHABLE on balrog. A challenge locked off gen 0's evaluation was
+        registered into gen 1's plan and genuinely PLAYED
+        (``open#1278750149``, progression 0.0), then left ``reserved`` forever ->
+        ``challenge_val_skipped: candidate_has_no_consumed_challenge`` -> the cval
+        round, the adjudication and the whole authored-challenge line went inert.
+        The failure is SILENT for the same reason: nothing logged a refusal.
+        """
+        if not getattr(self, "challenge_enabled", False) or parent is None:
             return []
         from gan.framework import challenge_ledger
+        if self._authored_challenges_enabled() and not self._proof_challenges_enabled():
+            # Episode domains: reuse the ONE membership rule (episode_plan.json)
+            # instead of inventing a second one, and let it fail soft -- a round
+            # whose plan cannot be read RELEASES the reservation rather than
+            # voiding the generation.
+            data = self._challenge_data()
+            rows = challenge_ledger.available_for_parent(
+                data, parent_node=parent.genid,
+                # A generation must get its OWN reservation back: the row is
+                # already ``reserved`` for this child (reserved at the parent's
+                # lock time, before the child even planned).
+                child_node=child.genid)
+            rows = [row for row in rows if all(
+                ((row.get("instances") or {}).get(side) or {}).get("episode_id")
+                for side in ("train", "eval"))]
+            if not rows:
+                return []
+            return self._challenge_consume(parent, child, rows)
+        if not self._proof_challenges_enabled():
+            return []
         data = challenge_ledger.load(self.output_dir)
         producer_rows = challenge_ledger.available_for_parent(
-            data, parent_node=parent.genid)
+            data, parent_node=parent.genid, child_node=child.genid)
         if not producer_rows:
             return []
         expected_qids = {str(row.get("qid")) for row in producer_rows}
@@ -3528,6 +3822,31 @@ class GanLoop:
                 if self.roots.layout == "split":
                     roles_head = code_repo.current_commit(self._roles_root())
 
+            # Pin the task artifact that belongs with this supernode. Planner
+            # and evaluator designs were already frozen at outer entry; task
+            # designs live on the task-tree nodes, so keep the last node whose
+            # committed task code matches the outer's task-repo HEAD.
+            task_node = None
+            for _genid in reversed(outer_genids):
+                _node = self.task_tree.get(_genid)
+                if _node is None:
+                    continue
+                _meta = _node.meta or {}
+                if (task_commit is not None
+                        and str(_meta.get("task_code_commit") or "") == str(task_commit)):
+                    task_node = _node
+                    break
+            task_genid = str(task_node.genid) if task_node is not None else None
+            task_design = ((task_node.meta or {}).get("config_dict")
+                           if task_node is not None else None)
+            if not isinstance(task_design, dict):
+                task_design = None
+            task_design_hash = None
+            if task_design is not None:
+                task_design_hash = hashlib.sha256(json.dumps(
+                    task_design, sort_keys=True, ensure_ascii=False,
+                    default=str).encode("utf-8")).hexdigest()
+
             scores: List[float] = []
             per_question: Dict[str, List[float]] = {}
             coverage = None
@@ -3733,10 +4052,6 @@ class GanLoop:
                                            or self._design_hash("evaluator")),
                 "planner_version_id": self._frozen_role_version("planner"),
                 "evaluator_version_id": self._frozen_role_version("evaluator"),
-                "designs": {
-                    "planner": self._design_snapshot("planner"),
-                    "evaluator": self._design_snapshot("evaluator"),
-                },
                 "code_commits": {
                     "task": task_commit,
                     "planner": (self._outer_versions.get("planner_commit")
@@ -3744,8 +4059,23 @@ class GanLoop:
                     "evaluator": (self._outer_versions.get("evaluator_commit")
                                    or roles_head),
                 },
+                "task_genid": task_genid,
+                "task_design_hash": task_design_hash,
+                "task_version_id": (
+                    f"{task_design_hash}@{task_commit}"
+                    if task_design_hash and task_commit else
+                    str(task_design_hash or task_commit or "unknown")),
                 "root_genid": str(outer_genids[0]) if outer_genids else None,
                 "subtree": [str(g) for g in outer_genids],
+                # All three role designs are needed to identify a complete
+                # system snapshot. Older supernodes had only planner/evaluator
+                # designs and remain readable, but cannot be auto-selected as
+                # a final-test incumbent.
+                "designs": {
+                    "task": task_design,
+                    "planner": self._design_snapshot("planner"),
+                    "evaluator": self._design_snapshot("evaluator"),
+                },
                 "benchmark": {
                     "per_question": {q: list(v) for q, v in per_question.items()},
                     "mean": float(statistics.mean(scores)) if scores else None,
@@ -5871,50 +6201,35 @@ class GanLoop:
                             "reason": "planner signature lacks challenge_results",
                         })
 
-                try:
-                    if disable_plan:
-                        # A1: skip the planner -- task runs on the parent (seed)
-                        # config; evaluator still judges. Downstream consumers all
-                        # tolerate an empty plan_result.
-                        plan_result = self._empty_plan_result(parent_cfg)
-                        self.log_event({"type": "ablation_skip_plan", "genid": str(genid)})
-                    else:
-                        plan_result = self.planner.plan(
-                            parent_summary=self._parent_summary(parent),
-                            parents=[self._parent_summary(p) for p in parents],
-                            parent_feedback=plan_feedback,
-                            evaluator_issues=plan_issues,
-                            config=parent_cfg,
-                            node_id=genid,
-                            broker=self.broker,
-                            task_brief=self.task_brief,
-                            response_contract=(self.task_runner.response_contract
-                                               if self.task_runner else None),
-                            trajectory_genids=traj_plan,
-                            receipt=parent_receipt,
-                            parent_predicted_score=plan_pred,
-                            parent_benchmark_score=plan_bench,
-                            patch_retry_k=plan_ck.get("patch_retry_k", self.patch_retry_k),
-                            max_tool_calls=plan_ck.get("plan_max_tool_calls", self.plan_max_tool_calls),
-                            tool_repeat_limit=self.tool_repeat_limit,
-                            carried_over=plan_carried,
-                            **plan_challenge_kwargs,
-                            **plan_cost_kwargs,
-                        ) or {}
-                except code_repo.RepoIntegrityError:
-                    raise  # undefined code tree: never degrade to planner_failed
-                except Exception as e:
-                    # N5d: a FAILED session must feed the latch the same way
-                    # a successful one does — a recoverable failure has the
-                    # proxy-stashed summary, and it is dropped by the clear
-                    # unless read first (the ONE close helper does it). Best-
-                    # effort: a hard child crash has no summary and the latch
-                    # learns nothing (advisory). Cost record stays success-only.
-                    self._plan_seat_cm_close(self.planner, outer=outer,
-                                             keys=plan_ck)
-                    self._archive_invalid("planner_failed", parent, parents, genid, str(e), outer=outer, inner=inner)
-                    self._save_checkpoint("inner", outer, inner)
-                    continue
+                plan_result = self._run_plan_session(
+                    disable_plan=disable_plan, parent_cfg=parent_cfg,
+                    parent=parent, parents=parents, genid=genid, outer=outer,
+                    inner=inner, plan_ck=plan_ck, planner_attr=self.planner,
+                    call_kwargs=dict(
+                        parent_summary=self._parent_summary(parent),
+                        parents=[self._parent_summary(p) for p in parents],
+                        parent_feedback=plan_feedback,
+                        evaluator_issues=plan_issues,
+                        config=parent_cfg,
+                        node_id=genid,
+                        broker=self.broker,
+                        task_brief=self.task_brief,
+                        response_contract=(self.task_runner.response_contract
+                                           if self.task_runner else None),
+                        trajectory_genids=traj_plan,
+                        receipt=parent_receipt,
+                        parent_predicted_score=plan_pred,
+                        parent_benchmark_score=plan_bench,
+                        patch_retry_k=plan_ck.get("patch_retry_k", self.patch_retry_k),
+                        max_tool_calls=plan_ck.get("plan_max_tool_calls",
+                                                   self.plan_max_tool_calls),
+                        tool_repeat_limit=self.tool_repeat_limit,
+                        carried_over=plan_carried,
+                        **plan_challenge_kwargs,
+                        **plan_cost_kwargs,
+                    ))
+                if plan_result is None:
+                    continue  # transient retries exhausted -> round skipped
                 # A bare `i-N` echoed by the planner is normalized to the parent's
                 # qualified id, so it still joins the parent issue in the digest
                 # and the ledger instead of becoming a silent "unjudged".
@@ -6152,22 +6467,24 @@ class GanLoop:
                             "seat": "evaluator", "genid": str(genid),
                             "reason": "evaluator signature lacks challenge parameters",
                         })
-                try:
-                    if disable_eval:
-                        # A2: skip the evaluator — the planner's only signal
-                        # becomes the objective benchmark score (written to
-                        # child.meta["benchmark_score"] below). Downstream
-                        # consumers tolerate an empty EvalContext.
-                        from gan.framework.context import EvalContext
-                        ctx = EvalContext()
-                        self.log_event({"type": "ablation_skip_eval", "genid": str(genid)})
-                    else:
-                        # CHALLENGE (docs/21 §6 A layer): the author may only cite a
-                        # family whose episodes mechanical show an adjudicable
-                        # defect, so hand it THAT table before it writes (empty is
-                        # a real answer: "nothing to challenge this round").
-                        self._challenge_publish_citable(genid)
-                        ctx = self.evaluator.evaluate(
+                if disable_eval:
+                    # A2: skip the evaluator — the planner's only signal
+                    # becomes the objective benchmark score (written to
+                    # child.meta["benchmark_score"] below). Downstream
+                    # consumers tolerate an empty EvalContext.
+                    from gan.framework.context import EvalContext
+                    ctx = EvalContext()
+                    self.log_event({"type": "ablation_skip_eval", "genid": str(genid)})
+                else:
+                    # CHALLENGE (docs/21 §6 A layer): the author may only cite a
+                    # family whose episodes mechanical show an adjudicable
+                    # defect, so hand it THAT table before it writes (empty is
+                    # a real answer: "nothing to challenge this round").
+                    self._challenge_publish_citable(genid)
+                    ctx = self._run_evaluate_session(
+                        child=child, genid=genid, outer=outer, inner=inner,
+                        eval_ck=eval_ck,
+                        call_kwargs=dict(
                             run_summary={
                                 "genid": genid,
                                 "meta": meta_view,
@@ -6201,27 +6518,9 @@ class GanLoop:
                                           else self._carried_over("evaluator")),
                             **challenge_eval_kwargs,
                             **eval_cost_kwargs,
-                        )
-                except code_repo.RepoIntegrityError:
-                    raise  # undefined code tree: never degrade to evaluator_failed
-                except Exception as e:
-                    # N5d: same latch feed as the plan failure path (read
-                    # the stashed summary BEFORE the clear drops it).
-                    self._seat_cm_summary(self.evaluator, role="evaluator",
-                                          seat="evaluate", keys=eval_ck,
-                                          outer=outer)
-                    self._seat_cm_clear(self.evaluator)  # no stamp leak
-                    child.valid_parent = False
-                    child.meta["invalid"] = True
-                    child.meta["invalid_reason"] = "evaluator_failed"
-                    child.meta["invalid_detail"] = str(e)[:500]
-                    # Same invalid tail as _archive_invalid --
-                    # one shared helper so both paths (and their scores row)
-                    # can never drift apart.
-                    self._finalize_invalid_node(child, "evaluator_failed", str(e),
-                                                outer, inner)
-                    self._save_checkpoint("inner", outer, inner)
-                    continue
+                        ))
+                if ctx is None:
+                    continue  # transient retries exhausted -> round skipped
                 # Settled evaluate session -> cost ledger (A5).
                 eval_cm_summary = self._seat_cm_summary(
                     self.evaluator, role="evaluator", seat="evaluate",
@@ -6262,6 +6561,12 @@ class GanLoop:
                 # Persist calibration values on the node so a later branch can
                 # use the selected parent's history rather than loop order.
                 child.meta["predicted_score"] = getattr(ctx, "predicted_score", None)
+                # PROVENANCE of that prediction: which blind projection produced
+                # it. Stamped here (never retro-fitted) so a calibration estimate
+                # can refuse pre-fix predictions instead of trusting run dates --
+                # the leak was invisible for two weeks and every archived
+                # "calibration hit" from before it was fixed is non-comparable.
+                child.meta["blind_view_version"] = trajectory.BLIND_VIEW_VERSION
                 child.meta["benchmark_score"] = child.value.score
                 from gan.framework import challenge_ledger
                 try:
@@ -6443,6 +6748,7 @@ class GanLoop:
                            "task_tree_size": len(self.task_tree),
                            "challenge_results": public_challenge_results,
                            "toolset_report": getattr(self.planner, "assembly_report", None)}
+            self._attach_challenge_val_feedback(outer, recent_eval, recent_plan)
             # Self-improve payload facts: CM failure reports ride ALWAYS
             # (diagnostics), the cost material only under cost.record_usage
             # (docs/19 §12.51 — they used to share one gate, which silently

@@ -671,6 +671,89 @@ def _materialize_run_roots(repo_root: str, output_dir: str, layout: str):
     return code_root, roots
 
 
+def _clone_repo_at_commit(source: str, destination: str, commit: str) -> str:
+    """Copy a run-local Git repository without sharing its object database."""
+    from gan.framework import code_repo
+
+    if os.path.exists(destination):
+        raise FileExistsError(f"final-test code target already exists: {destination}")
+    os.makedirs(os.path.dirname(destination), exist_ok=True)
+    proc = subprocess.run(
+        ["git", "clone", "--no-hardlinks", source, destination],
+        text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"cannot clone incumbent code repository: {proc.stdout[-2000:]}")
+    resolved = code_repo.resolve_ref(destination, str(commit))
+    if not resolved:
+        fetch = subprocess.run(
+            ["git", "-C", destination, "fetch", source, str(commit)],
+            text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+        if fetch.returncode != 0 or not code_repo.resolve_ref(destination, str(commit)):
+            raise RuntimeError(f"incumbent commit {commit!r} is unavailable in {source}")
+    return code_repo.checkout_base(destination, str(commit))
+
+
+def _materialize_incumbent_roots(evolution_run: str, output_dir: str,
+                                 supernode: Dict[str, Any]):
+    """Build a separate code checkout from one complete supernode."""
+    from types import SimpleNamespace
+    from gan.framework import code_repo
+
+    layout = str(supernode.get("code_layout") or "single")
+    commits = supernode.get("code_commits") or {}
+    if layout not in {"single", "split"}:
+        raise ValueError(f"unsupported incumbent code layout: {layout!r}")
+    if any(not str(commits.get(role) or "").strip()
+           for role in ("task", "planner", "evaluator")):
+        raise ValueError("complete incumbent is missing one or more role commits")
+    source_run = os.path.abspath(evolution_run)
+
+    if layout == "single":
+        source = paths.code_root(source_run)
+        destination = paths.code_root(output_dir)
+        task_commit = _clone_repo_at_commit(
+            source, destination, str(commits["task"]))
+        for role in ("planner", "evaluator"):
+            role_commit = str(commits[role])
+            if not code_repo.resolve_ref(destination, role_commit):
+                fetch = subprocess.run(
+                    ["git", "-C", destination, "fetch", source, role_commit],
+                    text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                )
+                if fetch.returncode != 0 or not code_repo.resolve_ref(destination, role_commit):
+                    raise RuntimeError(f"incumbent {role} commit is unavailable")
+            if not code_repo.is_ancestor(destination, role_commit, task_commit):
+                raise RuntimeError(
+                    f"single-tree supernode is inconsistent: {role} commit is not "
+                    "an ancestor of its task commit")
+        return destination, SimpleNamespace(
+            layout="single", task=destination, roles=destination, base=None)
+
+    source_task = paths.task_root(source_run)
+    source_roles = paths.roles_root(source_run)
+    source_base = paths.base_root(source_run)
+    task_root = paths.task_root(output_dir)
+    roles_root = paths.roles_root(output_dir)
+    base_root = paths.base_root(output_dir)
+    if str(commits["planner"]) != str(commits["evaluator"]):
+        raise RuntimeError(
+            "split-layout supernode has different planner/evaluator commits; "
+            "one composed role tree cannot represent both")
+    _clone_repo_at_commit(source_task, task_root, str(commits["task"]))
+    _clone_repo_at_commit(source_roles, roles_root, str(commits["planner"]))
+    if os.path.exists(base_root):
+        raise FileExistsError(f"final-test base target already exists: {base_root}")
+    shutil.copytree(source_base, base_root, copy_function=shutil.copy2)
+    roots = SimpleNamespace(layout="split", task=task_root,
+                            roles=roles_root, base=base_root)
+    from gan.framework.compose import build_composed_view
+    code_root = paths.compose_root(output_dir)
+    build_composed_view(base_root, task_root, roles_root, code_root)
+    return code_root, roots
+
+
 def _launch_budget(cfg: Any, inner: Optional[int], *, paired_val: bool = False,
                    noop_repeats: int = 0,
                    challenge_adjudication: bool = False) -> tuple[int, int, int]:
@@ -761,6 +844,7 @@ def run_gan_driver(
     preflight: bool = False,
     resume: bool = False,
     force: bool = False,
+    final_test_manifest: Optional[str] = None,
 ) -> str:
     _sanitize_user_site_imports()
     from gan.framework import checkpoint as ckpt_mod
@@ -772,9 +856,24 @@ def run_gan_driver(
     if resume and force:
         raise ValueError("--resume and --force are mutually exclusive")
 
+    final_test = None
+    if final_test_manifest:
+        manifest_path = os.path.abspath(final_test_manifest)
+        with open(manifest_path, "r", encoding="utf-8") as stream:
+            final_test = json.load(stream)
+        if not isinstance(final_test, dict) or int(final_test.get("version") or 0) != 1:
+            raise ValueError("unsupported or malformed final-test manifest")
+        if resume or force:
+            raise ValueError("final-test mode cannot resume or force an evolution run")
+
     cfg = load_gan_loop_config(cfg_overrides)
     layout = str(cfg.get("loop.code_layout", "single"))
     G = int(cfg.get("loop.outer_generations", 2))
+    if final_test:
+        selected = final_test.get("selected") or {}
+        layout = str(selected.get("code_layout") or layout)
+        num_samples = int((final_test.get("final_test") or {}).get(
+            "episodes_per_task") or num_samples)
     # Per-outer launch budget (main generations + evaluation rounds); see
     # _launch_budget for why both terms and the --inner override matter.
     I_max, eval_rounds, task_launch_budget = _launch_budget(cfg, inner)
@@ -802,6 +901,15 @@ def run_gan_driver(
     if not domain:
         raise ValueError(f"--domains parses to an empty domain (got {domains!r})")
     domain = str(domain)
+    if final_test:
+        if str(final_test.get("domain") or "") != domain:
+            raise ValueError("final-test manifest domain does not match the requested domain")
+        manifest_dir = os.path.dirname(os.path.abspath(final_test_manifest))
+        requested_output = os.path.abspath(output_dir)
+        if os.path.normcase(manifest_dir) != os.path.normcase(requested_output):
+            raise ValueError("final-test manifest must be stored in output_dir")
+        if os.path.isdir(os.path.join(requested_output, "ckpt")):
+            raise FileExistsError("final-test output already has a ckpt directory")
     reg = load_registry()
     registered = set((reg.get("domains", {}) or {}).keys())
     families = set((reg.get("families", {}) or {}).keys())
@@ -822,6 +930,18 @@ def run_gan_driver(
     if runnable_error:
         raise ValueError(runnable_error)
     domain_config = resolve_domain(reg, domain)
+    if final_test:
+        final_plan = final_test.get("final_test") or {}
+        episode_tasks = [str(task) for task in (domain_config.get("episode_tasks") or [])]
+        if not episode_tasks:
+            raise ValueError("independent final-test mode currently requires an episode domain")
+        if [str(task) for task in (final_plan.get("tasks") or [])] != episode_tasks:
+            raise ValueError("final-test manifest tasks do not match domains.yaml")
+        seed_check = {
+            "final_episode_ids": list(final_plan.get("episode_ids") or []),
+            "final_episodes_per_task": int(final_plan.get("episodes_per_task") or 0),
+        }
+        task_execution.final_episode_launch(seed_check, domain_config)
     sandbox_profile = task_execution.validate_domain_sandbox_profile(
         domain, domain_config.get("sandbox"), repo_root,
     )
@@ -1022,8 +1142,11 @@ def run_gan_driver(
         # harness silently fell back to its 300s default (invisible for
         # paper_review, whose domain value IS 300; search_arena 600 / imo 1200
         # were being cut to 300 despite the parent-side total budget).
-        "question_timeout_s": int(domain_cfg.get("question_timeout_s")
-                                  or cfg.get("loop.question_timeout_s", 300)),
+        # ONE resolver (task_execution.question_timeout) also REFUSES a budget
+        # that cannot host the child's own retry chain -- see its docstring.
+        "question_timeout_s": task_execution.question_timeout(
+            domain_cfg, default=cfg.get("loop.question_timeout_s", 300),
+            llm_client_timeout_s=llm_client_timeout_s),
         "llm_client_timeout_s": llm_client_timeout_s,
         "harness_num_workers": harness_num_workers,
         "python": python_executable,
@@ -1147,7 +1270,12 @@ def run_gan_driver(
                 f"or --force to re-run from outer 1 (legacy duplicate-prone behaviour, "
                 f"explicit escape hatch).")
 
-        code_root, roots = _materialize_run_roots(repo_root, output_dir, layout)
+        if final_test:
+            code_root, roots = _materialize_incumbent_roots(
+                str(final_test["evolution_run"]), output_dir,
+                dict(final_test["selected"]))
+        else:
+            code_root, roots = _materialize_run_roots(repo_root, output_dir, layout)
 
         # Question-sampling scheme (loop.yaml sampling.*). Created post-drop so
         # the seed file is owned by the run owner; idempotent across resume.
@@ -1157,7 +1285,40 @@ def run_gan_driver(
         anchor_ids: list = []
         eval_anchor_ids: list = []
         eval_episode_ids: list = []
-        if sampling_mode == "seeded":
+        if final_test:
+            final_plan = dict(final_test["final_test"])
+            sample_seed_base = None
+            anchor_ids = []
+            eval_anchor_ids = []
+            eval_episode_ids = []
+            seed_info = {
+                "base_seed": int(final_plan["base_seed"]),
+                "domain": domain,
+                "subset": subset,
+                "anchor_ids": [],
+                "eval_episode_ids": [],
+                "eval_episodes_per_task": 0,
+                "episode_tasks": list(final_plan["tasks"]),
+                "final_episode_kind": str(final_plan["kind"]),
+                "final_episode_rule": str(final_plan["rule"]),
+                "final_episode_ids": list(final_plan["episode_ids"]),
+                "final_episodes_per_task": int(final_plan["episodes_per_task"]),
+            }
+            seed_path = os.path.join(output_dir, "ckpt", "sample_seed.json")
+            os.makedirs(os.path.dirname(seed_path), exist_ok=True)
+            with open(seed_path, "x", encoding="utf-8") as stream:
+                json.dump(seed_info, stream, ensure_ascii=False, indent=2)
+                stream.write("\n")
+            _log_event(output_dir, {
+                "type": "final_test_plan_frozen",
+                "base_seed": seed_info["base_seed"],
+                "kind": seed_info["final_episode_kind"],
+                "episodes_per_task": seed_info["final_episodes_per_task"],
+                "episode_count": len(seed_info["final_episode_ids"]),
+                "episode_ids": list(seed_info["final_episode_ids"]),
+                "evolution_feedback": False,
+            })
+        elif sampling_mode == "seeded":
             # A FIXED base seed makes every ARM of an ablation matrix sample the
             # SAME questions (pairing / fairness); 0/absent keeps the old
             # random-per-run behaviour (default, no behaviour change).
@@ -1248,6 +1409,7 @@ def run_gan_driver(
             # guard must see it.
             "sampling.anchor_k": int((cfg.get("sampling") or {}).get("anchor_k", 0) or 0),
             "challenge.enabled": bool(cfg.get("challenge.enabled", False)),
+            "challenge.val_feedback": bool(cfg.get("challenge.val_feedback", True)),
             "challenge.pilot_noop_repeats": int(
                 cfg.get("challenge.pilot_noop_repeats", 0) or 0),
             "challenge.fitness.enabled": bool(
@@ -1331,6 +1493,128 @@ def run_gan_driver(
 
         proxy.start()
         cost_since = 0.0  # llm_call timestamp watermark for per-outer deltas
+        if final_test:
+            from gan.framework import incumbent as incumbent_mod
+            from gan.framework.ledger import open_run
+            from gan.framework.task_runner import DomainTaskRunner
+
+            outer = 1
+            registered = False
+            genid = "final_outer1_s1"
+            final_plan = final_test["final_test"]
+            try:
+                task_broker.register_outer(outer, 1)
+                registered = True
+                task_broker.activate_outer(outer, os.getpid())
+                os.environ["GAN_TASK_BROKER_UNIX"] = task_broker_socket
+                os.environ["GAN_TASK_BROKER_OUTER"] = str(outer)
+                rebuild_view = None
+                task_repo = None
+                if layout == "split":
+                    task_repo = roots.task
+
+                    def rebuild_view() -> None:
+                        from gan.framework.compose import build_composed_view
+                        build_composed_view(roots.base, roots.task, roots.roles,
+                                            code_root)
+
+                runner = DomainTaskRunner(
+                    repo_root=repo_root,
+                    output_dir=output_dir,
+                    domain=domain,
+                    subset=subset,
+                    num_samples=int(final_plan["episodes_per_task"]),
+                    default_model=models["task"],
+                    code_root=code_root,
+                    task_repo=task_repo,
+                    rebuild_view=rebuild_view,
+                    sample_seed_base=None,
+                    anchor_ids=[],
+                    fixed_episode_ids=list(final_plan["episode_ids"]),
+                    fixed_episodes_per_task=int(final_plan["episodes_per_task"]),
+                    token_budget_per_gen=cfg.get("cost.token_budget_per_gen"),
+                    ledger_writer=open_run(output_dir),
+                )
+                _log_event(output_dir, {
+                    "type": "final_test_started",
+                    "selected_outer": (final_test.get("selection") or {}).get(
+                        "selected_outer"),
+                    "episode_count": len(final_plan["episode_ids"]),
+                    "episodes_per_task": int(final_plan["episodes_per_task"]),
+                    "episode_ids": list(final_plan["episode_ids"]),
+                    "evolution_feedback": False,
+                })
+                node = runner(
+                    plan={"config": dict(final_test["selected"]["designs"]["task"]),
+                          "records": []},
+                    parent=None, genid=genid, base=None,
+                )
+                report_path = os.path.join(paths.runs_dir(output_dir, genid),
+                                           "report.json")
+                reported_ids = []
+                if os.path.isfile(report_path):
+                    with open(report_path, "r", encoding="utf-8") as stream:
+                        _final_report = json.load(stream)
+                    reported_ids = [str(value) for value in
+                                    ((_final_report.get("question_points") or {}).keys())]
+                expected_ids = [str(value) for value in final_plan["episode_ids"]]
+                episode_set_complete = (
+                    len(reported_ids) == len(expected_ids)
+                    and set(reported_ids) == set(expected_ids))
+                final_status = (
+                    "failed" if node.value.score is None else
+                    "complete" if episode_set_complete else "incomplete")
+                result = {
+                    "version": 1,
+                    "status": final_status,
+                    "domain": domain,
+                    "score": node.value.score,
+                    "score_status": node.value.score_status,
+                    "report_summary": (node.meta or {}).get("report_summary"),
+                    "report_path": os.path.relpath(report_path, output_dir),
+                    "selected_outer": (final_test.get("selection") or {}).get(
+                        "selected_outer"),
+                    "evolution_run": final_test.get("evolution_run"),
+                    "code_commits": dict(final_test["selected"]["code_commits"]),
+                    "episode_plan": {
+                        "base_seed": int(final_plan["base_seed"]),
+                        "kind": str(final_plan["kind"]),
+                        "tasks": list(final_plan["tasks"]),
+                        "episodes_per_task": int(final_plan["episodes_per_task"]),
+                        "episode_ids": list(final_plan["episode_ids"]),
+                    },
+                    "evolution_feedback": False,
+                }
+                incumbent_mod.write_json_atomic(
+                    os.path.join(output_dir, "final_test_result.json"), result)
+                _log_event(output_dir, {
+                    "type": ("final_test_completed" if final_status == "complete" else
+                             "final_test_failed" if final_status == "failed" else
+                             "final_test_incomplete"),
+                    "score": node.value.score,
+                    "score_status": node.value.score_status,
+                    "report_path": result["report_path"],
+                    "expected_episode_count": len(expected_ids),
+                    "reported_episode_count": len(reported_ids),
+                    "missing_episode_ids": sorted(set(expected_ids) - set(reported_ids)),
+                    "unexpected_episode_ids": sorted(set(reported_ids) - set(expected_ids)),
+                    "evolution_feedback": False,
+                })
+                _cost_rollup(output_dir, label="final_test", since_ts=cost_since)
+                if final_status != "complete":
+                    raise RuntimeError(
+                        f"final test ended with status={final_status}; inspect "
+                        "final_test_result.json and logs/events.jsonl")
+                _log_event(output_dir, {
+                    "type": "driver_done", "code_root": code_root,
+                    "duration_s": round(time.time() - _driver_t0, 1),
+                    "final_test_only": True,
+                })
+                return code_root
+            finally:
+                if registered:
+                    task_broker.release_outer(outer)
+
         for outer in range(start, G + 1):
             role_proxy_tokens = {
                 "planner": {

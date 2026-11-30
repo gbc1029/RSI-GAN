@@ -37,6 +37,16 @@ eval:
     babaisai: 3          # Number of episodes for each 'babaisai' task
     textworld: 10        # Number of episodes for each 'textworld' task
   max_steps_per_episode: null   # Max steps per episode; null uses the environment default
+  abort_retry_k: 1              # Re-run an ABORTED episode this many times (0 = off)
+                                # An abort is an INFRASTRUCTURE drop (a sandboxed step child
+                                # killed by its wall budget, a dead worker), never a play
+                                # outcome. Episodes are seeded and the env is rebuilt per
+                                # attempt, so a retry is the SAME exam -- strictly better than
+                                # scoring a drop 0.0. Measured 2026-11-26: 2 of 5 aborted
+                                # episodes pushed a round to 40% > max_aborted_ratio 0.25 and
+                                # the whole outer boundary lost its val_mean. The framework
+                                # override travels through gan/framework/domains.yaml only for
+                                # the fields it owns; this stays the in-repo default.
   save_trajectories: True       # Whether to save agent trajectories (text only)
   save_images: False            # Whether to save images from the environment
   # NOTE: the in-context-learning keys (`icl_episodes` / `icl_dataset`) were

@@ -20,6 +20,15 @@ They are the same FAMILY (same task id), so a cross-instance ``progression``
 comparison is meaningful -- but only within a comparable difficulty band, which
 is why the band is enforced here and re-checked by the adjudicator.
 
+Within that band, inspect at most ``max_attempts`` candidate seeds and prefer
+the pair closest to the source's Bot rollout length. All three step counts must
+have a spread <= ``max_step_gap`` (default 2). Rank by maximum source distance,
+then total source distance, then triplet spread; ties keep generator order.
+Without a source, match train/eval to each other. Two exact source matches end
+the search early. Refuse if no pair fits; never silently widen the limit.
+This is a difficulty proxy, not proof of equal difficulty for the task model.
+It changes the challenge sampling distribution, not the benchmark distribution.
+
 DIFFICULTY IS ``optimal_steps``, NOT ``max_steps``
 --------------------------------------------------
 Measured (docs/21 §11): ``max_steps`` is a FAMILY CONSTANT (goto/pickup = 64,
@@ -40,6 +49,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+from itertools import combinations
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 from omegaconf import OmegaConf
@@ -54,6 +64,7 @@ CHALLENGE_KIND = "challenge-ep"
 
 #: how many seeds a single ``materialize`` may inspect before giving up
 DEFAULT_MAX_ATTEMPTS = 32
+DEFAULT_MAX_STEP_GAP = 2
 
 #: rollout cap (an instance that is not solved within this is not admitted)
 OPTIMAL_STEP_CAP = 256
@@ -112,7 +123,7 @@ def _make_env(family: str, num_dists: int):
 
 
 def optimal_steps(env_wrapped: Any, seed: int, cap: int = OPTIMAL_STEP_CAP) -> Tuple[int, bool]:
-    """Replay the demonstrably optimal policy; return ``(steps, solved)``.
+    """Replay BabyAIBot; return ``(steps, solved)`` as a difficulty proxy.
 
     ``BabyAIBot`` only exposes ``replan()`` (the NEXT action), so the optimal
     length is a rollout, not a lookup. The wrapped env's ``step`` takes the
@@ -206,6 +217,10 @@ def materialize(family: str, *, base_seed: int, params: Mapping[str, Any],
     used_prints: Set[str] = {str(f) for f in (exclude_fingerprints or ())}
     rejected: List[Dict[str, Any]] = []
     admitted: List[Dict[str, Any]] = []
+    max_gap = params.get("max_step_gap", DEFAULT_MAX_STEP_GAP)
+    if type(max_gap) is not int or max_gap < 0:
+        raise ChallengeSpaceError("max_step_gap must be a non-negative integer")
+    attempts = 0
 
     env_wrapped = _make_env(family, num_dists)
     source = None
@@ -231,6 +246,7 @@ def materialize(family: str, *, base_seed: int, params: Mapping[str, Any],
             used_seeds.add(source_seed)
             used_prints.add(source["grid_sha1"])
         for seed in _seed_candidates(base_seed, family, max_attempts):
+            attempts += 1
             if seed in used_seeds:
                 rejected.append({"seed": seed, "reason": "seed_already_planned"})
                 continue
@@ -249,10 +265,20 @@ def materialize(family: str, *, base_seed: int, params: Mapping[str, Any],
             except ChallengeSpaceError as exc:
                 rejected.append({"seed": seed, "reason": str(exc)})
                 continue
+            if source is not None:
+                gap = abs(instance["optimal_steps"] - source["optimal_steps"])
+                if gap > max_gap:
+                    rejected.append({"seed": seed, "reason": "source_step_gap_exceeded",
+                                     "optimal_steps": instance["optimal_steps"],
+                                     "source_step_gap": gap, "max_step_gap": max_gap})
+                    continue
             used_seeds.add(int(seed))
             used_prints.add(print_sha)
             admitted.append(instance)
-            if len(admitted) >= 2:
+            # Two exact source matches cannot be improved by later seeds.
+            if (source is not None and sum(
+                    row["optimal_steps"] == source["optimal_steps"]
+                    for row in admitted) >= 2):
                 break
     finally:
         try:
@@ -260,20 +286,60 @@ def materialize(family: str, *, base_seed: int, params: Mapping[str, Any],
         except Exception:  # noqa: BLE001 -- closing a probe env is never fatal
             pass
 
-    if len(admitted) < 2:
+    def rank(pair):
+        left, right = pair
+        steps = [left["optimal_steps"], right["optimal_steps"]]
+        if source is not None:
+            steps.append(source["optimal_steps"])
+        span = max(steps) - min(steps)
+        if span > max_gap:
+            return None
+        gaps = ([abs(row["optimal_steps"] - source["optimal_steps"]) for row in pair]
+                if source is not None else [span, span])
+        return (max(gaps), sum(gaps), span)
+
+    # Stable tie break is generator order, not the easier/shorter instance.
+    ranked = [(rank(pair), pair) for pair in combinations(admitted, 2)]
+    ranked = [item for item in ranked if item[0] is not None]
+    if not ranked:
         raise ChallengeSpaceError(
             f"could not materialize a same-family pair for {family!r} in "
-            f"{int(max_attempts)} attempts ({len(admitted)} admitted); rejections: "
+            f"{attempts} attempts ({len(admitted)} in-band candidates, "
+            f"max_step_gap={max_gap}); rejections: "
             f"{[r.get('reason') for r in rejected][:4]}")
+    _rank, selected = min(ranked, key=lambda item: item[0])
+    train, evaluation = selected
+    selected_seeds = {row["seed"] for row in selected}
+    # Preserve attempts == rejected + 2 for existing audit consumers. These
+    # candidates were admissible but not selected, not invalid environments.
+    rejected.extend({"seed": row["seed"], "reason": "difficulty_match_not_selected",
+                     "optimal_steps": row["optimal_steps"]}
+                    for row in admitted if row["seed"] not in selected_seeds)
+    step_values = [row["optimal_steps"] for row in selected]
+    if source is not None:
+        step_values.append(source["optimal_steps"])
     return {
         "family": family,
-        "train": admitted[0],
-        "eval": admitted[1],
+        "train": train,
+        "eval": evaluation,
         **({"source": source} if source is not None else {}),
         "band": {"low": max(int(params.get("min_optimal_steps", 4)),
                             int(params.get("optimal_steps_p10", 4))),
                  "high": int(params.get("optimal_steps_p90", 0))},
-        "attempts": len(rejected) + len(admitted),
+        "difficulty_match": {
+            "version": 1, "metric": "babyai_bot_steps",
+            "policy": "closest_source_pair" if source is not None else "closest_pair",
+            "max_step_gap": max_gap,
+            "source_steps": source["optimal_steps"] if source is not None else None,
+            "train_steps": train["optimal_steps"], "eval_steps": evaluation["optimal_steps"],
+            "train_source_delta": (train["optimal_steps"] - source["optimal_steps"]
+                                   if source is not None else None),
+            "eval_source_delta": (evaluation["optimal_steps"] - source["optimal_steps"]
+                                  if source is not None else None),
+            "triplet_span": max(step_values) - min(step_values),
+            "in_band_matched_candidates": len(admitted),
+        },
+        "attempts": attempts,
         "rejected": rejected,
     }
 

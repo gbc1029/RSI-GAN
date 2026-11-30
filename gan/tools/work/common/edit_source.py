@@ -84,6 +84,21 @@ def _registered_component_note(abs_path: str) -> str:
                 return (f"\nNOTE: this file is the implementation of registered "
                         f"component '{e.get('name')}' ({role}.json); {detail}. "
                         f"Call update_component if the change is user-visible.")
+        # NOT in any registry. For component-source ``.py`` that is a mechanical
+        # dead end: the commit gate refuses the WHOLE patch with "component
+        # file(s) not registered in any registry", and every other edit of the
+        # session is dropped with it (measured 2026-11-28, run a0_full_1128a
+        # gen_2: a 194-line new tool lost that way; the agent had called
+        # register_component 15 times and the final state still had no entry).
+        # Say it at CREATE time, where one more call still fixes it.
+        norm = target.replace(os.sep, "/")
+        if norm.endswith(".py") and "/gan/components/" in norm:
+            return ("\nNOTE: this file belongs to NO registered component yet -- "
+                    "the commit gate will REFUSE the whole patch with 'component "
+                    "file(s) not registered in any registry' unless you call "
+                    "register_component(name=..., module=<this file's repo-relative "
+                    "path>) in this session. If you changed your mind, delete the "
+                    "file rather than leaving it in the workspace.")
     except Exception:  # noqa: BLE001 -- advisory probe must never fail an edit
         return ""
     return ""

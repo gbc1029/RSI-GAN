@@ -1619,6 +1619,35 @@ def episode_eval_launch(seed_info: Dict[str, Any],
     return {"episode_ids": ids, "per_task": per_task, "tasks": tasks}
 
 
+def final_episode_launch(seed_info: Dict[str, Any],
+                         domain_cfg: Optional[Dict[str, Any]] = None
+                         ) -> Optional[Dict[str, Any]]:
+    """The independent final-test episode plan, separate from evolution eval."""
+    ids = [str(x) for x in ((seed_info or {}).get("final_episode_ids") or [])]
+    if not ids:
+        return None
+    if len(set(ids)) != len(ids):
+        raise ValueError("final-test episode plan contains duplicate IDs")
+    per_task = int((seed_info or {}).get("final_episodes_per_task") or 0)
+    if per_task <= 0:
+        raise ValueError(
+            "final-test episode plan has ids but no final_episodes_per_task")
+    tasks = [str(t) for t in ((domain_cfg or {}).get("episode_tasks") or [])]
+    for raw in ids:
+        split_episode_id(raw)
+    if tasks and len(ids) != len(tasks) * per_task:
+        raise ValueError(
+            f"final-test episode plan is inconsistent: {len(ids)} ids for "
+            f"{len(tasks)} tasks x {per_task}")
+    if tasks:
+        planned_tasks = [split_episode_id(raw)[0] for raw in ids]
+        if set(planned_tasks) != set(tasks):
+            raise ValueError("final-test episode plan tasks do not match the domain")
+        if any(planned_tasks.count(task) != per_task for task in tasks):
+            raise ValueError("final-test episode plan has uneven per-task counts")
+    return {"episode_ids": ids, "per_task": per_task, "tasks": tasks}
+
+
 def challenge_val_launch(seed_info: Dict[str, Any],
                          domain_cfg: Optional[Dict[str, Any]],
                          scope_id: Any) -> Optional[Dict[str, Any]]:
@@ -1677,8 +1706,11 @@ def fixed_eval_launch_plan(seed_info: Dict[str, Any],
                            ) -> Dict[str, Any]:
     """What a FIXED-ROOT EVALUATION launch feeds the harness (ONE decision point).
 
-    Three mutually exclusive shapes, all derived from the run seed file so the
-    evaluation set is identical in every outer:
+    Mutually exclusive shapes, derived from the run seed file:
+
+    ``final_test`` (independent post-evolution episode test)
+        ``final_outer<N>_s<M>`` requires its own ``final_episode_ids``. Missing
+        final IDs fail closed; evolution evaluation IDs are never a fallback.
 
     ``challenge_val`` (episode domains, one extra round per outer)
         The challenges' ``instances.eval`` siblings for THIS outer. Selected by
@@ -1715,6 +1747,22 @@ def fixed_eval_launch_plan(seed_info: Dict[str, Any],
                 f"challenge-val scope {scope_id!r} has no challenge_val_episodes "
                 f"entry in the run seed file; refusing to fall back to the core "
                 f"evaluation plan")
+        if str(scope_id).startswith("final_outer"):
+            final_plan = final_episode_launch(seed_info, domain_cfg)
+            if not final_plan:
+                raise ValueError(
+                    f"final-test scope {scope_id!r} has no final_episode_ids; "
+                    "refusing to fall back to the evolution evaluation set")
+            return {
+                "mode": "final_test",
+                "num_samples": int(final_plan["per_task"]),
+                "anchor_ids": list(final_plan["episode_ids"]),
+                "sample_seed": None,
+                "questions_required": False,
+                "subset": str(default_subset),
+                "episode_ids": list(final_plan["episode_ids"]),
+                "per_task": int(final_plan["per_task"]),
+            }
     episode = episode_eval_launch(seed_info, domain_cfg)
     if episode:
         return {
@@ -2810,6 +2858,71 @@ def harness_total_timeout(domain_cfg: Dict[str, Any], num_samples: int) -> int:
         return int(declared)
     question_timeout_s = int(domain_cfg.get("question_timeout_s") or 300)
     return int(num_samples) * question_timeout_s + _HARNESS_TIMEOUT_SLACK_S
+
+
+# MIRROR of ``agent/llm.py:LLM_RETRY_MAX_TIME_S`` -- the retry loop's own wall
+# window (``backoff.on_exception(max_time=...)``). Duplicated here because the
+# framework must not import agent code to validate a framework budget, exactly
+# the way ``build._LLM_RETRY_BUDGET_S`` mirrors it for the seat watchdog.
+# ``scripts/local/test_step_budget_guard.py`` asserts the two numbers agree, so
+# drift fails a test instead of silently reopening the hole below.
+STEP_RETRY_WINDOW_S = 900.0
+
+
+class StepBudgetError(ValueError):
+    """A per-child wall budget that cannot fit the retry chain inside it."""
+
+
+def question_timeout(domain_cfg: Dict[str, Any], *, default: Any = None,
+                     llm_client_timeout_s: Any = None) -> int:
+    """Resolve the per-child wall budget AND refuse an unsatisfiable one.
+
+    ``domains/harness.py:QUESTION_TIMEOUT`` is applied to ONE sandboxed child
+    (``subprocess.run(..., timeout=QUESTION_TIMEOUT)``). For a question domain
+    that child answers one question; for a STEP-FANNED episode domain
+    (``harness_episode_workers`` declared) it answers one ENV STEP -- and the
+    budgets inside it are ``llm_client_timeout_s`` for ONE attempt plus
+    ``STEP_RETRY_WINDOW_S`` for the retry loop. An inner budget larger than the
+    wrapper hosting it is UNSATISFIABLE, and its failure is invisible: the
+    episode is recorded ``aborted`` with ``progression: 0.0``, i.e. a zero that
+    reads as bad play.
+
+    Measured 2026-11-26 (``challenge_verify_1126b``): ``balrog_babyai`` inherited
+    the 300s default while its step child was allowed 600s per attempt. 5 of 45
+    episodes aborted -- every one ``TimeoutExpired: ... /usr/bin/bwrap ...`` --
+    and two of them voided a 5-episode evaluation round (40% > the 25% guard), so
+    the outer boundary produced ``val_mean: null`` and ``task_val_delta: null``.
+    The step mean is ~2.4s (2339.6s / 967 steps), so only a retry CHAIN can reach
+    300s: two ~135s upstream attempts fit (270s), three do not (405s).
+
+    SCOPED to ``harness_episode_workers`` domains on purpose. The same inequality
+    is also untrue for older question domains (``paper_review`` declares 300s
+    with a 600s client budget), but refusing THEM is a separate behavioural
+    decision with a far wider blast radius; this guard fires only where one
+    number covers an episode's whole step fan-out.
+    """
+    budget = int(domain_cfg.get("question_timeout_s") or default or 300)
+    if not domain_cfg.get("harness_episode_workers"):
+        return budget
+    try:
+        client = float(llm_client_timeout_s
+                       if llm_client_timeout_s is not None
+                       else os.environ.get("GAN_LLM_TIMEOUT_S", 600))
+    except (TypeError, ValueError):
+        return budget
+    # + one more full attempt: backoff's max_time window starts at the FIRST
+    # call, so the final attempt may begin just before the window closes and
+    # then run for its own entire client budget.
+    need = client + STEP_RETRY_WINDOW_S
+    if budget < need:
+        raise StepBudgetError(
+            f"question_timeout_s={budget}s cannot fit one step child's retry "
+            f"chain inside it (llm_client_timeout_s={client:g}s + retry window "
+            f"{STEP_RETRY_WINDOW_S:g}s = {need:g}s). The harness kills the child "
+            f"before its own LLM call can legally finish, so every retrying step "
+            f"becomes an `aborted` episode that reads as a zero. Declare "
+            f"question_timeout_s >= {need:g}s (1200 leaves staging/report slack).")
+    return budget
 
 
 def task_llm_call_budget(domain_cfg: Dict[str, Any], num_samples: int,

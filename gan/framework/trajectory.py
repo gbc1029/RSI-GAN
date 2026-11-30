@@ -86,6 +86,25 @@ _SENSITIVE_NESTED = {
 }
 _REDACTION_MARK = "[REDACTED:sensitive]"
 
+#: Which BLIND PROJECTION produced an evaluator's `predicted_score` (2026-11-24).
+#: A calibration threshold is only meaningful against predictions that were made
+#: without the answer, so the provenance must be a RECORDED fact, not an
+#: assumption about run dates:
+#:
+#:   1 -- implicit / pre-fix: the projection filtered exact top-level keys only,
+#:        so `episodes_solved` / `mean_progression` reached the blind prompt.
+#:        Any prediction whose version is absent or 1 is NON-COMPARABLE: the
+#:        evaluator may have read the score.
+#:   2 -- the three-layer vocabulary above (`_SENSITIVE_KEYS` + `_SENSITIVE_NESTED`).
+#:
+#: The version is stamped on the generation whose prediction it describes
+#: (`child.meta["blind_view_version"]`), NEVER retro-fitted onto older nodes: a
+#: settled verdict is not rewritten, it is labelled.
+BLIND_VIEW_VERSION = 2
+
+#: Versions whose `predicted_score` may be pooled into a calibration estimate.
+BLIND_VIEW_COMPARABLE = frozenset({2})
+
 # Rendered-view caps for trajectory reads (docs/17 §15). The tool-level
 # DEFAULT stays 6000; the seat-broker CEILING was a legacy hard 6000 that
 # silently refused every larger request (field audit smoke_1030_204345: the
