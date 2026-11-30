@@ -511,6 +511,10 @@ class ParentLLMProxy:
         gw_request_id: Optional[str] = None
         gw_error_code: Optional[str] = None
         gw_error_type: Optional[str] = None
+        # Set only when THIS proxy invented the error (the `except Exception`
+        # branch below); absent means the status came from the gateway itself.
+        synthetic = False
+        synthetic_error: Optional[str] = None
         delivered = True
         try:
             if not self.upstream_base or not self.upstream_key:
@@ -552,7 +556,16 @@ class ParentLLMProxy:
                 gw_error_type = decoded["error"].get("type")
             delivered = handler._reply(status, decoded)
 
-        except Exception:
+        except Exception as exc:          # noqa: BLE001 -- every transport failure
+            # A SYNTHETIC 502: the gateway may never have been reached, or it
+            # answered with something we could not read. This used to be recorded
+            # EXACTLY like a real upstream 502 (status 502, gw_error_code None),
+            # so "our path is broken" and "their upstream is broken" were
+            # indistinguishable offline -- measured cost 2026-11-27: an entire
+            # morning of 502s (44% of all calls) had to be re-attributed by
+            # comparing per-model failure rates hour by hour.
+            synthetic = True
+            synthetic_error = type(exc).__name__
             status = 502
             delivered = handler._reply(
                 502, {"error": {"message": "upstream proxy failure"}})
@@ -571,6 +584,13 @@ class ParentLLMProxy:
                          "gw_request_id": gw_request_id,
                          "gw_error_code": gw_error_code,
                          "gw_error_type": gw_error_type,
+                         # TRUE = the gateway never answered us (connection/TLS/
+                         # timeout) and this 502 is OUR wording; ABSENT = the
+                         # gateway itself returned that status. Everything about
+                         # attribution hangs on this one bit.
+                         **(({"synthetic": True,
+                             "synthetic_error": synthetic_error})
+                            if synthetic else {}),
                          "prompt_tokens": usage.get("prompt_tokens"),
                          "completion_tokens": usage.get("completion_tokens"),
                          "total_tokens": usage.get("total_tokens"),

@@ -6,6 +6,7 @@ import os
 import queue
 import random
 import shutil
+import time
 import traceback
 from collections import defaultdict
 from pathlib import Path
@@ -268,6 +269,43 @@ def render_history(entries, max_chars=0):
         block = block[:max_chars] + " ...[history truncated]"
     return block
 
+
+# How many episodes a DEGRADED round may re-run after a worker died without
+# delivering (2026-11-27). Deliberately small: each recovery is one extra child
+# process on the tail of an already-degraded round, so its purpose is to rescue
+# the one or two episodes a dead worker stranded, never to re-run a round.
+_MAX_MASTER_RECOVERIES = 3
+# Upper bound for ONE recovery child. An episode is capped by its step budget,
+# so this only has to be generous enough that a slow-but-alive episode is not
+# cut off; a genuinely wedged one is terminated afterwards.
+_MASTER_RECOVERY_TIMEOUT_S = 3600.0
+
+
+def abort_retry_k(config) -> int:
+    """How many times an ABORTED episode is re-run (``eval.abort_retry_k``).
+
+    Default 1. An abort is an INFRASTRUCTURE drop -- a sandboxed step child
+    killed by its wall budget, a dead worker -- never a play outcome, so
+    re-running the SAME seeded episode once is strictly better than scoring the
+    drop 0.0. Measured 2026-11-26 (``challenge_verify_1126b``): 2 of 5 episodes
+    aborted with ``TimeoutExpired: ... /usr/bin/bwrap ...``, the round hit 40% >
+    ``max_aborted_ratio`` 0.25 and was voided, leaving ``val_mean: null`` and
+    ``task_val_delta: null`` for the whole outer boundary.
+
+    0 disables the retry (exact pre-2026-11-27 behaviour). A malformed value
+    falls back to the default instead of disabling it -- "cannot parse" must not
+    silently turn a safety net off.
+    """
+    eval_cfg = getattr(config, "eval", None)
+    if eval_cfg is None and isinstance(config, dict):
+        eval_cfg = config.get("eval")
+    try:
+        raw = eval_cfg.get("abort_retry_k", 1) if eval_cfg is not None else 1
+        return max(0, int(raw or 0))
+    except (TypeError, ValueError, AttributeError):
+        return 1
+
+
 class EvaluatorManager:
     """Manages evaluation of agents across multiple environments and tasks.
 
@@ -333,6 +371,16 @@ class EvaluatorManager:
                     else:
                         self.episodes.append({**slot, "env": env_name, "task": task})
         self.num_workers = config.eval.num_workers
+        # ABORT RETRY (2026-11-27). An `aborted` episode is an INFRASTRUCTURE
+        # drop (a sandboxed step child killed by its wall budget, a dead worker),
+        # not a play outcome, so re-running it once is strictly better than
+        # scoring it 0.0: episodes are seeded and the env is rebuilt per attempt,
+        # so the retry is the SAME exam -- whereas the alternative was voiding a
+        # whole 5-episode evaluation round (measured: 2 aborts = 40% > the 25%
+        # `max_aborted_ratio` guard, which then threw away `val_mean` and left
+        # `task_val_delta: null` for the entire outer boundary).
+        # 0 disables. Declared in `domains/balrog/config/config.yaml`.
+        self.abort_retry_k = abort_retry_k(config)
 
     def write_plan(self, output_dir):
         """Persist this generation's episode plan (audit; read back by task_runner)."""
@@ -441,6 +489,68 @@ class EvaluatorManager:
                           env_name, task, episode_idx, e)
         return log
 
+    def _run_one_episode(self, ep, evaluator, agent_factory, *,
+                         position=1, process_num=None):
+        """Run ONE episode, retrying it up to ``abort_retry_k`` times on abort.
+
+        The retry lives HERE rather than in the two callers so the sequential and
+        the parallel paths cannot disagree about it (they are the same body
+        copied twice, which is how the legacy divergence started).
+
+        What a retry is and is not:
+          * the episode is SEEDED and `run_episode` owns/closes its env, so a
+            retry replays the identical exam -- this is not a second sample;
+          * only a FINAL failure writes the aborted row, and that row records
+            ``abort_attempts`` + ``prior_abort_errors`` so the archive shows the
+            retries instead of hiding them;
+          * a recovered episode records ``abort_retries`` and
+            ``recovered_after_abort`` -- a reader can tell "infrastructure
+            hiccup, then it played" from "it played first time";
+          * the append-only transcript keeps the failed attempt's steps (the step
+            child is explicitly not allowed to truncate, docs/19 §12.28), so the
+            evidence of the drop survives too.
+        """
+        env_name, task, episode_idx = ep["env"], ep["task"], ep["episode_idx"]
+        errors = []
+        attempt = 0
+        while True:
+            chat_history_file = os.path.join(
+                self.output_dir, env_name, task,
+                f"{task}_run_{int(episode_idx or 0):02d}_chat_history.jsonl")
+            Path(chat_history_file).parent.mkdir(exist_ok=True, parents=True)
+            try:
+                agent = agent_factory.create_agent(chat_history_file=chat_history_file)
+                kwargs = dict(position=position, episode_idx=episode_idx,
+                              episode_seed=ep["seed"], episode_id=ep["id"],
+                              is_anchor=ep["anchor"])
+                if process_num is not None:
+                    kwargs["process_num"] = process_num
+                log = evaluator.run_episode(task, agent, **kwargs)
+            except Exception as e:  # noqa: BLE001 -- one episode must not void the run
+                tb = traceback.format_exc()
+                attempt += 1
+                errors.append(f"{type(e).__name__}: {e}"[:300])
+                if attempt > self.abort_retry_k:
+                    logging.error("episode %s aborted after %d attempt(s): %s\n%s",
+                                  ep.get("id"), attempt, e, tb)
+                    log = self._record_aborted(ep, e, tb)
+                    log["abort_attempts"] = attempt
+                    if len(errors) > 1:
+                        log["prior_abort_errors"] = errors[:-1]
+                    return log
+                logging.warning(
+                    "episode %s aborted (attempt %d/%d), retrying the SAME "
+                    "seeded episode: %s", ep.get("id"), attempt,
+                    self.abort_retry_k + 1, e)
+                continue
+            if attempt:
+                log["abort_retries"] = attempt
+                log["recovered_after_abort"] = True
+                log["prior_abort_errors"] = errors
+                logging.warning("episode %s recovered after %d aborted attempt(s)",
+                                ep.get("id"), attempt)
+            return log
+
     def _run_sequential(self, agent_factory):
         """Run the evaluation sequentially.
 
@@ -454,22 +564,12 @@ class EvaluatorManager:
         total_episodes = len(self.episodes)
         with tqdm(total=total_episodes, desc="Evaluating Episodes", position=0, disable=True) as pbar:
             for ep in self.episodes:
-                env_name, task, episode_idx = ep["env"], ep["task"], ep["episode_idx"]
+                env_name = ep["env"]
                 evaluator = self.env_evaluators[env_name]
-
-                # Create agent
-                chat_history_file = os.path.join(self.output_dir, env_name, task, f"{task}_run_{episode_idx:02d}_chat_history.jsonl")
-                Path(chat_history_file).parent.mkdir(exist_ok=True, parents=True)
-                try:
-                    agent = agent_factory.create_agent(chat_history_file=chat_history_file)
-                    episode_log = evaluator.run_episode(
-                        task, agent, position=1, episode_idx=episode_idx,
-                        episode_seed=ep["seed"], episode_id=ep["id"], is_anchor=ep["anchor"],
-                    )
-                except Exception as e:  # noqa: BLE001 -- one episode must not void the run
-                    tb = traceback.format_exc()
-                    logging.error("episode %s aborted: %s\n%s", ep.get("id"), e, tb)
-                    episode_log = self._record_aborted(ep, e, tb)
+                # Agent creation + the abort RETRY live in ONE helper, shared with
+                # the parallel path (see _run_one_episode).
+                episode_log = self._run_one_episode(
+                    ep, evaluator, agent_factory, position=1)
                 results[env_name].append(episode_log)
                 pbar.update(1)
         return results
@@ -575,10 +675,11 @@ class EvaluatorManager:
         missing = [ep for ep in self.episodes if _episode_key(ep) not in delivered]
         if missing:
             logging.error(
-                "balrog: %d/%d episode(s) never came back from a worker -- recording "
-                "them as aborted instead of shrinking the denominator",
+                "balrog: %d/%d episode(s) never came back from a worker -- recovering "
+                "them in the MASTER instead of shrinking the denominator",
                 len(missing), total_tasks,
             )
+            recovered = 0
             for ep in missing:
                 path = os.path.join(
                     self.output_dir, ep["env"], ep["task"],
@@ -590,12 +691,83 @@ class EvaluatorManager:
                     logging.error("episode %s finished on disk but lost its result row; "
                                   "keeping the file", ep.get("id"))
                     continue
-                log = self._record_aborted(
-                    ep, RuntimeError("episode worker died before delivering a result"))
+                # F (2026-11-27): a DEAD WORKER is an infrastructure drop, and the
+                # `abort_retry_k` path never covered it -- the episode was stamped
+                # aborted with no attempt at all. All workers are joined by now, so
+                # the recovery runs HERE, in the master, through the SAME helper
+                # (which applies its own retry budget). Bounded: a pathological
+                # round cannot stall the tail on dozens of re-runs.
+                if recovered >= _MAX_MASTER_RECOVERIES:
+                    logging.error("episode %s not recovered: master recovery limit "
+                                  "(%d) reached", ep.get("id"), _MAX_MASTER_RECOVERIES)
+                    log = self._record_aborted(
+                        ep, RuntimeError("episode worker died and the master recovery "
+                                         "limit was reached"))
+                    results[ep["env"]].append(log)
+                    continue
+                try:
+                    log = self._recover_in_child(ep, agent_factory, position=1)
+                except Exception as exc:  # noqa: BLE001 -- the row must still exist
+                    logging.error("master recovery failed for %s: %s", ep.get("id"), exc)
+                    log = None
+                else:
+                    recovered += 1
+                if log is None:
+                    log = self._record_aborted(
+                        ep, RuntimeError("episode worker died before delivering a "
+                                         "result; the isolated recovery attempt did "
+                                         "not come back either"))
+                else:
+                    log["recovered_in_master"] = True
                 # Append it as well: ``run()`` counts aborted rows to decide
                 # whether the whole round is an infrastructure failure.
                 results[ep["env"]].append(log)
         return results
+
+    def _recover_in_child(self, ep, agent_factory, position=1):
+        """Re-run ONE stranded episode in a FRESH worker child; ``None`` on death.
+
+        Deliberately a CHILD, not an in-process call: the reason an episode never
+        came back is that its worker DIED, and a poison that kills a process would
+        kill the harness too if the recovery ran in the master (measured on the
+        isolation suite, whose killer is env-triggered and takes down whatever
+        process plays the episode). The child reuses ``_worker`` verbatim, so the
+        per-episode exception handling and the ``abort_retry_k`` retry apply
+        unchanged, and a fatal kill costs one lost episode rather than the round.
+        """
+        ctx = multiprocessing.get_context("fork")
+        tasks, results_q = ctx.Queue(), ctx.Queue()
+        tasks.put(ep)
+        tasks.put(None)                       # the worker's terminator
+        proc = ctx.Process(target=self._worker,
+                           args=(tasks, results_q, agent_factory, position))
+        proc.start()
+        row = None
+        deadline = time.time() + _MASTER_RECOVERY_TIMEOUT_S
+        try:
+            while True:
+                try:
+                    row = results_q.get(timeout=_EPISODE_POLL_S)
+                    break
+                except queue.Empty:
+                    pass
+                if not proc.is_alive():
+                    try:
+                        row = results_q.get_nowait()
+                    except queue.Empty:
+                        row = None
+                    break
+                if time.time() >= deadline:
+                    logging.error("master recovery for %s exceeded %.0fs",
+                                  ep.get("id"), _MASTER_RECOVERY_TIMEOUT_S)
+                    break
+        finally:
+            proc.join(timeout=_WORKER_JOIN_S)
+            if proc.is_alive():
+                logging.error("recovery child pid %s did not exit; terminating", proc.pid)
+                proc.terminate()
+                proc.join(timeout=5.0)
+        return row
 
     def _worker(self, task_queue, results_queue, agent_factory, position):
         """Worker process for parallel evaluation.
@@ -619,21 +791,12 @@ class EvaluatorManager:
                 env_name, task, episode_idx = item["env"], item["task"], item["episode_idx"]
                 evaluator = self.env_evaluators[env_name]
 
-                # Create a fresh agent per episode so files don't collide across parallel runs
-                chat_history_file = os.path.join(self.output_dir, env_name, task, f"{task}_run_{episode_idx:02d}_chat_history.jsonl")
-                Path(chat_history_file).parent.mkdir(exist_ok=True, parents=True)
-                agent = agent_factory.create_agent(chat_history_file=chat_history_file)
-
-                result = evaluator.run_episode(
-                    task,
-                    agent,
-                    process_num=process_num,
-                    position=position + 1,
-                    episode_idx=episode_idx,
-                    episode_seed=item["seed"],
-                    episode_id=item["id"],
-                    is_anchor=item["anchor"],
-                )
+                # Agent creation + the abort RETRY live in ONE helper shared with
+                # the sequential path; only a FINAL failure raises out of it as an
+                # aborted row (so this except stays the outer safety net).
+                result = self._run_one_episode(
+                    item, evaluator, agent_factory,
+                    position=position + 1, process_num=process_num)
                 result["process_num"] = process_num  # Include process number in result
                 result["env_name"] = env_name
                 results_queue.put(result)

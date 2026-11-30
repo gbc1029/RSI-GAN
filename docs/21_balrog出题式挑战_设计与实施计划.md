@@ -1214,3 +1214,85 @@ balrog 12 套 + 框架 9 套 + `compileall` 全绿。`test_challenge_flow.py` �
 - **验证对象**：固定集父子比较与隐藏题使用同一实际候选。固定集保持原评测题目；隐藏题仅取该候选实际消费的挑战，不扫描历史挑战。使用持久化代码及配置，结束恢复主线；多题同族时补齐各族固定槽位，避免随机填充。缺失、aborted 或执行失败的隐藏结果保留未知。
 - **信用**：evaluator 仍只使用原 claim-accuracy blend。planner gate 复用现有开关（默认关闭），按 progression 口径读取候选挑战；正向信用要求同候选的固定集父子完整覆盖并改善，partial 均分保留但不足以证明改善。隐藏结果单列，不覆盖训练裁决或重复奖励。启动预算和成本归因覆盖 taskval/cval。
 - **范围**：Balrog 仍采用旧实例对新实例的同族验收，不能视为同题因果配对或全面语义可信证明。IMO 模型、v3 协议和原题流程保持；IMO 出题和 planner 指导探索另议。
+## 23. 盲区泄漏修复 + 泛化门控（2026-11-24，合并上游后）
+
+> 本节记录的是**本分支**在合并 `origin/outer-supernode`（36 个提交）之后仍然需要的两项修复。
+> 上游已经自行修掉了"兄弟子代重复消费"那一条（`90043eb`，方式见 §23.2），本地那一版已丢弃。
+
+### 23.1 盲区泄漏（历史性，从 2026-11-08 起一直存在）
+
+**证据**（`a0_o3i3n2` 里 evaluator 自己的会话，`trajectory/outer_1/roles/evaluator/evaluate/gen_0.jsonl`）：
+
+```
+"episodes_solved": 8, "mean_progression": 80.0
+...
+10 episodes requested, 10 played, 8 solved → 80% success rate
+```
+
+第二段是模型自己写的。**根因**：`_report_view_for_evaluator` 只按 `trajectory._SENSITIVE`
+过滤**顶层精确键**，而 P1-9 加进 `compute_report_summary` 的 `episodes_solved` /
+`mean_progression` 不在名单里 → 直接进了盲阶段 prompt。解出局数是分数的分子，平均进度就是分数。
+
+**修法**（`gan/framework/trajectory.py`，仍是单一来源）：
+
+| 层 | 内容 |
+|---|---|
+| `_SENSITIVE`（文本子串） | `redact()` 用；原 6 个 + 追加新名字 |
+| `_SENSITIVE_KEYS`（顶层精确键） | 原 6 个 + `episodes_solved`、`mean_progression` |
+| `_SENSITIVE_NESTED` | `behavior` → `step_exhausted_share` / `episodes_step_exhausted` / `stop_reason_counts` / `outcome_decided_episodes` |
+
+保留：`coverage`、`episodes_requested/played`、`sample_n_*`、`contract_ok`、`invalid_rate`、
+`aborted_ratio`、`action_distribution`（预测分布）、`behavior` 的几何与动作类事实。
+**checker 不受影响**（读的是完整 `node.meta["report_summary"]`）。
+**reveal 不受影响**（只带一个数 `benchmark_score`）。
+
+**连带结论**：`calibration.under/over-prediction` 的历史命中**被污染**（那些"盲"预测看得见解出率），
+`calibration_tol=0.15` 必须在修复后的数据上重新标定。`AGENTS.md` 两处已改。
+
+### 23.2 consume 假警报（上游已修，本地版丢弃）
+
+上游 `90043eb` 的修法更严：`_challenge_consume(parent, child, challenges)` 只在
+**train 实例确实出现在该代的 `episode_plan.json`** 时才落账（否则记
+`challenge_train_not_scheduled`），并且调用方传的是"本子代拿到的 list"（兄弟拿走后自然为空，
+`if not challenges: return []`）。本分支原先把 id 记在 `loop._challenge_acquired` 的做法
+与它等价但更弱，**已随合并丢弃**。
+
+`scripts/local/test_challenge_bookkeeping.py` 现在钉住上游契约：空列表静默、未调度不消费不抛、
+调度了恰好消费一次，且全程**不得出现 `challenge_consume_failed`**。
+
+### 23.3 `generalized` 门控（本地修复，合并后重新落位）
+
+**症状**：同一代同时出现
+
+```
+challenge_settled {state: UNDECIDABLE, reason: missing_or_unusable_grader_evidence}
+challenge_val_ready {generalized: 1, undecidable: 0}
+```
+
+**真相**：settle 是对的（父代 qid 与 train 实例两行都 `aborted`）。错在 cval 列：
+`generalized = not present_on_eval_instance`，**只看 eval 侧**。那次 eval 实例只是
+**不再绕圈**（putnext 主流失败是步数耗尽 84%），于是"谓词为假"被读成"已修复"。
+
+**修法**：新增纯函数 `GanLoop._challenge_val_entry(row, ep, present)`：
+
+| train_state | eval 侧 | generalized | generalized_reason |
+|---|---|---|---|
+| 非 `VERIFIED_REPAIR` | 任意 | `None` | `train_not_supported` |
+| `VERIFIED_REPAIR` | 谓词 False | `True` | `""` |
+| `VERIFIED_REPAIR` | 谓词 True | `False` | `""` |
+| `VERIFIED_REPAIR` | 行缺失 | `None` | `eval_undecidable` |
+
+原始事实另存 `eval_defect_absent`，`train_state` 落列；`challenge_val_ready` 增
+`generalized_blocked` / `eval_defect_absent` 两个计数。
+
+**历史结论撤回**：用修复后的逻辑重放归档 cval，得到
+`generalized: null / train_not_supported`（`defect_present: false, progression: 0.0`）——
+之前"outer 2 有一次真正泛化"的说法**作废**；归档里的旧值属于未门控口径，不可与今后比较。
+
+### 23.4 验收
+
+| 套件 | 断言 |
+|---|---|
+| `scripts/local/test_blind_view.py`（新） | **87** |
+| `scripts/local/test_challenge_bookkeeping.py`（新，按上游契约重写） | **20** |
+| `scripts/local/replay_cval_gated.py`（本地） | 重放归档 cval，验证 headline 翻转 |

@@ -279,10 +279,57 @@ domains:
     # a clean teardown (0 leftover bwrap / task_worker). The binding constraint is
     # MEMORY, not the 32 cores: do not raise this and the arm count together
     # (3 arms x 4 workers would put ~6 GB of step children on a 7 GB box).
+    #
+    # 3 -> 2 (2026-11-27). The abort below was LOAD-DEPENDENT: every ENV STEP is
+    # a fresh bwrap child that re-imports the venv and then waits on the gateway,
+    # so nine concurrent step children (3 workers x 3 arms) turn one slow call
+    # into a dead step. Measured on challenge_verify_1126b: 5 of 45 episodes
+    # aborted, ALL of them `TimeoutExpired: ... /usr/bin/bwrap ...`, and every
+    # one of the 40 slow attempts that produced them sat at ~135s on a 502.
+    # Cost of that change: ~+40% wall clock; benefit: the failure mode stopped
+    # being routine.
+    #
+    # 2 -> 3 (2026-11-28) is NOT a revert of the above: the CAUSE the 3->2 change
+    # was working around is gone. The step budget is 1800s (was an inherited 300s
+    # against a 600s client budget and a 300s retry window -- unsatisfiable by
+    # construction), and an aborted episode is now retried once (`abort_retry_k`)
+    # and a worker-lost episode is re-run in an isolated child. Measured at 2
+    # workers on challenge_verify_1127a: 0 aborts / 50 episodes, 429 10.4%.
+    # Expected here: 429 ~12% (still absorbed by the retry window) and
+    # ~1.45x the throughput; single-arm memory is ~1.5 GB of the 7 GB box, far
+    # from the 4.5 GB peak measured for NINE concurrent step children.
     harness_episode_workers: 3
+    # PER-STEP WALL BUDGET (2026-11-27) -- the value this domain used to INHERIT
+    # from the 300s default, which was wrong by construction:
+    #
+    #   * one balrog "question" is an EPISODE, but `QUESTION_TIMEOUT` wraps ONE
+    #     STEP child (`_SandboxedBalrogAgent.forward` -> `_run_sandboxed_agent`),
+    #     so this number is a per-STEP budget; steps == llm_calls per episode in
+    #     the archive confirms the 1:1 shape.
+    #   * INSIDE that child: `llm_client_timeout_s: 600` allows ONE attempt to run
+    #     for 600s, and `agent/llm.py:LLM_RETRY_MAX_TIME_S = 300` lets the retry
+    #     loop keep going for another 300s from the first failure. Worst case is
+    #     therefore 600 + 300 = 900s -- THREE TIMES the 300s that killed the
+    #     sandbox hosting it. An inner budget larger than its enclosing wrapper is
+    #     unsatisfiable: the child is executed to completion only if the gateway
+    #     never retries.
+    #   * measured shape: the step mean is ~2.4s (gen0: 2339.6s / 967 steps), so
+    #     a per-step budget of a few hundred seconds is 100x the mean and only a
+    #     RETRY CHAIN could ever reach it.
+    # 1800 = 600 (one attempt) + 900 (retry window, raised from 300 on 2026-11-27:
+    # the gateway HANGS 92-183s before a 502 and 300s admitted only two attempts)
+    # + 300 (staging/import/report slack).
+    # Guarded at startup by `task_execution.question_timeout`; offline proof in
+    # `scripts/local/test_step_budget_guard.py`.
+    question_timeout_s: 1800
     # Aborted-round guard -- see the generic `balrog` family below. REPEATED
     # here on purpose: resolve_domain picks the LONGEST prefix only, so a
     # concrete family never inherits the generic one's keys.
+    #
+    # Still 0.25 (one abort in five): the budget above removes the CAUSE, and the
+    # guard exists so an infrastructure drop is never read as a play-quality
+    # regression. Loosening it instead would let a 2/5-aborted round stamp a
+    # depressed score into the lineage, which is the exact thing it prevents.
     max_aborted_ratio: 0.25
     # CROSS-STEP MEMORY (方案 a): 16 messages = the last 8 steps, the upstream
     # default. Measured prompt cost on this domain: +~1.1KB / +275 tokens per
@@ -380,24 +427,37 @@ domains:
     # materialize when this disagrees with the domain config's own value
     # (fail-closed drift check, same style as `episode_tasks`).
     #
-    # The band numbers are MEASURED, not guessed (2026-11-19,
-    # `scripts/local/probe_challenge_space.py 24`: 24 challenge seeds per
-    # family, `optimal_steps` = length of BabyAIBot's rollout, 0.00-0.04 s each,
-    # all 24 solved in every family):
+    # The band numbers are MEASURED, not guessed. RE-MEASURED 2026-11-24 on
+    # **240 seeds per family** (`scripts/local/calibrate_difficulty_band.py
+    # --part a --seeds 240`, `optimal_steps` = length of BabyAIBot's rollout,
+    # 0.00-0.04 s each, 0 unsolved in every family). The previous values came
+    # from 24 seeds, where p10/p90 are the 2nd/3rd order statistic -- two of the
+    # five declared p10 values turned out to sit OUTSIDE the 95% bootstrap CI of
+    # the re-measured one (`open` 12 vs [9,10], `pick_up_seq_go_to` 9 vs [7,8]),
+    # i.e. the old band was excluding legitimate in-distribution instances.
     #
-    #   family                  min  p10  p50  p90  max   admissibility
-    #   goto                      1    2    5    7    8   floor 4 -> [4, 7]
-    #   pickup                    3    4    5    8   10   [4, 8]
-    #   open                      7   12   16   19   24   [12, 19]
-    #   putnext                   6    7   12   15   16   [7, 15]
-    #   pick_up_seq_go_to         6    9   13   16   17   [9, 16]
+    #   family                  n    min  p10 [95% CI]   p50  p90 [95% CI]   max  (old p10/p90)
+    #   goto                  240     1   2 [2,3]         5   8 [7,8]        14   (2/7)
+    #   pickup                240     2   3 [3,4]         6   9 [8,9]        15   (4/8)
+    #   open                  240     6   9 [9,10]       14  19 [18,20]      29   (12/19)  <- p10 was out of CI
+    #   putnext               240     4   7 [6,7]        11  15 [14,15]      21   (7/15)
+    #   pick_up_seq_go_to     240     2   7 [7,8]        12  16 [15,17]      20   (9/16)   <- p10 was out of CI
     #
     # `min_optimal_steps: 4` is the floor from docs/21 §11 (an instance the
     # optimal policy solves in 1-3 steps is not a question). It deliberately
-    # RAISES goto's low end above its own p10: goto's p10 is 2, i.e. a tenth of
-    # the family is near-trivial, and a challenge must not be trivial. The
+    # RAISES goto's/pickup's low end above their own p10: a tenth of those
+    # families is near-trivial, and a challenge must not be trivial. The
     # effective band is therefore `[max(min_optimal_steps, p10), p90]`, computed
     # in ONE place (`challenge_space.validate_episode`).
+    #
+    # THE BAND IS AN ADMISSIBILITY FILTER, NOT A DIFFICULTY MATCH. Measured on
+    # 975 archived episodes / 15 runs (`--part b`): exhaustion rises with
+    # `optimal_steps` only in goto (rho +0.50, run-clustered CI [+0.23,+0.62])
+    # and pickup (+0.27, [+0.14,+0.37]); open (+0.16, [-0.02,+0.36]),
+    # pick_up_seq_go_to (+0.03, [-0.17,+0.13]) and putnext (+0.07, [-0.11,+0.14])
+    # show NO stable gradient. So "both instances are in band" guarantees
+    # "not trivial / in distribution", and must never be quoted as
+    # "comparably hard for the agent".
     #
     # A family ABSENT from `params` has no measured band, i.e. it cannot host a
     # challenge yet -- the A-layer validator reports that by name instead of
@@ -405,6 +465,9 @@ domains:
     # today) is in the same state: challenges are not available there.
     challenge_space:
       num_dists: 0
+      # Maximum Bot-step spread across source/train/eval; family params may override.
+      # Prefer the closest pair within max_attempts; never relax this on failure.
+      max_step_gap: 2
       # A-layer: how many seeds one materialization may inspect before it gives
       # up. 32 > 24 measured seeds, so a 24-seed sample is fully explorable and
       # a refusal means "the band really has no admissible pair here".
@@ -413,14 +476,14 @@ domains:
         "BabyAI-MixedTrainLocal-v0/goto":
           min_optimal_steps: 4
           optimal_steps_p10: 2
-          optimal_steps_p90: 7
+          optimal_steps_p90: 8
         "BabyAI-MixedTrainLocal-v0/pickup":
           min_optimal_steps: 4
-          optimal_steps_p10: 4
-          optimal_steps_p90: 8
+          optimal_steps_p10: 3
+          optimal_steps_p90: 9
         "BabyAI-MixedTrainLocal-v0/open":
           min_optimal_steps: 4
-          optimal_steps_p10: 12
+          optimal_steps_p10: 9
           optimal_steps_p90: 19
         "BabyAI-MixedTrainLocal-v0/putnext":
           min_optimal_steps: 4
@@ -428,14 +491,19 @@ domains:
           optimal_steps_p90: 15
         "BabyAI-MixedTrainLocal-v0/pick_up_seq_go_to":
           min_optimal_steps: 4
-          optimal_steps_p10: 9
+          optimal_steps_p10: 7
           optimal_steps_p90: 16
     task_brief: >-
       Play the BabyAI navigation environment. At each step, inspect the mission
       and observation and respond with exactly one valid environment action.
 
   balrog_babaisai:
-    question_timeout_s: 600
+    # PER-STEP budget -- same reasoning as balrog_babyai above: the harness wraps
+    # ONE step child in `QUESTION_TIMEOUT`, and the child may spend
+    # llm_client_timeout_s (600) + STEP_RETRY_WINDOW_S (900 since 2026-11-27)
+    # inside that wrapper. It was 600, i.e. EXACTLY the single-attempt budget:
+    # one retry was already unsatisfiable (600 > 600). 1800 = 600 + 900 + 300.
+    question_timeout_s: 1800
     # 40 tasks (config.yaml babaisai_tasks) x 100 steps (baba env max_steps).
     # That is 4000 agent sessions PER unit: 40 x 100 x 10s = 40000s (~11h) and
     # 40 x 100 x 4 = 16000 calls. This is genuinely expensive -- an operator who

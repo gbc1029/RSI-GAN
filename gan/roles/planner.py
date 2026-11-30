@@ -16,6 +16,7 @@ from gan.framework.context import PlanContext, reset_plan_context, set_plan_cont
 from gan.framework import code_repo
 from gan.framework import issue_keys
 from gan.framework.receipt import render_receipt
+from gan.framework.challenge_feedback import render as render_challenge_feedback
 from gan.patch import build_patch_from_workspace, has_deep_write
 from gan.roles.base_role import Role, warn_dropped_workspace_edits
 from gan.summary import validate_feedback
@@ -529,7 +530,8 @@ class Planner(Role):
                 f"{json.dumps(cm_pol, ensure_ascii=False)}\n") if cm_pol else "")
             + (("\n" + rr + "\n") if rr else "")
             + ((f"\n{cost_stmt}\n") if cost_stmt else "")
-            + f"\nRecent outcomes: {json.dumps({k: v for k, v in (recent or {}).items() if k not in ('receipt', 'cost_statement')}, ensure_ascii=False)[:2000]}"
+            + render_challenge_feedback((recent or {}).get("challenge_val_feedback") or {})
+            + f"\nRecent outcomes: {json.dumps({k: v for k, v in (recent or {}).items() if k not in ('receipt', 'cost_statement', 'challenge_val_feedback')}, ensure_ascii=False)[:2000]}"
         )
         # B-group ablation notes (docs/11): inform the planner up front so it
         # does not burn tool calls on surfaces frozen for this run.

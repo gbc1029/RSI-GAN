@@ -497,7 +497,14 @@ def compact(record: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
             # Dropping it here made cost.json's planner_plan /
             # evaluator_evaluate read exactly like a run with no seam at all,
             # even though cost_sessions.jsonl carried it.
-            "cm")
+            "cm",
+            # A FAILED session (2026-11-27). Without these three keys the
+            # whitelist silently erased the failure from cost.json, so a round
+            # that died in its plan session read identically to a round whose
+            # session simply reported nothing -- the very invisibility the
+            # failed-session record exists to remove (guard:
+            # scripts/local/test_cost_and_recovery.py).
+            "status", "error", "source")
     out = {k: record.get(k) for k in keys if record.get(k) is not None}
     return out or None
 

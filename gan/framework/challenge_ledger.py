@@ -270,14 +270,35 @@ def attach_instances(data: Dict[str, Any], *, challenge_id: Any,
     return payload
 
 
-def available_for_parent(data: Dict[str, Any], *, parent_node: Any) -> List[Dict[str, Any]]:
-    """Locked/materialised, not-yet-consumed challenges of one producer node."""
-    return [
-        row for row in (data.get("challenges", {}).values() or [])
-        if isinstance(row, dict)
-        and str(row.get("producer_node")) == str(parent_node)
-        and row.get("status") in (STATUS_LOCKED, STATUS_MATERIALIZED)
-    ]
+def available_for_parent(data: Dict[str, Any], *, parent_node: Any,
+                         child_node: Any = None) -> List[Dict[str, Any]]:
+    """Locked/materialised, not-yet-consumed challenges of one producer node.
+
+    ``child_node`` additionally admits rows ALREADY RESERVED FOR THAT SAME CHILD
+    (2026-11-26). Without it a RESUMED generation can never re-acquire its own
+    reservation: measured on run `challenge_verify_1126b`, gen 1 was killed after
+    `reserve_for_child` and before `consume_for_child`, so on resume this function
+    returned nothing (the row was ``reserved``), ``_challenge_consume`` was never
+    reached, the ledger stayed ``reserved`` for good and the cval round silently
+    skipped -- the whole challenge line went inert for a reason that looked like
+    "no challenges this round".
+
+    Safe by construction: a row reserved for a DIFFERENT child is still excluded
+    here, and ``reserve_for_child`` refuses it anyway.
+    """
+    rows: List[Dict[str, Any]] = []
+    for row in (data.get("challenges", {}).values() or []):
+        if not isinstance(row, dict):
+            continue
+        if str(row.get("producer_node")) != str(parent_node):
+            continue
+        status = row.get("status")
+        if status in (STATUS_LOCKED, STATUS_MATERIALIZED):
+            rows.append(row)
+        elif (status == STATUS_RESERVED and child_node is not None
+                and str(row.get("reserved_child_node")) == str(child_node)):
+            rows.append(row)
+    return rows
 
 
 def reserve_for_child(data: Dict[str, Any], *, parent_node: Any, child_node: Any,

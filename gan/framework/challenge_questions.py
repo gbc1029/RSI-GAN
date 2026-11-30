@@ -241,6 +241,8 @@ def materialize_pair(proposal: Mapping[str, Any], *, domain: str,
     cfg = space_config(domain_cfg)
     if cfg.get("num_dists") is not None:
         params = {**params, "num_dists": cfg.get("num_dists")}
+    if cfg.get("max_step_gap") is not None:
+        params = {"max_step_gap": cfg["max_step_gap"], **params}
     max_attempts = int(cfg.get("max_attempts") or 32)
     try:
         return space.materialize(

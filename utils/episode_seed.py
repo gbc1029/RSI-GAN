@@ -8,7 +8,7 @@ the full ``EnvWrapper -> domain wrapper -> gym/gymnasium`` chain): the same
 bytes / max_steps identical, and for babaisai the same grid. Seeding the GLOBAL
 RNGs does nothing; ``reset(seed=...)`` is the only lever.
 
-THREE LAYERS (the same design paper_review uses for questions):
+THREE EVOLUTION LAYERS (the same design paper_review uses for questions):
 
 * ``ANCHOR_KIND``  -- frozen for the whole run in ``ckpt/sample_seed.json``:
   paired child-vs-parent comparison and the evidence the LCB parent selector
@@ -19,6 +19,10 @@ THREE LAYERS (the same design paper_review uses for questions):
 * ``EVAL_KIND``    -- frozen for the whole run, reserved for the fixed-root
   evaluation only (not wired for balrog yet; declared here so the recipe has a
   single home when it lands).
+
+The independent post-evolution final test uses ``FINAL_KIND`` in its own
+output directory and seed book. Its ids never enter the evolution sample plan
+or fitness archive.
 
 THE RECIPE IS A FROZEN CONTRACT: it is recorded in the seed file as
 ``EPISODE_RULE``. Changing ``derive_episode_seed`` invalidates every archived
@@ -37,11 +41,16 @@ EPISODE_SEED_MODULUS = 2 ** 31
 ANCHOR_KIND = "anchor-ep"
 ROTATE_KIND = "ep"
 EVAL_KIND = "eval-ep"
+FINAL_KIND = "final-ep"
 EPISODE_ID_SEP = "#"
 EPISODE_RULE = (
     "seed = int(sha256(f'{base}:{kind}:{task}:{index}')[:8]) % 2**31; "
     "anchor+eval use the RUN base seed, rotate uses derive_sample_seed(base, genid); "
     "id = '<task>#<seed>'"
+)
+FINAL_EPISODE_RULE = (
+    "seed = int(sha256(f'{base_seed}:final-ep:{task}:{index}')[:8]) % 2**31; "
+    "id = '<task>#<seed>'; frozen in the separate final-test manifest"
 )
 
 

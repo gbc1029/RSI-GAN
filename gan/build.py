@@ -20,7 +20,13 @@ _CM_INACTIVITY_MARGIN_S = 300.0
 # duration_s: 198``). The two numbers are kept in sync by
 # ``scripts/local/test_llm_retry_budget.py``; a silent drift either kills
 # healthy seats (watchdog too low) or hides a hung one (too high).
-_LLM_RETRY_BUDGET_S = 300.0
+#
+# 300 -> 900 with the source (2026-11-27): the gateway HANGS for 92-183s before
+# returning 502, so a 300s window admitted only two attempts and a five-minute
+# brownout still killed the planner session. The inactivity bound derives from
+# this value (``_min_inactivity``), so the watchdog moves with it automatically
+# -- 900 + 600 + 300 = 1800s.
+_LLM_RETRY_BUDGET_S = 900.0
 
 from gan.framework.access import AccessBroker
 from gan.framework import models as model_registry

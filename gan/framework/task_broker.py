@@ -36,6 +36,7 @@ from domains.imo.challenge_contract import PROTOCOL_VERSION
 _SCOPE_RE = re.compile(
     r"(?:0|[1-9][0-9]{0,11}"
     r"|eval_outer(?:0|[1-9][0-9]{0,11})_s(?:0|[1-9][0-9]{0,11})"
+    r"|final_outer(?:0|[1-9][0-9]{0,11})_s(?:0|[1-9][0-9]{0,11})"
     r"|cval_outer(?:0|[1-9][0-9]{0,11})"
     r"|taskval_outer(?:0|[1-9][0-9]{0,11})_(?:candidate|parent|noop[1-9][0-9]{0,11})"
     r"|challenge_outer(?:0|[1-9][0-9]{0,11})_gen(?:0|[1-9][0-9]{0,11})"
@@ -296,7 +297,8 @@ class _TaskBrokerState:
         # episode set, no questions.csv -- under its own scope prefix, so it is
         # launched by the same fixed-plan path and cannot fall back to a rotating
         # draw.
-        fixed_eval = scope_id.startswith(("eval_outer", "cval_outer", "taskval_outer"))
+        fixed_eval = scope_id.startswith(("eval_outer", "final_outer",
+                                          "cval_outer", "taskval_outer"))
         questions_path = os.path.join(run_dir, "input", "questions.csv")
         launch_num_samples = int(self.config["num_samples"])
         grading_subset = str(self.config["subset"])
@@ -417,7 +419,7 @@ class _TaskBrokerState:
             # from the run-persistent seed file written by the driver.
             sample_seed = None
             anchor_ids = None
-            if fixed_plan.get("mode") in ("episodes", "challenge_val"):
+            if fixed_plan.get("mode") in ("episodes", "challenge_val", "final_test"):
                 # Fixed-root evaluation on an episode domain: the frozen
                 # evaluation list fills EVERY episode slot of every task
                 # (``plan_episodes`` takes anchors first), so there is no

@@ -408,7 +408,24 @@ def _attempt_completion(model, messages, temperature, max_tokens,
 # finishes), so the frame-free bound is retry_budget + one attempt budget.
 # ``scripts/local/test_llm_retry_budget.py`` asserts the two numbers agree --
 # drift either kills healthy seats (watchdog too low) or hides a hung one.
-LLM_RETRY_MAX_TIME_S = 300.0
+# 2026-11-27: 300 -> 900. The 300s value assumed a gateway that FAILS FAST; the
+# measured shape on 2026-11-26 was a gateway that HANGS and then returns 502:
+# every slow attempt sat at 92-183s before the error (`challenge_verify_1126b`,
+# 40 attempts all ~135s on the task side), so a 300s window admitted only TWO
+# attempts and a ~5-minute brownout still killed the session (that is exactly how
+# gen 2 of that run died: `inner_invalid: planner_failed: TransientUpstreamError`
+# after 5 back-to-back 502s at 14:42-15:02). 900s admits ~6.
+#
+# The value is MIRRORED by TWO constants and both are asserted:
+#   * ``gan/build.py:_LLM_RETRY_BUDGET_S`` -- the seat-inactivity watchdog bound
+#     is retry_budget + one attempt budget, so a change here that is not mirrored
+#     there either kills healthy seats (watchdog too low) or hides a hung one;
+#   * ``gan/framework/task_execution.py:STEP_RETRY_WINDOW_S`` -- the step child's
+#     enclosing wall budget must be >= client + this window, or the sandbox kills
+#     a legitimately retrying call (see ``question_timeout``).
+# ``scripts/local/test_llm_retry_budget.py`` and ``test_step_budget_guard.py``
+# assert all three agree.
+LLM_RETRY_MAX_TIME_S = 900.0
 LLM_RETRY_MAX_VALUE_S = 60
 
 _completion_with_backoff = backoff.on_exception(

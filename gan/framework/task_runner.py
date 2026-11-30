@@ -1134,7 +1134,11 @@ class DomainTaskRunner:
         # The total is THE shared formula (task_execution.harness_total_timeout)
         # also used by the driver's broker registration -- the two launch
         # sites cannot disagree (they were two hand-copied formulae).
-        question_timeout_s = int(self.domain_cfg.get("question_timeout_s") or 300)
+        # The per-child budget is resolved by the SAME shared helper, which also
+        # REFUSES a value below the step child's own retry chain
+        # (task_execution.question_timeout; balrog_babyai inherited 300s against
+        # a 600s client budget and lost 5 of 45 episodes to bwrap timeouts).
+        question_timeout_s = tx.question_timeout(self.domain_cfg)
         env["GAN_QUESTION_TIMEOUT_S"] = str(question_timeout_s)
         harness_timeout = tx.harness_total_timeout(self.domain_cfg, self.num_samples)
         # NOTE: the thinking-intensity knob is NOT an env variable -- it is
@@ -1282,8 +1286,9 @@ class DomainTaskRunner:
                 # same branch with its own id list and per-task count: its plan
                 # lives in the seed file under ``challenge_val_episodes``.
                 sample_info = {
-                    "mode": ("challenge_val" if fixed_episode_override
-                             else "fixed_episodes"),
+                    "mode": ("challenge_val" if fixed_episode_override else
+                             "final_test" if str(genid).startswith("final_outer") else
+                             "fixed_episodes"),
                     "episode_ids": list(pinned_episode_ids),
                     "anchor_ids": list(pinned_episode_ids),
                     "episodes_per_task": pinned_per_task,

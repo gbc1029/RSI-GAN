@@ -204,6 +204,14 @@ def generation_facts(node: Any) -> Dict[str, Any]:
         # the digest's blind-vs-actual line and `evaluator_stats` read (the
         # `calibration.*` keys were retired 2026-11, docs/20 §6).
         "predicted_score": meta.get("predicted_score"),
+        # Which blind projection produced that prediction (trajectory module owns
+        # the vocabulary). Absent on nodes that predate the stamp, which is
+        # exactly the set whose predictions may have seen the score. Carried as
+        # a FACT only: the 2026-11-24 leak made every pre-stamp blind prediction
+        # incomparable, and the comparability gate that consumes it lives with
+        # the framework-measured calibration path (3b decision, pending) — NOT
+        # with a per-issue checker, which this vocabulary retired (docs/20 §6).
+        "blind_view_version": meta.get("blind_view_version"),
         # Grant health of the generation's outer (stamped by the loop from the
         # broker's audit): True = at least one granted path was NOT readable in
         # the workspace, False = every grant verified readable, None = no grant
