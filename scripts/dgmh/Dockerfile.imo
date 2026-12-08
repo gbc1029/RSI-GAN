@@ -1,0 +1,10 @@
+FROM docker.m.daocloud.io/library/python:3.12-slim
+RUN sed -i -e 's|http://deb.debian.org/debian-security|https://mirrors.aliyun.com/debian-security|g' \
+    -e 's|http://deb.debian.org/debian|https://mirrors.aliyun.com/debian|g' /etc/apt/sources.list.d/debian.sources \
+    && apt-get update && apt-get install -y --no-install-recommends patch git build-essential \
+    && rm -rf /var/lib/apt/lists/*
+RUN pip install --no-cache-dir --index-url https://pypi.tuna.tsinghua.edu.cn/simple \
+    requests==2.32.4 python-dotenv tqdm backoff matplotlib \
+    docker==7.1.0 datasets==3.6.0 GitPython litellm==1.74.9 pandas==2.3.2 sympy hydra-core networkx
+WORKDIR /hyperagents
+CMD ["tail", "-f", "/dev/null"]
