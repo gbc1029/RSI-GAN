@@ -10,6 +10,16 @@ A **GAN-inspired three-role self-evolution framework** built on top of
   benchmark-only scoring cannot see: process quality, reward hacking, detail
   defects, overfitting); also self-improves.
 
+Each outer selects and restores a measured P/E parent, self-improves it,
+reloads the resulting P'/E' instances, then runs the inner loop and computes
+fitness for those measured versions before archiving. Outer 1 skips
+self-improvement. During cold start (or selection fallback), the previous outer
+is the parent. Self-improvement feedback is stored with each supernode so a
+historical parent receives its own observations. There is no end-of-outer
+mutation waiting to be overwritten by the next selection. Candidate-ready
+checkpoints preserve design/code identity when resuming before the first inner
+result; completed outer checkpoints contain the measured candidate.
+
 The design and rationale are documented in:
 
 - [`docs/整合_框架简述和细节决策记录.md`](docs/整合_框架简述和细节决策记录.md) — current-state framework + per-topic decision record (start here).

@@ -385,6 +385,8 @@ def collect_and_summarize_results(output_dir, planned_counts=None):
             # window existed (so "absent" is distinguishable from "0 used").
             used = episode_log.get("history_used")
             row["history_used"] = used
+            if isinstance(episode_log.get("history_observation"), dict):
+                row["history_observation"] = episode_log["history_observation"]
             if used is not None:
                 history_used_max = max(history_used_max, int(used))
             steps_declared = episode_log.get("history_steps")
@@ -445,13 +447,17 @@ def collect_and_summarize_results(output_dir, planned_counts=None):
                     str(a): int(n) for a, n in np_counts.items()
                     if isinstance(n, (int, float)) and not isinstance(n, bool)}
             # --- P1-B: stop reason / cap / executed-action counts -------------
-            # ``stop_reason`` is what the LOOP did (env_done | step_cap |
+            # ``stop_reason`` is what the LOOP did (env_done | env_truncated | step_cap |
             # loop_stop | aborted); ``progression`` is the OUTCOME. Keeping them
             # apart is the point: "ran out of budget" and "failed" are
             # different defects, and only the pair can tell them apart.
             row["stop_reason"] = episode_log.get("stop_reason")
             row["env_done"] = episode_log.get("env_done")
             row["step_cap"] = episode_log.get("step_cap")
+            for key in ("termination_version", "terminated", "truncated",
+                        "env_step_cap", "budget_exhausted"):
+                if key in episode_log:
+                    row[key] = episode_log[key]
             if isinstance(freq, dict) and freq:
                 row["action_counts"] = {
                     str(a): int(n) for a, n in freq.items()
@@ -461,9 +467,12 @@ def collect_and_summarize_results(output_dir, planned_counts=None):
                 behavior_stop_reasons[reason] += 1
                 # Denominator: episodes whose OUTCOME and STOP REASON are both
                 # known (an aborted episode has no behaviour to judge).
-                if isinstance(points, float):
+                from domains.balrog.challenge_adjudication import episode_step_exhaustion
+                exhausted = episode_step_exhaustion({**row, "aborted": bool(
+                    episode_log.get("aborted"))}, {})
+                if exhausted is not None:
                     behavior_outcome_decided += 1
-                    if reason == "step_cap" and points < 1.0 - 1e-9:
+                    if exhausted:
                         behavior_step_exhausted += 1
             # An ABORTED episode is scored 0.0 (it was played and lost) but it is
             # flagged, so "the agent fails this task" and "the infrastructure

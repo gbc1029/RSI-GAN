@@ -1,6 +1,6 @@
 """Dual-loop scheduler.
 
-Outer loop = one meta generation (planner + evaluator self-improve).
+Outer loop = select measured parent -> self-improve (except outer 1) -> measure/archive.
 Inner loop = one task-agent generation (plan -> task run -> evaluate -> commit).
 
 Collaborators are duck-typed so the loop can be smoke-tested offline; every
@@ -2009,6 +2009,109 @@ class GanLoop:
                 pass
 
     # -- seat CM session: object (in-process) or descriptor (cross-process) --
+    def _install_platform_feedback(self, role_obj, role, seat, *, genid=None):
+        """One installation seam for main, fixed-root and self-improve seats."""
+        from gan.framework import execution_contract, attempt_ledger
+        payload = {"seat": seat}
+        if self.cfg.get("observability.execution_contract", True) and self.domains:
+            domain_cfg = getattr(self.task_runner, "domain_cfg", None)
+            if domain_cfg is None:
+                domain_cfg = resolve_domain(load_registry(), self.domains[0])
+            payload["contract"] = execution_contract.build(self.domains[0], domain_cfg)
+        # C/D ablations must not regain withheld text through a second channel.
+        text_off = any(self._ab(key) for key in (
+            "feedback_numeric_only", "feedback_benchmark_score_only", "feedback_no_diff_summary"))
+        text_off = text_off or self.ablation.get("trajectory_visibility") in ("current", "none")
+        fixed_root = str(getattr(role_obj, "instance", "")).endswith("_eval")
+        if (seat in ("plan", "self_improve") and not text_off and not fixed_root
+                and self.cfg.get("observability.attempt_memory", True)):
+            try:
+                keys = [i.get("issue_key") for i in
+                        (getattr(self, "_parent_feedback", None) or {}).get("issues", [])]
+                payload["attempts"] = attempt_ledger.recent(
+                    self.output_dir, issue_keys=keys if seat == "plan" else None)
+                if role == "evaluator":
+                    # Self-improvement may see its own judgements and observed
+                    # facts, never the planner's argumentation/proposed diff.
+                    for entry in payload["attempts"]:
+                        entry.pop("planner_claims", None)
+                        entry.pop("implementation_excerpt", None)
+                        entry["evidence"] = {k: v for k, v in entry.get("evidence", {}).items()
+                                             if k != "plan"}
+            except Exception as exc:
+                self.log_event({"type": "attempt_memory_unavailable", "seat": seat,
+                                "error": str(exc)[:300]})
+        role_obj.framework_feedback = payload
+        self.log_event({"type": "platform_feedback_installed", "role": role,
+                        "seat": seat, "genid": genid,
+                        "contract_hash": payload.get("contract", {}).get("contract_hash"),
+                        "attempt_genids": [r["genid"] for r in payload.get("attempts", [])]})
+
+    def _audit_task_mechanisms(self, child, outer, genid, parent_config=None):
+        if not self.cfg.get("observability.mechanism_audit", True):
+            return
+        from gan.framework import mechanism_audit
+        try:
+            report = mechanism_audit.audit_node(
+                self._task_root(), child.meta,
+                paths.session_traj_file(self.output_dir, outer, genid, "task"))
+        except Exception as exc:
+            report = {"version": 1, "status": "unavailable", "reason": str(exc)[:300]}
+        # Source markers and config delivery are independent evidence channels:
+        # absent git source must not suppress shallow-config observations.
+        from gan.framework import config_audit
+        try:
+            config_report = config_audit.audit(
+                child.meta, paths.session_traj_file(self.output_dir, outer, genid, "task"),
+                parent_config=parent_config)
+            target = os.path.join(paths.runs_dir(self.output_dir, genid), "config_observations.json")
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with open(target + ".tmp", "w", encoding="utf-8") as stream:
+                json.dump(config_report, stream, ensure_ascii=False, indent=2)
+            os.replace(target + ".tmp", target)
+            report["config_observations"] = config_audit.summary(config_report)
+            report["config_observations"]["evidence_path"] = target
+        except Exception as exc:
+            report["config_observations"] = {"status": "unavailable", "reason": str(exc)[:300]}
+            self.log_event({"type": "config_audit_unavailable", "genid": genid, "error": str(exc)[:300]})
+        child.meta["mechanism_observations"] = report
+        try:
+            target = os.path.join(paths.runs_dir(self.output_dir, genid),
+                                  "mechanism_observations.json")
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with open(target + ".tmp", "w", encoding="utf-8") as stream:
+                json.dump(report, stream, ensure_ascii=False, indent=2)
+            os.replace(target + ".tmp", target)
+        except Exception as exc:
+            self.log_event({"type": "mechanism_audit_write_failed", "genid": genid,
+                            "error": str(exc)[:300]})
+        self.log_event({"type": "mechanism_observation", "genid": genid,
+                        "status": report.get("status", "recorded"),
+                        "config_checks": report.get("config_observations", {}).get("checks_total"),
+                        "config_coverage": report.get("config_observations", {}).get("coverage"),
+                        "input_records": report.get("input_records"),
+                        "unobserved": [r["marker"] for r in report.get("markers", [])
+                                       if r["status"] == "mechanism_unobserved"]})
+
+    def _record_attempt_memory(self, child, parent, plan, parent_feedback, outer,
+                               *, ctx=None, outcome="task_run_complete"):
+        if not self.cfg.get("observability.attempt_memory", True):
+            return
+        from gan.framework import attempt_ledger
+        try:
+            entry = attempt_ledger.record(
+                self.output_dir, writer=self.ledger_writer, genid=child.genid,
+                outer=outer, parent=parent, child=child, plan=plan,
+                issues=(parent_feedback or {}).get("issues", []),
+                verdicts=getattr(ctx, "fix_verdicts", []),
+                contract=(getattr(self.planner, "framework_feedback", None) or {}).get("contract"),
+                outcome=outcome)
+            self.log_event({"type": "attempt_memory_recorded", "genid": child.genid,
+                            "outcome": outcome, "implementation_hash": entry["implementation_hash"]})
+        except Exception as exc:
+            self.log_event({"type": "attempt_memory_write_failed", "genid": child.genid,
+                            "error": str(exc)[:300]})
+
     def _seat_cm_install(self, role_obj: Any, role: str,
                          keys: Optional[Dict[str, Any]], *, seat: str,
                          outer: Any = None, genid: Any = None,
@@ -2033,6 +2136,7 @@ class GanLoop:
         both shapes. Advisory end to end: a failure leaves the seat seam-free
         and SPEAKS — it never fails the generation.
         """
+        self._install_platform_feedback(role_obj, role, seat, genid=genid)
         from gan.framework import cm_wiring
         instance = getattr(role_obj, "instance", None)
         try:
@@ -2713,6 +2817,10 @@ class GanLoop:
         losing the generation would throw away the task tokens too.
         """
         from gan.framework import code_repo
+        payload = dict(getattr(self.evaluator, "framework_feedback", None) or {})
+        # This field is rendered by the frozen base role only AFTER reveal.
+        payload["mechanism_observations"] = child.meta.get("mechanism_observations")
+        self.evaluator.framework_feedback = payload
         attempt = 0
         while True:
             try:
@@ -2842,6 +2950,9 @@ class GanLoop:
             # Per-role self receipts ride the checkpoint (consumed by the next
             # outer's self_improve; cannot be rebuilt from the tree).
             "self_receipts": dict(self._self_receipts),
+            "outer_versions": dict(self._outer_versions),
+            "candidate_parent_outer": getattr(self, "_candidate_parent_outer", None),
+            "candidate_ready_outer": getattr(self, "_candidate_ready_outer", None),
             "advantages": self._advantages,
             "prev_predicted": self._prev_predicted,
             "prev_benchmark": self._prev_benchmark,
@@ -2859,6 +2970,9 @@ class GanLoop:
         # selection).
         self._digests = list(state.get("digests") or [])
         self._self_receipts = dict(state.get("self_receipts") or {})
+        self._outer_versions = dict(state.get("outer_versions") or {})
+        self._candidate_parent_outer = state.get("candidate_parent_outer")
+        self._candidate_ready_outer = state.get("candidate_ready_outer")
         self._advantages = list(state.get("advantages") or [])
         self._prev_predicted = state.get("prev_predicted")
         self._prev_benchmark = state.get("prev_benchmark")
@@ -4403,6 +4517,7 @@ class GanLoop:
 
             payload = {
                 "outer": outer,
+                "parent_outer": getattr(self, "_candidate_parent_outer", None),
                 "code_layout": getattr(self.roots, "layout", "single"),
                 "planner_design_hash": (self._outer_versions.get("planner_design_hash")
                                          or self._design_hash("planner")),
@@ -5857,8 +5972,8 @@ class GanLoop:
 
         Each outer generation is a fresh role *instance*: fresh design load,
         fresh toolset (so selections take effect), fresh chat history, and a
-        cleared source workspace. The active design on disk is the one saved
-        after the previous outer's self-improvement (single chain, no revert).
+        cleared source workspace. Called after parent restoration and again
+        after self-improvement, so inner work uses the new candidate.
         Without a factory the injected instances are reused (offline/smoke mode).
         """
         # Attempt-aware construction: the loop's per-instantiation attempt id
@@ -6776,6 +6891,262 @@ class GanLoop:
         self._resync_workspace(outer, granted_files, drop_missing=True)
         return str(base)
 
+    def _outer_feedback(self, outer: int, genids: List[Any], *,
+                        include_live: bool = True) -> Dict[str, Any]:
+        """Persist parent-scoped experience; never borrow another outer's tail."""
+        digests, advantages = [], []
+        for genid in genids:
+            node = self.task_tree.get(genid)
+            if node is None:
+                continue
+            digest = (node.meta or {}).get("feedback_digest")
+            if digest:
+                digests.append(digest)
+            parent = (self.task_tree.get(node.parent_genid)
+                      if node.parent_genid is not None else None)
+            cs = node.value.score
+            ps = parent.value.score if parent is not None else None
+            if cs is not None and ps is not None:
+                advantages.append(cs - ps)
+        challenges = self._public_challenge_results(genids)
+        ev = {"digests": digests, "challenge_results": challenges}
+        pl = {"advantages": advantages, "task_tree_size": len(self.task_tree),
+              "challenge_results": challenges}
+        if include_live:
+            self._attach_challenge_val_feedback(outer, ev, pl)
+            ev["toolset_report"] = getattr(self.evaluator, "assembly_report", None)
+            pl["toolset_report"] = getattr(self.planner, "assembly_report", None)
+            self._fill_self_improve_payloads(outer, ev, pl, outer_genids=genids)
+        return {"evaluator": ev, "planner": pl,
+                "receipts": dict(self._self_receipts) if include_live else {}}
+
+    def _prepare_outer_candidate(self, outer: int, *, continuing: bool = False) -> None:
+        """Select -> mutate -> reload -> freeze; resumed inner work keeps its candidate."""
+        from gan.framework.supernode import load_supernode
+        if continuing:
+            self._refresh_roles(outer)
+            if not self._outer_versions:
+                self._capture_outer_versions(outer)
+            return
+        self._parent_supernode = None
+        self._select_outer_parent(outer)
+        parent = self._parent_supernode or (
+            load_supernode(self.output_dir, outer - 1) if outer > 1 else None)
+        self._candidate_parent_outer = parent.get("outer") if parent else None
+        self._refresh_roles(outer)
+        if outer > 1:
+            if parent is None:
+                raise RuntimeError(f"outer {outer}: measured parent snapshot is missing")
+            self._improve_outer_parent(outer, parent)
+            # Self-improvement changed design/tools/code. Inner seats must load
+            # them afresh, including when the worker is per-outer.
+            self._refresh_roles(outer)
+        else:
+            self.log_event({"type": "self_improve_skipped", "outer": outer,
+                            "reason": "first_outer"})
+        self._capture_outer_versions(outer)
+        self._candidate_ready_outer = outer
+
+    def _improve_outer_parent(self, outer: int, parent: Dict[str, Any]) -> None:
+        """Mutate the selected measured parent before this outer's inner work."""
+        from copy import deepcopy
+        from gan.framework import code_repo
+        outer_genids = list(parent.get("subtree") or [])
+        feedback = deepcopy(parent.get("self_improve_feedback") or {})
+        if not feedback:
+            # Legacy archives: reconstruct only facts belonging to this parent.
+            feedback = self._outer_feedback(parent.get("outer"), outer_genids,
+                                            include_live=False)
+        recent_eval = feedback.get("evaluator", {})
+        recent_plan = feedback.get("planner", {})
+        for payload in (recent_eval, recent_plan):
+            payload["parent_outer"] = parent.get("outer")
+
+        # Visible task trajectories belong to the selected measured parent,
+        # plus the direct parent of its last generation (read-only).
+        si_own = list(outer_genids)
+        si_parents: List[Any] = []
+        if outer_genids:
+            last = self.task_tree.get(outer_genids[-1])
+            p = getattr(last, "parent_genid", None) if last is not None else None
+            if p is not None and str(p) != "initial":
+                si_parents = [p]
+        # D-group ablation: the visible set is resolved by _traj_vis
+        # ("current" drops the parent, "all" unions every generation).
+        si_refs = self._traj_vis(si_own, si_parents)
+        # Pre-session design snapshot: the reference the EXIT heal compares
+        # against. Without it, "absent from the draft" cannot be told apart
+        # from "never declared", and putting a name back would be a guess.
+        # Parent restoration is complete and mutation has not started, so
+        # this is the true pre-session state. On failure the heal degrades to the
+        # in-session `deselect_component` record as its evidence.
+        try:
+            from gan.design.store import DesignStore
+            _pre_store = DesignStore(paths.design_root(self.output_dir),
+                                     writer=self.ledger_writer)
+            for _role in ("planner", "evaluator"):
+                self._self_design_pre[_role] = _pre_store.load(_role)
+        except Exception as e:  # noqa: BLE001 -- never fatal
+            soft_fail(f"pre-session design snapshot failed (outer {outer}): {e}",
+                      event_path=paths.events_path(self.output_dir),
+                      event_type="design_pre_snapshot_failed", outer=outer)
+        # The two self-improve sessions are INDEPENDENT (each role reads its
+        # own trajectory/design and writes only its own seat surface --
+        # frozen.SEAT_WRITE guarantees the path sets are disjoint) and run
+        # in PARALLEL threads; the expensive part is the LLM session, while
+        # the fast apply+commit step serializes on code_repo._TREE_LOCK.
+        # RepoIntegrityError still aborts the run; any other error degrades
+        # to self_improve_error exactly as before.
+        session_results: Dict[str, Any] = {}
+        session_errors: Dict[str, Exception] = {}
+
+        def _self_session(role: str, recent_payload: Dict[str, Any],
+                          role_obj: Any, prev_receipt: Any) -> None:
+            try:
+                # Clear the plan/evaluate seat's token-budget stamp: the
+                # self-improve session has NO design token key of its own
+                # in phase C (phase C defines no self-seat budget key at
+                # all — the session runs UNLIMITED token-wise; its only
+                # cap is self_improve_max_tool_calls) and must not
+                # inherit the stamp by accident (docs/10 §10.2 C11).
+                try:
+                    role_obj.session_token_budget = None
+                except Exception:  # noqa: BLE001 -- advisory stamp
+                    pass
+                # Context-management session for THIS self-improve call
+                # (docs/10 §11 D11): front-end + ctx tools only for p/e
+                # in the first increment (no assembly-time policy);
+                # cleared after the call (no leak across seats).
+                try:
+                    # Returns (values, clamps) -- UNPACK the tuple (the
+                    # plan/evaluate seats do; the bare assignment made
+                    # ``ck_si`` the tuple itself, and ``.get`` raised
+                    # AttributeError that the except below swallowed:
+                    # every self-improve session ran with NO cm session
+                    # and NO cm_mode stamp, silently -- observed in the
+                    # 2026-10-12 real round: self rows in
+                    # cost_sessions.jsonl carried ``cm: null``).
+                    ck_si, _si_clamps = self._effective_cost_keys(role)
+                    # slice 前端档位归座 (docs/10 §11.5): the self seat
+                    # follows the role's OWN self-design (no leak from the
+                    # plan/evaluate stamps above).
+                    # The self seat additionally materializes its OWN
+                    # session files (the read_session_trajectory face) over
+                    # the declared universe: this outer + the previous outer
+                    # (L65 ruling — "self improve should read the previous
+                    # outer's trajectory"). Bind reality (docs/19 §12.13 +
+                    # §12.28 F5): the PREVIOUS outer's own-session dir is
+                    # bound READ-ONLY for the self seat, so those files
+                    # ship and materialize; the CURRENT outer's trajectory
+                    # dir is mounted NOT AT ALL since F5 (rows are
+                    # protocol-forwarded to the parent now), so a
+                    # current-outer own-session file (which only exists on
+                    # a resumed/re-run outer) is kept by this parent-side
+                    # filter and demoted CHILD-side to
+                    # cm_session_built.traj_skipped — the loss is loud
+                    # there, not here.
+                    self._seat_cm_install(
+                        role_obj, role, ck_si, seat="self_improve",
+                        outer=outer, traj_genids=si_refs,
+                        session_role=role,
+                        session_outers=([outer - 1]
+                                        if isinstance(outer, int)
+                                        and outer > 1 else []))
+                except Exception as e:  # noqa: BLE001 -- advisory stamp
+                    # A swallowed degradation must SPEAK (no-silent-fail
+                    # rule, AGENTS.md): without this event the session's
+                    # cm: null row is indistinguishable from "no keys".
+                    soft_fail(f"self-seat cm session build failed ({role}): {e}",
+                              event_path=paths.events_path(self.output_dir),
+                              event_type="cm_session_failed", role=role,
+                              seat="self_improve",
+                              where="seat_install")
+                    self._seat_cm_clear(role_obj)
+                _si_res = role_obj.self_improve(
+                    recent={**recent_payload, "receipt": prev_receipt},
+                    broker=self.broker,
+                    max_tool_calls=self.self_improve_max_tool_calls,
+                    tool_repeat_limit=self.tool_repeat_limit,
+                    trajectory_genids=si_refs,
+                    patch_retry_k=self.patch_retry_k)
+                _si_cm_summary = self._seat_cm_summary(
+                    role_obj, role=role, seat="self_improve",
+                    keys=ck_si, outer=outer)
+                if isinstance(_si_res, dict) and _si_cm_summary is not None:
+                    _si_res["cm_summary"] = _si_cm_summary
+                session_results[role] = _si_res
+                # Settled self-improve session -> cost ledger (A5). Thread
+                # safety: trajectory_log.append is locked and list.append
+                # is GIL-atomic; the parallel sessions write DISJOINT
+                # trajectory files (seat-disjoint by SEAT_WRITE).
+                self._record_session_cost(
+                    role, "self_improve", outer, None,
+                    cm_summary=_si_cm_summary)
+            except Exception as e:  # noqa: BLE001 -- classified after join
+                # N5d: feed the latch from a failed self-improve session
+                # before the finally's clear drops the summary (the
+                # success path feeds via _seat_cm_summary below the call).
+                try:
+                    self._seat_cm_summary(
+                        role_obj, role=role, seat="self_improve",
+                        keys=ck_si, outer=outer)
+                except Exception:  # noqa: BLE001 -- advisory feed
+                    pass
+                session_errors[role] = e
+            finally:
+                self._seat_cm_clear(role_obj)
+
+        # A3/A4/A5 + E freeze_evaluator: filter the self-improve workers.
+        skip_planner_si = (self._ab("disable_self_improve")
+                           or self._ab("disable_planner_self_improve"))
+        skip_evaluator_si = (self._ab("disable_self_improve")
+                             or self._ab("disable_evaluator_self_improve")
+                             or self._ab("freeze_evaluator"))
+        workers = []
+        if not skip_evaluator_si:
+            workers.append(threading.Thread(
+                target=_self_session,
+                args=("evaluator", recent_eval, self.evaluator,
+                      feedback.get("receipts", {}).get("evaluator")),
+                name="self-improve-evaluator"))
+        if not skip_planner_si:
+            workers.append(threading.Thread(
+                target=_self_session,
+                args=("planner", recent_plan, self.planner,
+                      feedback.get("receipts", {}).get("planner")),
+                name="self-improve-planner"))
+        if skip_evaluator_si or skip_planner_si:
+            self.log_event({"type": "ablation_skip_self_improve",
+                            "evaluator": bool(skip_evaluator_si),
+                            "planner": bool(skip_planner_si)})
+        for t in workers:
+            t.start()
+        for t in workers:
+            t.join()
+        # RepoIntegrityError from either session: undefined code tree -- the
+        # whole run must abort rather than continue on an unqualified tree.
+        for role in ("evaluator", "planner"):
+            err = session_errors.get(role)
+            if isinstance(err, code_repo.RepoIntegrityError):
+                raise err
+        for role in ("evaluator", "planner"):
+            err = session_errors.get(role)
+            if err is not None:
+                self.log_event({"type": "self_improve_error", "role": role,
+                                "error": str(err)})
+        # Apply in the historical fixed order (evaluator first) so event
+        # ordering and receipts keep their pre-parallel semantics. The
+        # applies themselves serialize on the code_repo tree lock.
+        for role in ("evaluator", "planner"):
+            res = session_results.get(role)
+            if res is not None:
+                self._apply_self_patch(role, outer, res)
+                self._make_self_receipt(role, outer, res)
+
+        self.log_event({"type": "self_improve_kept", "outer": outer,
+                        "parent_outer": parent.get("outer"),
+                        "pending_measurement": True})
+
     # -- main loop ---------------------------------------------------------
     def run(self, only_outer: Optional[int] = None) -> TreeStore:
         cfg = self.cfg
@@ -6872,18 +7243,25 @@ class GanLoop:
             outer_improved = False
             anchor_reference: Optional[float] = None
             deep_probe_attempted = False
-            outer_genids: List[Any] = []
+            outer_genids: List[Any] = [
+                node.genid for node in self.task_tree.nodes.values()
+                if (node.meta or {}).get("outer_id") == outer
+            ] if outer == self._start_outer and self._start_inner > 1 else []
             self.log_event({"type": "outer_start", "outer": outer})
             _outer_t0 = time.time()
             # fresh role instances (design + tools + chat + workspace) for this outer
-            self._select_outer_parent(outer)
-            self._refresh_roles(outer)
-            self._capture_outer_versions(outer)
+            continuing = (getattr(self, "_candidate_ready_outer", None) == outer
+                          or (outer == self._start_outer and self._start_inner > 1))
+            self._prepare_outer_candidate(outer, continuing=continuing)
             # pin the outer's entry HEAD as the base for parent=initial children
             # (HEAD drifts to task-branch tips during the outer)
             self._pin_outer_base(outer)
+            if not continuing:
+                # A latest-checkpoint resume must not select/mutate again,
+                # even if interrupted before the first inner result.
+                self._save_checkpoint("inner", outer, 0)
 
-            inner_start = self._start_inner if (only_outer is None and outer == self._start_outer) else 1
+            inner_start = self._start_inner if (continuing and outer == self._start_outer) else 1
             for inner in range(inner_start, I_max + 1):
                 _inner_t0 = time.time()
                 use_global = cross_subtree and random.random() < cross_subtree_epsilon
@@ -7293,6 +7671,8 @@ class GanLoop:
                         f"{child.meta.get('failure_stage')}", outer, inner)
                     self._save_checkpoint("inner", outer, inner)
                     continue
+                self._audit_task_mechanisms(child, outer, genid, self._parent_config(parent))
+                self._record_attempt_memory(child, parent, plan_result, parent_feedback, outer)
 
                 # evaluator (execute even for missing bench; pass imputed info, not as anchor)
                 benchmark_for_eval = None if child.meta.get("imputed") else child.value.score
@@ -7462,6 +7842,9 @@ class GanLoop:
                             **eval_cost_kwargs,
                         ))
                 if ctx is None:
+                    self._record_attempt_memory(
+                        child, parent, plan_result, parent_feedback, outer,
+                        outcome="evaluator_failed")
                     continue  # transient retries exhausted -> round skipped
                 # Settled evaluate session -> cost ledger (A5).
                 eval_cm_summary = self._seat_cm_summary(
@@ -7478,6 +7861,9 @@ class GanLoop:
                 # qualified ids. Done BEFORE the packet/digest/eval.json writes so
                 # every sink sees one consistent id space.
                 issue_id_report = self._qualify_issue_ids(ctx, genid, parent_feedback)
+                self._record_attempt_memory(
+                    child, parent, plan_result, parent_feedback, outer,
+                    ctx=ctx, outcome="evaluated")
                 if issue_id_report.get("renamed"):
                     self.log_event({"type": "issue_id_duplicate", "genid": str(genid),
                                     "renamed": issue_id_report["renamed"]})
@@ -7681,8 +8067,8 @@ class GanLoop:
                     break
 
             # Active-version boundary: record, evaluate, and archive the
-            # version that actually completed this outer's inner work before
-            # self-improvement produces the next candidate.
+            # candidate that actually completed this outer's inner work.
+            # The next outer selects a measured parent before self-improvement.
             self._update_issue_ledger(outer, outer_genids)
             self._record_supernode(outer, outer_genids)
             self._evaluate_supernode(outer)
@@ -7697,214 +8083,12 @@ class GanLoop:
                 self.log_event({"type": "challenge_val_failed", "outer": outer,
                                 "error": f"{type(e).__name__}: {e}"[:400]})
             self._archive_supernode(outer)
-
-            # ---------------- outer self-improvement ----------------
-            # Each role's own instance assembly rides its self-improve
-            # payload — the CURRENT outer's assembly state is visible at the
-            # decision point (kept/adjusted tools / planner prompt).
-            # The digests list is the experience stream; ``last_feedback`` is not
-            # part of this payload.
-            public_challenge_results = self._public_challenge_results(outer_genids)
-            recent_eval = {"digests": self._digests[-I_max:],
-                           "challenge_results": public_challenge_results,
-                           "toolset_report": getattr(self.evaluator, "assembly_report", None)}
-            recent_plan = {"advantages": self._advantages[-I_max:],
-                           "task_tree_size": len(self.task_tree),
-                           "challenge_results": public_challenge_results,
-                           "toolset_report": getattr(self.planner, "assembly_report", None)}
-            self._attach_challenge_val_feedback(outer, recent_eval, recent_plan)
-            # Self-improve payload facts: CM failure reports ride ALWAYS
-            # (diagnostics), the cost material only under cost.record_usage
-            # (docs/19 §12.51 — they used to share one gate, which silently
-            # removed the failure report when usage recording was off).
-            self._fill_self_improve_payloads(outer, recent_eval, recent_plan,
-                                             outer_genids=outer_genids)
-            # visible task trajectories for self-improvement: this outer's gens
-            # + the direct parent of the last generation (read-only).
-            si_own = list(outer_genids)
-            si_parents: List[Any] = []
-            if outer_genids:
-                last = self.task_tree.get(outer_genids[-1])
-                p = getattr(last, "parent_genid", None) if last is not None else None
-                if p is not None and str(p) != "initial":
-                    si_parents = [p]
-            # D-group ablation: the visible set is resolved by _traj_vis
-            # ("current" drops the parent, "all" unions every generation).
-            si_refs = self._traj_vis(si_own, si_parents)
-            # Pre-session design snapshot: the reference the EXIT heal compares
-            # against. Without it, "absent from the draft" cannot be told apart
-            # from "never declared", and putting a name back would be a guess.
-            # The roles only READ their design file up to this point (plan /
-            # evaluate sessions persist the TASK design), so this is the true
-            # pre-session state. Advisory: on failure the heal degrades to the
-            # in-session `deselect_component` record as its evidence.
-            try:
-                from gan.design.store import DesignStore
-                _pre_store = DesignStore(paths.design_root(self.output_dir),
-                                         writer=self.ledger_writer)
-                for _role in ("planner", "evaluator"):
-                    self._self_design_pre[_role] = _pre_store.load(_role)
-            except Exception as e:  # noqa: BLE001 -- never fatal
-                soft_fail(f"pre-session design snapshot failed (outer {outer}): {e}",
-                          event_path=paths.events_path(self.output_dir),
-                          event_type="design_pre_snapshot_failed", outer=outer)
-            # The two self-improve sessions are INDEPENDENT (each role reads its
-            # own trajectory/design and writes only its own seat surface --
-            # frozen.SEAT_WRITE guarantees the path sets are disjoint) and run
-            # in PARALLEL threads; the expensive part is the LLM session, while
-            # the fast apply+commit step serializes on code_repo._TREE_LOCK.
-            # RepoIntegrityError still aborts the run; any other error degrades
-            # to self_improve_error exactly as before.
-            session_results: Dict[str, Any] = {}
-            session_errors: Dict[str, Exception] = {}
-
-            def _self_session(role: str, recent_payload: Dict[str, Any],
-                              role_obj: Any, prev_receipt: Any) -> None:
-                try:
-                    # Clear the plan/evaluate seat's token-budget stamp: the
-                    # self-improve session has NO design token key of its own
-                    # in phase C (phase C defines no self-seat budget key at
-                    # all — the session runs UNLIMITED token-wise; its only
-                    # cap is self_improve_max_tool_calls) and must not
-                    # inherit the stamp by accident (docs/10 §10.2 C11).
-                    try:
-                        role_obj.session_token_budget = None
-                    except Exception:  # noqa: BLE001 -- advisory stamp
-                        pass
-                    # Context-management session for THIS self-improve call
-                    # (docs/10 §11 D11): front-end + ctx tools only for p/e
-                    # in the first increment (no assembly-time policy);
-                    # cleared after the call (no leak across seats).
-                    try:
-                        # Returns (values, clamps) -- UNPACK the tuple (the
-                        # plan/evaluate seats do; the bare assignment made
-                        # ``ck_si`` the tuple itself, and ``.get`` raised
-                        # AttributeError that the except below swallowed:
-                        # every self-improve session ran with NO cm session
-                        # and NO cm_mode stamp, silently -- observed in the
-                        # 2026-10-12 real round: self rows in
-                        # cost_sessions.jsonl carried ``cm: null``).
-                        ck_si, _si_clamps = self._effective_cost_keys(role)
-                        # slice 前端档位归座 (docs/10 §11.5): the self seat
-                        # follows the role's OWN self-design (no leak from the
-                        # plan/evaluate stamps above).
-                        # The self seat additionally materializes its OWN
-                        # session files (the read_session_trajectory face) over
-                        # the declared universe: this outer + the previous outer
-                        # (L65 ruling — "self improve should read the previous
-                        # outer's trajectory"). Bind reality (docs/19 §12.13 +
-                        # §12.28 F5): the PREVIOUS outer's own-session dir is
-                        # bound READ-ONLY for the self seat, so those files
-                        # ship and materialize; the CURRENT outer's trajectory
-                        # dir is mounted NOT AT ALL since F5 (rows are
-                        # protocol-forwarded to the parent now), so a
-                        # current-outer own-session file (which only exists on
-                        # a resumed/re-run outer) is kept by this parent-side
-                        # filter and demoted CHILD-side to
-                        # cm_session_built.traj_skipped — the loss is loud
-                        # there, not here.
-                        self._seat_cm_install(
-                            role_obj, role, ck_si, seat="self_improve",
-                            outer=outer, traj_genids=si_refs,
-                            session_role=role,
-                            session_outers=([outer - 1]
-                                            if isinstance(outer, int)
-                                            and outer > 1 else []))
-                    except Exception as e:  # noqa: BLE001 -- advisory stamp
-                        # A swallowed degradation must SPEAK (no-silent-fail
-                        # rule, AGENTS.md): without this event the session's
-                        # cm: null row is indistinguishable from "no keys".
-                        soft_fail(f"self-seat cm session build failed ({role}): {e}",
-                                  event_path=paths.events_path(self.output_dir),
-                                  event_type="cm_session_failed", role=role,
-                                  seat="self_improve",
-                                  where="seat_install")
-                        self._seat_cm_clear(role_obj)
-                    _si_res = role_obj.self_improve(
-                        recent={**recent_payload, "receipt": prev_receipt},
-                        broker=self.broker,
-                        max_tool_calls=self.self_improve_max_tool_calls,
-                        tool_repeat_limit=self.tool_repeat_limit,
-                        trajectory_genids=si_refs,
-                        patch_retry_k=self.patch_retry_k)
-                    _si_cm_summary = self._seat_cm_summary(
-                        role_obj, role=role, seat="self_improve",
-                        keys=ck_si, outer=outer)
-                    if isinstance(_si_res, dict) and _si_cm_summary is not None:
-                        _si_res["cm_summary"] = _si_cm_summary
-                    session_results[role] = _si_res
-                    # Settled self-improve session -> cost ledger (A5). Thread
-                    # safety: trajectory_log.append is locked and list.append
-                    # is GIL-atomic; the parallel sessions write DISJOINT
-                    # trajectory files (seat-disjoint by SEAT_WRITE).
-                    self._record_session_cost(
-                        role, "self_improve", outer, None,
-                        cm_summary=_si_cm_summary)
-                except Exception as e:  # noqa: BLE001 -- classified after join
-                    # N5d: feed the latch from a failed self-improve session
-                    # before the finally's clear drops the summary (the
-                    # success path feeds via _seat_cm_summary below the call).
-                    try:
-                        self._seat_cm_summary(
-                            role_obj, role=role, seat="self_improve",
-                            keys=ck_si, outer=outer)
-                    except Exception:  # noqa: BLE001 -- advisory feed
-                        pass
-                    session_errors[role] = e
-                finally:
-                    self._seat_cm_clear(role_obj)
-
-            # A3/A4/A5: filter the self-improve workers.
-            skip_planner_si = (self._ab("disable_self_improve")
-                               or self._ab("disable_planner_self_improve"))
-            skip_evaluator_si = (self._ab("disable_self_improve")
-                                 or self._ab("disable_evaluator_self_improve"))
-            workers = []
-            if not skip_evaluator_si:
-                workers.append(threading.Thread(
-                    target=_self_session,
-                    args=("evaluator", recent_eval, self.evaluator,
-                          self._self_receipts.get("evaluator")),
-                    name="self-improve-evaluator"))
-            if not skip_planner_si:
-                workers.append(threading.Thread(
-                    target=_self_session,
-                    args=("planner", recent_plan, self.planner,
-                          self._self_receipts.get("planner")),
-                    name="self-improve-planner"))
-            if skip_evaluator_si or skip_planner_si:
-                self.log_event({"type": "ablation_skip_self_improve",
-                                "evaluator": bool(skip_evaluator_si),
-                                "planner": bool(skip_planner_si)})
-            for t in workers:
-                t.start()
-            for t in workers:
-                t.join()
-            # RepoIntegrityError from either session: undefined code tree -- the
-            # whole run must abort rather than continue on an unqualified tree.
-            for role in ("evaluator", "planner"):
-                err = session_errors.get(role)
-                if isinstance(err, code_repo.RepoIntegrityError):
-                    raise err
-            for role in ("evaluator", "planner"):
-                err = session_errors.get(role)
-                if err is not None:
-                    self.log_event({"type": "self_improve_error", "role": role,
-                                    "error": str(err)})
-            # Apply in the historical fixed order (evaluator first) so event
-            # ordering and receipts keep their pre-parallel semantics. The
-            # applies themselves serialize on the code_repo tree lock.
-            for role in ("evaluator", "planner"):
-                res = session_results.get(role)
-                if res is not None:
-                    outcome = self._apply_self_patch(role, outer, res)
-                    self._make_self_receipt(role, outer, res, outcome=outcome)
-
-            # Acceptance: none. Single chain — the self-improved design is kept and
-            # becomes the active design for the next outer's fresh instances.
-            # `outer_improved` is recorded for analysis only (no revert).
-            self.log_event({"type": "self_improve_kept", "outer": outer,
-                            "improved": outer_improved})
+            # The next selection carries this measured version's own evidence.
+            from gan.framework.supernode import load_supernode, update_supernode
+            measured = load_supernode(self.output_dir, outer)
+            if measured is not None:
+                measured["self_improve_feedback"] = self._outer_feedback(outer, outer_genids)
+                update_supernode(self.output_dir, outer, measured, writer=self.ledger_writer)
 
             self.evaluator_tree.add_node(Node(genid=f"eval_{outer}", meta={"num_digests": len(self._digests)}))
             self.planner_tree.add_node(Node(genid=f"plan_{outer}", meta={"advantages": self._advantages[-I_max:]}))

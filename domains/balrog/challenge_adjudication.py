@@ -133,11 +133,13 @@ def episode_step_exhaustion(row: Optional[Mapping[str, Any]],
                             lines: Mapping[str, float]) -> Optional[bool]:
     """Did THIS episode spend the whole step budget WITHOUT finishing?
 
-    ABSOLUTE -- no declared line, no family table. Two decidability paths,
-    because archived rows predate the fields:
+    ABSOLUTE -- no declared line, no family table. Version 2 records the raw
+    termination flags and ``budget_exhausted``; success on the cap is absent.
+    Compatibility paths exist because archived rows predate these fields:
 
     * ``stop_reason`` (P1-B, 2026-11-23) is what the episode loop actually did:
-      ``step_cap`` = the budget ran out; ``env_done`` = the env ended it;
+      ``step_cap`` = the harness budget ran out. Legacy ``env_done`` merged
+      termination and truncation: an unsolved row at the cap is UNKNOWN;
       ``loop_stop`` = the defensive neither; ``aborted`` = an infrastructure
       drop, which must NEVER read as a behavioural defect (it would blame the
       agent for a 502).
@@ -160,15 +162,26 @@ def episode_step_exhaustion(row: Optional[Mapping[str, Any]],
     if not isinstance(row, Mapping):
         return None
     prog = _num(row.get("progression"))
-    if prog is None:
+    if prog is None or row.get("aborted"):
         return None
     reason = row.get("stop_reason")
+    if reason == "aborted":
+        return None
+    if isinstance(row.get("budget_exhausted"), bool):
+        return row["budget_exhausted"] and prog < 1.0
     if isinstance(reason, str) and reason:
         if reason == "aborted":
             return None
         if reason == "step_cap":
             return prog < 1.0
-        if reason in ("env_done", "loop_stop"):
+        if reason == "env_done":
+            # Old logs merged terminated and truncated. At the cap this is
+            # unknowable, not evidence that the defect was absent.
+            if prog >= 1.0:
+                return False
+            cap, steps = _num(row.get("step_cap")), _num(row.get("steps"))
+            return False if cap is not None and steps is not None and steps < cap else None
+        if reason == "loop_stop":
             return False
         return None
     cap = row.get("step_cap")

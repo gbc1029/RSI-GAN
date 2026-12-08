@@ -35,7 +35,8 @@ def _legacy_budget_name(method: str) -> str:
 # Both ends are spawned from the SAME code tree, so the bump only turns a
 # stale/mismatched child into a loud protocol error instead of a vague
 # "invalid role state".
-_PROTOCOL_VERSION = 2
+# Revision 3 also transports framework-owned execution/observation feedback.
+_PROTOCOL_VERSION = 3
 _MAX_MESSAGE_BYTES = 64 * 1024 * 1024
 _ROLE_METHODS = {
     "planner": {"plan", "self_improve"},
@@ -48,6 +49,24 @@ _MISSING = object()
 
 class RoleProcessError(RuntimeError):
     """The role worker failed or violated its IPC contract."""
+
+
+def _encode_role_state(role, cm_descriptor):
+    return {"attempt_id": role.attempt_id,
+            "tool_timeout_s": role.tool_timeout_s,
+            "cm": cm_descriptor,
+            "framework_feedback": getattr(role, "framework_feedback", None)}
+
+
+def _install_role_state(role, state):
+    if (not isinstance(state, dict)
+            or set(state) != {"attempt_id", "tool_timeout_s", "cm", "framework_feedback"}
+            or (state["framework_feedback"] is not None
+                and not isinstance(state["framework_feedback"], dict))):
+        raise RoleProcessError("invalid role state")
+    role.framework_feedback = state["framework_feedback"]
+    role.attempt_id = state["attempt_id"]
+    role.tool_timeout_s = state["tool_timeout_s"]
 
 
 class RoleWorkerTimeout(RoleProcessError):
@@ -650,15 +669,7 @@ class RoleProcess:
                                       "challenge": (dict(broker.challenge)
                                                     if getattr(broker, "challenge", None) else None)}
                                     if broker is not None else None),
-                    "role_state": {
-                        "attempt_id": self.attempt_id,
-                        "tool_timeout_s": self.tool_timeout_s,
-                        # CM session descriptor (protocol 2): the child builds
-                        # the session in ITS name space from these clamped keys
-                        # + stems. ``None`` = no seam for this call (identical
-                        # to the in-process ``keys is None`` case).
-                        "cm": cm_descriptor,
-                    },
+                    "role_state": _encode_role_state(self, cm_descriptor),
                 })
                 watchdog = _InvokeWatchdog(
                     self, seat, method, call_id, self.inactivity_timeout_s,
@@ -1385,11 +1396,7 @@ def _worker_main() -> None:
                     or not isinstance(request["kwargs"], dict)):
                 raise RoleProcessError("invalid role call request")
             state = request["role_state"]
-            if (not isinstance(state, dict)
-                    or set(state) != {"attempt_id", "tool_timeout_s", "cm"}):
-                raise RoleProcessError("invalid role state")
-            role.attempt_id = state["attempt_id"]
-            role.tool_timeout_s = state["tool_timeout_s"]
+            _install_role_state(role, state)
             # Reserved cost keys / CM seam (docs/10 §11 D10-D11) ACROSS the
             # process boundary: the parent sent the already-clamped keys and
             # the named module STEMS; this child resolves them in ITS OWN

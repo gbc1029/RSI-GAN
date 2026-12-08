@@ -73,7 +73,8 @@ def tool_info():
             "argument -> the KEYS VIEW only (static/dynamic keys with "
             "value_type/enum/consumer, what is present vs unset) plus "
             "framework-owned facts -- the task's output contract when one is "
-            "declared (read-only, outside set_config keys); (b) "
+            "declared and execution_contract (read-only platform facts, outside "
+            "set_config keys; query execution_contract explicitly to re-read); (b) "
             "get_config(key=\"...\") -> that key's value; for \"prompt\" this "
             "includes the generation-0 seed (write it back verbatim to roll "
             "back a drifted prompt) and prompt_equals_seed. The prompt VALUE "
@@ -90,6 +91,11 @@ def tool_info():
 
 
 def tool_function(key=None):
+    from gan.framework.execution_contract import get_contract
+    contract = get_contract()
+    if key == "execution_contract":
+        return json.dumps({"key": key, "value": contract, "read_only": True},
+                          ensure_ascii=False, indent=2)
     ctx = get_design_context()
     if ctx is None:
         return "Error: no design context"
@@ -101,6 +107,8 @@ def tool_function(key=None):
         # Keys-only view: values (notably the <=20k prompt) are fetched
         # explicitly per key, so a design read costs no full-text dumps.
         payload = {"role": ctx.role, "keys": keys}
+        if contract:
+            payload["execution_contract"] = contract
         oc = getattr(ctx, "output_contract", None)
         if oc:
             payload["output_contract"] = oc

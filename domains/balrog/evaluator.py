@@ -932,6 +932,7 @@ class Evaluator:
         instruction_prompt = env.get_instruction_prompt(instructions=instructions)
 
         episode_return = 0.0
+        terminated = truncated = False
 
         max_steps_per_episode = env.max_steps if self.max_steps_per_episode is None else self.max_steps_per_episode
 
@@ -965,6 +966,7 @@ class Evaluator:
             # (what it decided FROM, what it DID) is the unit the cycle detector
             # in _behaviour_summary counts (docs/20 §4.2).
             executed_actions = []
+            history_observed_steps = []
             action = None
             for step in range(max_steps_per_episode):
                 inputs = {
@@ -985,6 +987,10 @@ class Evaluator:
                     block = render_history(history, self.history_max_chars)
                     if block:
                         inputs["history"] = block
+                history_observed_steps.append({
+                    "step": step, "available_entries": len(history),
+                    "rendered_chars": len(inputs.get("history", "")),
+                })
                 response_str, _ = agent.forward(inputs)
                 # ``executed`` is what the ENV will actually do (an unparseable
                 # reply is replaced by ``default_action`` and counted in
@@ -1061,27 +1067,30 @@ class Evaluator:
 
             episode_log["episode_return"] = episode_return
             episode_log["num_steps"] = step + 1  # pyright: ignore
-            # WHY THE LOOP ENDED (P1-B, additive only). ``num_steps`` alone cannot
-            # separate "the env said done", "the step budget ran out" and "the
-            # loop exited for another reason", and the cap itself was never in
-            # the row -- every offline reader had to guess the FAMILY constant
-            # (goto/pickup = 64, the rest 128). These three fields make the
-            # episode SELF-DESCRIBING, which is what lets a defect predicate be
-            # absolute (``stop_reason == "step_cap" and progression < 1``) with no
-            # threshold and no domain table.
+            # Preserve termination vs truncation before their OR destroys the
+            # distinction. Budget exhaustion is independent of success: the
+            # report/checker combine it with progression, including success on
+            # the final permitted action. No family-specific cap table.
             _steps_taken = int(episode_log.get("num_steps") or 0)
             _cap = int(max_steps_per_episode)
-            episode_log["env_done"] = bool(episode_log.get("done"))
-            episode_log["step_cap"] = _cap
-            episode_log["stop_reason"] = (
-                "env_done" if episode_log["env_done"]
-                else ("step_cap" if _steps_taken >= _cap else "loop_stop"))
+            from domains.balrog.termination import termination_facts
+            episode_log.update(termination_facts(
+                terminated=terminated, truncated=truncated,
+                steps=_steps_taken, harness_cap=_cap,
+                env_cap=getattr(env, "max_steps", None)))
             # Memory-window facts (方案 a): the DECLARED depth and how much of it
             # this episode actually used. Reported per episode so report.json (and
             # the offline tripwire) can tell "history was off" from "history was
             # on but the prompt never carried it".
             episode_log["history_steps"] = self.history_steps
             episode_log["history_used"] = len(history)
+            episode_log["history_observation"] = {
+                "version": 1,
+                "history_messages": getattr(self, "history_messages", self.history_steps * 2),
+                "history_steps": self.history_steps,
+                "history_max_chars": getattr(self, "history_max_chars", 0),
+                "steps": history_observed_steps,
+            }
             # L1 behaviour facts (see _behaviour_summary): per-episode, so the
             # report can aggregate them and the evaluator can quote them.
             episode_log.update(  # pyright: ignore

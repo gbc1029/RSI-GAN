@@ -8,6 +8,11 @@
 # ---------------------------------------------------------------------------
 # 双循环调度
 # ---------------------------------------------------------------------------
+observability:
+  execution_contract: true
+  mechanism_audit: true
+  attempt_memory: true
+
 loop:
   code_layout: split            # code-tree layout: single | split (docs/12). New runs
                                 # default to split: role code and task code then live in

@@ -1008,6 +1008,9 @@ def chat_with_agent(
                 logging(f"[cm] session wiring degraded: {e}")
 
         # Call API
+        _emit(logging, trajectory_file, "runtime_config", version=1,
+              max_total_tokens=max_total_tokens, max_tool_calls=max_tool_calls,
+              loaded_tools=sorted(tools_dict))
         _emit(logging, trajectory_file, "input", text=msg)
         response, new_msg_history, info = _counting_llm(
             msg=system_msg + msg,
@@ -1072,6 +1075,8 @@ def chat_with_agent(
                 break
             # Check for max tool calls
             if max_tool_calls > 0 and num_tool_calls >= max_tool_calls:
+                _emit(logging, trajectory_file, "tool_budget_stop",
+                      tool_calls=num_tool_calls, budget=max_tool_calls)
                 # Do NOT end on a half-executed tool call: give the model one
                 # final turn (no tools) to summarise what it learned.
                 logging("Error: Maximum number of tool calls reached; requesting final summary.")

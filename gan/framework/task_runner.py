@@ -965,6 +965,8 @@ class DomainTaskRunner:
         config = plan.get("config")
         if not isinstance(config, dict):
             config = {}
+        from gan.framework.config_audit import snapshot as _config_snapshot
+        config_requested = _config_snapshot(config)
         patch_str = plan.get("patch", "") or ""
         # The episode set THIS call pins (``override`` wins). Everything below
         # reads the local variable, so a round can never inherit the other
@@ -1674,6 +1676,7 @@ class DomainTaskRunner:
                 "report_path": report_path,
                 "report_sha": report_sha,
                 "design_path": design_path,
+                "config_requested": config_requested,
                 "harness_rc": rc,
                 "model": model,
                 "delta_vs_parent": delta,
@@ -1719,6 +1722,7 @@ class DomainTaskRunner:
                 # Reserved cost keys of this generation (docs/10 §10): the
                 # effective values that governed the child + the clamp records
                 # (the receipt projects the clamps to the planner).
-                "cost_keys": {"effective": cost_effective, "clamped": cost_clamps},
+                "cost_keys": {"effective": cost_effective, "clamped": cost_clamps,
+                              "domain_budget_injected": domain_budget},
             },
         )

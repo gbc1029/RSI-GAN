@@ -25,7 +25,7 @@ _DEFAULTS: Dict[str, Dict[str, Any]] = {
     "evaluator": {"prompt": "You are an evaluator that finds benchmark-invisible problems.", "tools": [], "params": {}, "cost": {}},
 }
 _LEGACY_SLOTS = {"skills": "tools", "eval_points": "tools"}
-_RESERVED = set(ROLE_SCHEMAS["task"]) | {"model", "skills", "eval_points"}
+_RESERVED = set(ROLE_SCHEMAS["task"]) | {"model", "skills", "eval_points", "execution_contract"}
 _KEY_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 _ALLOWED_TYPES = {"str", "int", "float", "bool", "list", "dict"}
 MAX_DYNAMIC_KEYS = 16

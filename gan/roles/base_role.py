@@ -317,7 +317,14 @@ class Role(AgentSystem):
         token_budget: Optional[int] = None,
         cm: Any = None,
     ):
-        full_msg = f"{self.current_prompt()}\n\n# Task\n{instruction}"
+        from gan.framework import execution_contract
+        from gan.framework.context import get_eval_context
+        platform = getattr(self, "framework_feedback", None) or {}
+        eval_ctx = get_eval_context()
+        facts = execution_contract.render(
+            platform, revealed=bool(getattr(eval_ctx, "revealed", False)))
+        full_msg = (f"{self.current_prompt()}\n\n{facts}\n\n# Task\n{instruction}"
+                    if facts else f"{self.current_prompt()}\n\n# Task\n{instruction}")
         path = trajectory_file or getattr(self, "trajectory_file", None)
         # Reserved cost keys (docs/10 §10): per-session token soft stop. The
         # loop stamps ``session_token_budget`` on the instance (from the role's
@@ -396,6 +403,7 @@ class Role(AgentSystem):
         _log_rebound = bool(path) and path != _prev_trajectory_file
         if _log_rebound:
             self.trajectory_file = path
+        contract_token = execution_contract.bind(platform.get("contract"))
         try:
             hist, info = chat_with_agent(
                 full_msg,
@@ -422,6 +430,7 @@ class Role(AgentSystem):
                 **chat_kwargs,
             )
         finally:
+            execution_contract.reset(contract_token)
             if _log_rebound:
                 self.trajectory_file = _prev_trajectory_file
         self._merge_load_report(load_report_path)
