@@ -207,7 +207,7 @@ domains:
     ensembled: false
     stagedeval_samples: 10
     stagedeval_frac: 0.16666666666666666
-    harness_num_workers: 5  # serialize upstream calls in generation + proof grading
+    harness_num_workers: 2  # upstream calls in generation + proof grading
     # Draft + default R2 reconstruction/revision + at most one format-repair turn.
     # All stages share the question's token budget; this is only the wall ceiling.
     question_timeout_s: 2400

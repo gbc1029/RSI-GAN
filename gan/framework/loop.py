@@ -3265,6 +3265,9 @@ class GanLoop:
             return []
         from gan.framework import imo_generation
         if imo_generation.enabled(self):
+            producer_rows = imo_generation.ready_parent_challenges(data, parent_node=parent.genid)
+            if not producer_rows:
+                return []  # Pending pairs were not dispatched to this child.
             actual = {"sampled_ids": child.meta.get("sampled_ids") or [],
                       "challenge_ids": child.meta.get("sample_challenge_ids") or []}
             proof_ids = set(imo_generation._proofs(self.output_dir, child.genid))
@@ -3321,6 +3324,9 @@ class GanLoop:
             try:
                 imo_generation.materialize_node(self, child, ids, outer)
             except Exception as exc:
+                from gan.framework.imo_probe_runner import ProbeInfrastructureError
+                if isinstance(exc, ProbeInfrastructureError):
+                    raise
                 self.log_event({"type": "imo_generation_pending", "genid": str(child.genid),
                     "reason": type(exc).__name__ + ":" + str(exc)[:300]})
         return [str(value) for value in ids]
@@ -3481,6 +3487,9 @@ class GanLoop:
             try:
                 imo_generation.settle_probes(self, parent, child, active_outer)
             except Exception as exc:
+                from gan.framework.imo_probe_runner import ProbeInfrastructureError
+                if isinstance(exc, ProbeInfrastructureError):
+                    raise
                 self.log_event({"type": "imo_generation_probe_pending", "genid": str(child.genid),
                     "reason": type(exc).__name__ + ":" + str(exc)[:300]})
         return settled
@@ -5612,6 +5621,13 @@ class GanLoop:
         # exception handlers below (its failures must abort the run, not degrade
         # to per-generation "failed" events).
         from gan.framework import code_repo
+        if cfg.get("challenge.generation.preflight_only", False):
+            from gan.framework.imo_trial_support import enabled as trial_enabled
+            if only_outer != 1 or not trial_enabled(cfg):
+                raise ValueError("formal preflight requires outer 1 and sol_fatal_v6")
+            from gan.framework.imo_formal_preflight import run as run_preflight
+            run_preflight(self, only_outer)
+            return self.task_tree
         G = int(cfg.get("loop.outer_generations", 2))
         I_max = int(cfg.get("loop.inner_max", 3))
         patience = int(cfg.get("loop.stagnation_patience", 2))

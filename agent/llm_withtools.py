@@ -627,6 +627,7 @@ def chat_with_agent(
     single_turn=False,  # Structured proof stages: exactly one call, no tool/format retries.
     max_output_tokens=None,  # None retains the native client default.
     retry_transient=True,  # False delegates transport retries to the caller.
+    tool_header_once=False,  # Evaluator evaluate only: keep the complete header in the first turn.
 ):
     # One binding covers all call turns below (initial, budget-exhausted,
     # malformed-feedback, repeat-break, tool-result): the knob is per-SESSION
@@ -700,6 +701,12 @@ def chat_with_agent(
 
     def _counting_llm(**kwargs):
         nonlocal tokens_used
+        if tool_header_once and system_msg and kwargs.get("msg", "").startswith(system_msg):
+            if any(isinstance(entry, dict) and entry.get("role") == "user"
+                   and isinstance(entry.get("content"), str)
+                   and entry["content"].startswith(system_msg)
+                   for entry in kwargs.get("msg_history") or []):
+                kwargs["msg"] = kwargs["msg"][len(system_msg):]
         # Context-management seam (docs/10 §11 D4): the SINGLE assembly point
         # every LLM call passes through. The seam returns shallow COPIES for
         # sending; the canonical history object stays raw (双记: raw rows +
@@ -802,7 +809,9 @@ def chat_with_agent(
             # wiring: ctx_usage reads THIS chat run's authoritative totals
             # instead of an empty snapshot (docs/10 §11.5).
             try:
-                cm.set_system_prefix(system_msg)
+                # The first user turn is pinned by CM. Do not elide the only
+                # complete tool header when later turns omit their duplicates.
+                cm.set_system_prefix("" if tool_header_once else system_msg)
                 if hasattr(cm, "usage_reader"):
                     cm.usage_reader = _cm_usage_reader
                 cm_token = cm.activate()

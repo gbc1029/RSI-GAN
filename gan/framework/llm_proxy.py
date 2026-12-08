@@ -33,8 +33,12 @@ def model_for_scope(models: Dict[str, str], scope: Dict[str, Any]) -> Optional[s
             str(scope.get("scope_id") or ""))):
         return models.get("challenge_adjudicator")
     if role == "task" and re.fullmatch(
-            r"igen(?:verify|judge)_outer(?:0|[1-9][0-9]{0,11})_gen(?:0|[1-9][0-9]{0,11})_call(?:0|[1-9][0-9]{0,11})(?:_r[01])?",
+            r"igen(?:verify|judge|author|solve|rubric|audit|effect)_outer(?:0|[1-9][0-9]{0,11})_gen(?:0|[1-9][0-9]{0,11})_call(?:0|[1-9][0-9]{0,11})(?:_r[01])?",
             str(scope.get("scope_id") or "")):
+        from gan.framework.imo_trial_support import SCOPE_LABELS
+        trial_label = SCOPE_LABELS.get(str(scope["scope_id"]).split("_", 1)[0])
+        if trial_label:
+            return models.get(trial_label)
         return models.get("problem_verifier" if str(scope["scope_id"]).startswith("igenverify")
                           else "probe_adjudicator")
     return models.get(role)
@@ -502,6 +506,11 @@ class ParentLLMProxy:
             handler._reply(403, {"error": {"message": "model policy denied"}})
             return
         body["model"] = requested_model
+        if scope.get("role") == "task" and str(scope.get("scope_id", "")).startswith(
+                ("igensolve_", "igenrubric_", "igenaudit_")):
+            # Match the native-default SOL/Luna replay requests. The ordinary
+            # shared client inserts temperature=0; these scoped helpers omit it.
+            body.pop("temperature", None)
         with self._token_lock:
             count = self._inflight.get(token, 0)
             if count >= self._max_inflight:

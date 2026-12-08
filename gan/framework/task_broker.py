@@ -39,7 +39,7 @@ _SCOPE_RE = re.compile(
     r"|cval_outer(?:0|[1-9][0-9]{0,11})"
     r"|taskval_outer(?:0|[1-9][0-9]{0,11})_(?:candidate|parent|noop[1-9][0-9]{0,11})"
     r"|challenge_outer(?:0|[1-9][0-9]{0,11})_gen(?:0|[1-9][0-9]{0,11})(?:_r[01])?"
-    r"|igen(?:verify|judge)_outer(?:0|[1-9][0-9]{0,11})_gen(?:0|[1-9][0-9]{0,11})_call(?:0|[1-9][0-9]{0,11})(?:_r[01])?"
+    r"|igen(?:verify|judge|author|solve|rubric|audit|effect)_outer(?:0|[1-9][0-9]{0,11})_gen(?:0|[1-9][0-9]{0,11})_call(?:0|[1-9][0-9]{0,11})(?:_r[01])?"
     r"|igen(?:parent|hidden)_outer(?:0|[1-9][0-9]{0,11})_gen(?:0|[1-9][0-9]{0,11})(?:_r[01])?"
     r")\Z")
 _MAX_REQUEST_BYTES = 16 * 1024
@@ -275,7 +275,9 @@ class _TaskBrokerState:
         from gan.framework import task_execution as tx
         from gan.framework.loader import load_registry, resolve_domain
 
-        generated_completion = scope_id.startswith(("igenverify_", "igenjudge_"))
+        from gan.framework.imo_trial_support import SCOPE_LABELS
+        trial_label = SCOPE_LABELS.get(scope_id.split("_", 1)[0])
+        generated_completion = scope_id.startswith(("igenverify_", "igenjudge_")) or trial_label is not None
         generated_probe = scope_id.startswith(("igenparent_", "igenhidden_"))
         if (generated_completion or generated_probe) and not self.config.get("generation_enabled"):
             raise PermissionError("anchored generation is disabled for this run")
@@ -293,7 +295,7 @@ class _TaskBrokerState:
             model, effort = str(entry["model"]), entry.get("reasoning_effort")
 
         if generated_completion:
-            label = "problem_verifier" if scope_id.startswith("igenverify_") else "probe_adjudicator"
+            label = trial_label or ("problem_verifier" if scope_id.startswith("igenverify_") else "probe_adjudicator")
             entry = self.config.get("generation_entries", {}).get(label) or {}
             if not entry.get("model"):
                 raise RuntimeError("fixed generation model is not configured")
@@ -357,7 +359,7 @@ class _TaskBrokerState:
             scope_id,
             model,
             ttl_s=float(self.config["timeout"]) + 60.0,
-            max_calls=min(16, int(self.config["task_llm_max_calls"])) if generated_completion
+            max_calls=1 if trial_label else min(16, int(self.config["task_llm_max_calls"])) if generated_completion
                       else int(self.config["task_llm_max_calls"]),
             peer_uid=int(self.config["sandbox_uid"]),
         )
@@ -415,7 +417,7 @@ class _TaskBrokerState:
             # these the harness silently used its 300s default regardless of
             # the domain's question_timeout_s (observed: search_arena 600s ran
             # at 300s in driver mode; paper_review masked it, 300 == 300).
-            "GAN_QUESTION_TIMEOUT_S": str(int(self.config["question_timeout_s"])),
+            "GAN_QUESTION_TIMEOUT_S": str(560 if trial_label else int(self.config["question_timeout_s"])),
             "GAN_LLM_TIMEOUT_S": str(float(self.config["llm_client_timeout_s"])),
         })
         task_brief, response_contract = task_contract_for_run(
@@ -495,7 +497,7 @@ class _TaskBrokerState:
                 launch_num_samples,
                 model,
                 env,
-                stage_timeout,
+                min(stage_timeout, 620) if trial_label else stage_timeout,
                 questions_path=questions_path if question_input else None,
                 dataset_root=None if question_input else str(self.config["repo_root"]),
                 proxy_socket=str(self.config["proxy_socket"]),

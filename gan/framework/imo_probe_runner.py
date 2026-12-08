@@ -22,6 +22,10 @@ from gan.framework.frozen import TASK_SOURCE
 from gan.framework.ledger import guard_writer, LedgerAccessError
 
 
+class ProbeInfrastructureError(RuntimeError):
+    """Exhausted local probe preparation; stop before spending another task run."""
+
+
 def _guard(runner, writer):
     guard_writer(writer, "generated IMO probe artifacts")
     if os.path.normcase(os.path.realpath(writer.run_dir)) != \
@@ -339,12 +343,33 @@ def run_probes(runner, node, qids, *, outer, consumer_genid, slot, writer):
     cached = _load_cache(cache_path, request_hash, runner.default_model)
     if cached is not None:
         return cached
+    # Scope includes outer for broker isolation, but a recovery in a later outer
+    # must not reset the same frozen request's one-retry allowance.
+    request_key = _digest({"request_sha256": request_hash, "slot": slot,
+                           "consumer_genid": str(consumer_genid)})
+    request_dir = os.path.join(paths.challenge_generations_dir(runner.output_dir), "probe_requests")
+    journal_path = os.path.join(request_dir, request_key + "-attempts.json")
+    shared_cache = os.path.join(request_dir, request_key + "-result.json")
+    cached = _load_cache(shared_cache, request_hash, runner.default_model)
+    if cached is not None:
+        return cached
+    journal = {"request_sha256": request_hash, "model": runner.default_model, "attempts": []}
+    if os.path.isfile(journal_path):
+        with open(journal_path, encoding="utf-8") as stream:
+            journal = json.load(stream)
+        if (journal.get("request_sha256") != request_hash or journal.get("model") != runner.default_model
+                or not isinstance(journal.get("attempts"), list) or len(journal["attempts"]) > 2):
+            raise ValueError("frozen probe attempt journal changed")
     repository = runner.task_repo or runner.code_root or runner.repo_root
     failure = None
-    for attempt in range(2):
+    diagnostic = "interrupted probe attempt; inspect the preserved request journal"
+    for attempt in range(len(journal["attempts"]), 2):
         attempt_scope = f"{scope}_r{attempt}"
         output_path, rc, output = None, None, ""
         failure_code = "runtime_setup"
+        record = {"scope_id": attempt_scope, "status": "started", "failure_code": failure_code}
+        journal["attempts"].append(record)
+        _atomic_json(journal_path, journal)
         prune = True
         try:
             run_dir = _runtime(runner, attempt_scope, domain="imo_proof")
@@ -363,6 +388,8 @@ def run_probes(runner, node, qids, *, outer, consumer_genid, slot, writer):
             output_path = os.path.join(run_dir, "outputs", run_id)
             os.makedirs(output_path, exist_ok=True)
             failure_code = "harness_execution"
+            record["failure_code"] = failure_code
+            _atomic_json(journal_path, journal)
             rc, output = tx.run_harness_and_report(
                 runner.python, run_dir, "imo_proof", run_id, runner.subset, len(requested),
                 runner.default_model, env, runner.timeout,
@@ -394,15 +421,22 @@ def run_probes(runner, node, qids, *, outer, consumer_genid, slot, writer):
                     rc=rc, output=output, failure_code="incomplete_probe_result")
                 prune = True
             _save_cache(cache_path, request_hash, runner.default_model, result)
+            _save_cache(shared_cache, request_hash, runner.default_model, result)
+            record.update(status="returned", failure_code=None)
+            _atomic_json(journal_path, journal)
             return result
         except Exception as exc:
             failure = exc
             prune = False
             diagnostic = _archive_attempt(runner, attempt_scope, output_path=output_path,
                 rc=rc, output=output, failure_code=failure_code, exc=exc)
+            record.update(status="failed", failure_code=failure_code, diagnostic=diagnostic)
+            _atomic_json(journal_path, journal)
             prune = True
         finally:
             if prune:
                 _cleanup_attempt(runner, attempt_scope)
-    raise RuntimeError("frozen generated-problem probe failed after two attempts: "
-                       + diagnostic) from failure
+    last = journal["attempts"][-1]
+    diagnostic = last.get("diagnostic", diagnostic)
+    error = ProbeInfrastructureError if last.get("failure_code") == "runtime_setup" else RuntimeError
+    raise error("frozen generated-problem probe failed after two attempts: " + diagnostic) from failure

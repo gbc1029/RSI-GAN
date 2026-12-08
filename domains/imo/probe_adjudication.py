@@ -151,12 +151,15 @@ def generation_metrics(rows):
     """
     anchors = []
     for row in rows:
+        from gan.framework.imo_trial_support import TRIAL_PROTOCOL, screened
+        experimental = row.get("verification_protocol") == TRIAL_PROTOCOL
+        admitted = screened if experimental else verification_passed
         attempts = row.get("attempts") or []
         allocated = row.get("allocated_slots", 2)
         if type(allocated) is not int or allocated < 2 or allocated < len(attempts):
             raise ValueError("invalid_generation_slot_count")
         actual = [attempt for attempt in attempts if isinstance(attempt.get("candidate"), Mapping)]
-        valid = sum(1 for attempt in actual if proof_audit_valid(attempt.get("verification")))
+        valid = sum(1 for attempt in actual if (screened if experimental else proof_audit_valid)(attempt.get("verification")))
         rejected = row.get("status") == "rejected"
         candidates = {} if rejected else row.get("candidates") or {}
         probes = row.get("parent_probes") or {}
@@ -167,7 +170,7 @@ def generation_metrics(rows):
             if type(present) is not bool:
                 pending += 1
                 continue
-            eligible = verification_passed(verification)
+            eligible = admitted(verification)
             hit = eligible and present
             hits += int(hit)
             probability = candidate["p_target_failure"]
@@ -178,6 +181,8 @@ def generation_metrics(rows):
         ready = pending == 0 and (rejected or type(source_supported) is bool)
         reward = (0.0 if rejected else (yield_value - 0.1 * (brier or 0.0))
                   if source_supported else 0.0) if ready else None
+        if experimental and row.get("generation_reward_eligible") is not True:
+            reward = None  # Support/provider failures are not problem-quality penalties.
         anchors.append({"anchor_id": (row.get("anchor") or {}).get("anchor_id"),
                         "status": row.get("status"), "reason": row.get("reason"),
                         "allocated_slots": allocated, "actual_candidates": len(actual),
@@ -186,7 +191,8 @@ def generation_metrics(rows):
                         "utility_brier": brier, "calibration_samples": len(errors),
                         "calibration_coverage": len(errors) / len(candidates) if candidates else 0.0,
                         "coverage": (allocated - pending) / allocated,
-                        "pending_probes": pending, "reward": reward})
+                        "pending_probes": pending, "reward": reward,
+                        **({"validity_basis": "fatal_screen_not_mathematical_correctness"} if experimental else {})})
     def average(key):
         values = [item[key] for item in anchors if item[key] is not None]
         return sum(values) / len(values) if values else None
@@ -206,9 +212,14 @@ def transfer_metrics(rows, *, fixed_val_not_worse):
         if parent is None or child is None:
             continue
         delta = (child - parent) / 7.0
-        repaired = verdict.get("state") == VERIFIED_REPAIR
+        verification = (((row.get("generation_result") or {}).get("candidates") or {}).get("eval") or {}).get("verification") or {}
+        from gan.framework.imo_trial_support import TRIAL_PROTOCOL
+        eligible = not (verification.get("protocol") == TRIAL_PROTOCOL
+                        and verification.get("independent_transfer_evidence") is not True)
+        repaired = verdict.get("state") == VERIFIED_REPAIR and eligible
         deltas.append(delta)
-        credits.append(min(delta, 0.0) + (max(delta, 0.0) if repaired and fixed_val_not_worse is True else 0.0))
+        credits.append((min(delta, 0.0) + (max(delta, 0.0) if repaired and fixed_val_not_worse is True else 0.0))
+                       if eligible else 0.0)
     return {"hidden_delta": sum(deltas) / len(deltas) if deltas else None,
             "transfer_credit": sum(credits) / len(credits) if credits else 0.0,
             "completed_anchors": len(deltas)}

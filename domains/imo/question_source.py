@@ -119,10 +119,12 @@ def _verified_record(candidate: Mapping[str, Any], *, scope: str,
                      source_qid: str, anchor_id: str, manifest: dict) -> Dict[str, Any]:
     content = _candidate_content(candidate)
     verification = candidate.get("verification")
-    if not verification_passed(verification):
+    from gan.framework.imo_trial_support import admission_valid, content_id
+    experimental = admission_valid(candidate, manifest)
+    if not verification_passed(verification) and not experimental:
         raise QuestionSourceError("generated question requires independent passed verification")
     content_hash = _digest(content)
-    qid = "GEN-" + content_hash
+    qid = "GEN-" + _digest(content_id(content, scope=scope, anchor_id=anchor_id, manifest=manifest))
     if candidate.get("qid") not in (None, "", qid):
         raise QuestionSourceError("author cannot choose a generated question id")
     if candidate.get("origin", "generated") != "generated":
@@ -149,7 +151,9 @@ def register_generated_pair(pair_draft: Mapping[str, Any], *, output_dir: str,
     records = [_verified_record(pair_draft.get(scope), scope=scope,
                                 source_qid=source_qid, anchor_id=anchor_id,
                                 manifest=clean_manifest) for scope in ("train", "eval")]
-    if problem_fingerprint(records[0]["problem"]) == problem_fingerprint(records[1]["problem"]):
+    from gan.framework.imo_trial_support import TRIAL_PROTOCOL
+    experimental = clean_manifest.get("generation_protocol") == TRIAL_PROTOCOL
+    if not experimental and problem_fingerprint(records[0]["problem"]) == problem_fingerprint(records[1]["problem"]):
         raise QuestionSourceError("train and eval must have different problem statements")
     pair = {"source_qid": source_qid, "anchor_id": anchor_id,
             "train_qid": records[0]["qid"], "eval_qid": records[1]["qid"], "manifest": clean_manifest}
@@ -170,7 +174,7 @@ def register_generated_pair(pair_draft: Mapping[str, Any], *, output_dir: str,
         for old_qid, entry in index["questions"].items():
             old = _load_generated(old_qid, index, output_dir)
             for record in records:
-                if (problem_fingerprint(old["Problem"]) == problem_fingerprint(record["problem"])
+                if (not experimental and problem_fingerprint(old["Problem"]) == problem_fingerprint(record["problem"])
                         and (entry.get("anchor_id") != anchor_id or entry.get("scope") != record["scope"])):
                     raise QuestionSourceError("duplicate_registered_statement")
         for record in records:
@@ -203,12 +207,17 @@ def _load_generated(qid: str, index: Mapping[str, Any], output_dir: str) -> Dict
             entry.get("anchor_id") != record.get("anchor_id"):
         raise QuestionSourceError(f"generated question integrity check failed: {qid}")
     content = _candidate_content(record)
-    if qid != "GEN-" + _digest(content) or record.get("content_hash") != _digest(content):
+    from gan.framework.imo_trial_support import content_id
+    identity = content_id(content, scope=record["scope"], anchor_id=record["anchor_id"], manifest=record["manifest"])
+    if qid != "GEN-" + _digest(identity) or record.get("content_hash") != _digest(content):
         raise QuestionSourceError(f"generated question content hash mismatch: {qid}")
-    return {QUESTION_ID: qid, "Problem": content["problem"], "Solution": content["reference_solution"],
+    result = {QUESTION_ID: qid, "Problem": content["problem"], "Solution": content["reference_solution"],
             "Grading guidelines": content["grading_guidelines"], **{key: record[key] for key in (
                 "origin", "scope", "source_qid", "anchor_id", "content_hash", "anchor_witness",
                 "p_target_failure", "verification", "manifest")}}
+    if record["verification"].get("status") == "fallback_ready":
+        result["origin"] = "static_fallback"
+    return result
 
 
 def generated_records(*, output_dir: str, include_hidden: bool = False) -> List[Dict[str, Any]]:

@@ -346,6 +346,7 @@ class Evaluator(Role):
                                                     challenge_enabled=challenge_enabled,
                                                     challenge_max_k=challenge_max_k),
                             max_tool_calls=blind_cap,
+                            tool_header_once=True,
                             tool_repeat_limit=tool_repeat_limit,
                             trajectory_file=self.session_trajectory(node_id))
             _absorb_flush_flags()
@@ -362,6 +363,7 @@ class Evaluator(Role):
                     self._blind_retry_instruction(),
                     msg_history=hist,
                     max_tool_calls=BLIND_RETRY_MAX_TOOL_CALLS,
+                    tool_header_once=True,
                     tool_repeat_limit=tool_repeat_limit,
                     trajectory_file=self.session_trajectory(node_id),
                 )
@@ -372,6 +374,7 @@ class Evaluator(Role):
                     self._reveal_instruction(benchmark_score),
                     msg_history=hist,
                     max_tool_calls=reveal_cap,
+                    tool_header_once=True,
                     tool_repeat_limit=tool_repeat_limit,
                     trajectory_file=self.session_trajectory(node_id),
                 )

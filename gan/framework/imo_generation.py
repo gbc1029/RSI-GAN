@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import os
 
 from gan.framework import challenge_ledger as ledger, paths
@@ -45,6 +46,8 @@ def partition_report(report, sample_info):
                 "coverage": len(scored) / len(qids) if qids else None}
     result["benchmark_static"] = section(static)
     result["generated_train"] = section(generated)
+    if sample_info.get("fallback_ids"):
+        result["static_fallback"] = section(sample_info["fallback_ids"])
     result["total_coverage"] = result.get("coverage")
     result["total_requested"] = result.get("requested_total")
     result["total_scored"] = result.get("total")
@@ -54,15 +57,35 @@ def partition_report(report, sample_info):
     return result
 
 
-def consume_anchored_challenge(data, *, parent_node, child_node, actual_sample_info,
-                               planner_version=None):
-    """One reservation and consumption for an actually executed source/train pair."""
-    rows = [row for row in data.get("challenges", {}).values()
+def parent_probe_ready(row):
+    """A pair is dispatchable only when both frozen-parent baselines exist."""
+    pair, baseline = row.get("instances") or {}, row.get("parent_probe_run") or {}
+    for slot in ("train", "eval"):
+        value = baseline.get(slot) or {}
+        points = value.get("points")
+        if (not pair.get(slot + "_qid") or not isinstance(value.get("proof"), str)
+                or not value["proof"].strip() or isinstance(points, bool)
+                or not isinstance(points, (int, float)) or not math.isfinite(points)
+                or not 0 <= points <= 7):
+            return False
+    return True
+
+
+def ready_parent_challenges(data, *, parent_node, child_node=None):
+    """The same readiness predicate feeds dispatch and consumption."""
+    return [row for row in data.get("challenges", {}).values()
             if str(row.get("producer_node")) == str(parent_node)
             and row.get("mode") == "anchored_generation"
+            and parent_probe_ready(row)
             and (row.get("status") in (ledger.STATUS_MATERIALIZED, ledger.STATUS_RESERVED)
-                 or (row.get("status") == ledger.STATUS_CONSUMED
+                 or (child_node is not None and row.get("status") == ledger.STATUS_CONSUMED
                      and str(row.get("consumed_child_node")) == str(child_node)))]
+
+
+def consume_anchored_challenge(data, *, parent_node, child_node, actual_sample_info,
+                               planner_version=None):
+    """One reservation and consumption for an actually executed ready pair."""
+    rows = ready_parent_challenges(data, parent_node=parent_node, child_node=child_node)
     sampled = [str(q) for q in actual_sample_info.get("sampled_ids", [])]
     challenges = [str(q) for q in actual_sample_info.get("challenge_ids", [])]
     wanted = []
@@ -126,6 +149,10 @@ def _reserved_fingerprints(loop):
 
 def materialize_node(loop, node, challenge_ids, outer):
     """Author and freeze before the next planner sees any generated problem."""
+    from gan.framework.imo_trial_support import enabled as trial_enabled
+    if trial_enabled(getattr(loop, "cfg", None) or {}):
+        from gan.framework.imo_sol_generation import materialize_node as trial_materialize
+        return trial_materialize(loop, node, challenge_ids, outer)
     from domains.imo.challenge_space import materialize_pair
     from domains.imo.question_source import (register_generated_pair, register_generation_attempt,
                                              problem_fingerprint, QuestionSourceError)
@@ -243,7 +270,7 @@ def recover_pending(loop, outer, node_ids):
             continue
         producer = str(row.get("producer_node"))
         if (producer in wanted and row.get("status") != "generation_rejected"
-                and (not row.get("generation_result") or not row.get("parent_probe_run"))):
+                and (not row.get("generation_result") or not parent_probe_ready(row))):
             producers.setdefault(producer, []).append(row["challenge_id"])
         child = str(row.get("consumed_child_node"))
         if child in wanted and (not row.get("adjudication") or not row.get("probe_adjudications")):
@@ -255,6 +282,9 @@ def recover_pending(loop, outer, node_ids):
         try:
             materialize_node(loop, node, ids, outer)
         except Exception as exc:
+            from gan.framework.imo_probe_runner import ProbeInfrastructureError
+            if isinstance(exc, ProbeInfrastructureError):
+                raise
             loop.log_event({"type": "imo_generation_pending", "genid": producer,
                             "reason": type(exc).__name__ + ":" + str(exc)[:300]})
     for child_id in consumers:
@@ -269,9 +299,7 @@ def public_parent_challenges(loop, parent):
     fields = ("challenge_id", "qid", "defect_type", "claim", "evidence_ref", "repair_criterion")
     return [{**{key: row.get(key) for key in fields}, "anchor": row["anchor"],
              "train_qid": row["instances"]["train_qid"]}
-            for row in ledger.available_for_parent(data, parent_node=parent.genid)
-            if row.get("mode") == "anchored_generation" and row.get("instances")
-            and row.get("parent_probe_run")]
+            for row in ready_parent_challenges(data, parent_node=parent.genid)]
 
 
 def public_cases(loop, cases):

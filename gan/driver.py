@@ -280,6 +280,10 @@ def _load_events(output_dir: str) -> List[Dict[str, Any]]:
 
 def _cost_role_of(e: Dict[str, Any]) -> str:
     scope = str(e.get("scope_id") or "")
+    from gan.framework.imo_trial_support import SCOPE_LABELS
+    for prefix, label in SCOPE_LABELS.items():
+        if scope.startswith(prefix + "_"):
+            return "generation_" + label.removeprefix("trial_")
     if scope.startswith("igenverify_"):
         return "generation_verification"
     if scope.startswith("igenjudge_"):
@@ -738,7 +742,10 @@ def _launch_budget(cfg: Any, inner: Optional[int], *, paired_val: bool = False,
         # One selected parent's pending production/consumption can also be
         # recovered in the ACTIVE outer. Reserve the same finite families;
         # cached or skipped work does not spend a launch.
-        generation_rounds = inner_generations * (40 * k + 11)
+        from gan.framework.imo_trial_support import enabled as trial_enabled
+        # Trial: 40 support calls + 4 probe-judge attempts per anchor; reserve
+        # one same-size pending parent family. No call is made just for reserve.
+        generation_rounds = inner_generations * ((88 if trial_enabled(cfg) else 40) * k + 11)
     extra_rounds = eval_rounds + paired_val_rounds + adjudication_rounds + challenge_val_rounds + generation_rounds
     return inner_generations, extra_rounds, inner_generations + extra_rounds
 
@@ -963,6 +970,10 @@ def run_gan_driver(
                            ("probe_adjudicator", "domains.imo_probe_adjudication")):
             generation_entries[label] = model_registry.resolve_entry(key)
             models[label] = generation_entries[label]["model"]
+        from gan.framework.imo_trial_support import enabled as trial_enabled, model_entries
+        if trial_enabled(cfg):
+            generation_entries.update(model_entries())
+            models.update({label: entry["model"] for label, entry in model_entries().items()})
     proxy_dir = tempfile.mkdtemp(prefix="rsi-gan-proxy-", dir=_trusted_ipc_parent())
     os.chmod(proxy_dir, 0o711)
     try:

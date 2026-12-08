@@ -30,6 +30,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -391,10 +392,41 @@ def materialize_audit_chain(run_dir: str) -> Dict[str, Any]:
         report["skipped"].append({"file": "traj_chain.py",
                                   "reason": "missing in framework"})
         return report
-    os.makedirs(os.path.dirname(target), exist_ok=True)
-    shutil.copy2(source, target)
     with open(source, "rb") as stream:
-        digest = hashlib.sha256(stream.read()).hexdigest()[:12]
+        payload = stream.read()
+    runtime_dir = os.path.dirname(target)
+    os.makedirs(runtime_dir, exist_ok=True)
+    if (not stat.S_ISDIR(os.lstat(runtime_dir).st_mode)
+            or getattr(os.path, "isjunction", lambda path: False)(runtime_dir)):
+        raise RuntimeError("audit runtime directory must not be a symlink or junction")
+    if os.path.lexists(target):
+        info = os.lstat(target)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise RuntimeError("audit runtime module must be a single-link regular file")
+        descriptor = os.open(target, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(descriptor, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise RuntimeError("audit runtime module changed its file type")
+            unchanged = stream.read() == payload
+    else:
+        unchanged = False
+    if not unchanged:
+        descriptor, temporary = tempfile.mkstemp(prefix=".audit-", dir=runtime_dir)
+        try:
+            with os.fdopen(descriptor, "wb") as stream:
+                stream.write(payload)
+            shutil.copystat(source, temporary)
+            # Replacing a directory entry works for a read-only 0444 target on
+            # POSIX; opening that target for a second copy does not. The source
+            # and the immutable target modes are never relaxed.
+            os.replace(temporary, target)
+        finally:
+            if os.path.exists(temporary):
+                if os.name == "nt":
+                    os.chmod(temporary, 0o600)
+                os.unlink(temporary)
+    digest = hashlib.sha256(payload).hexdigest()[:12]
     report["audit_files"].append({"file": "traj_chain.py",
                                   "sha256_12": digest})
     return report
@@ -2100,7 +2132,11 @@ def prepare_questions(
     )
     if generated_output_dir and domain == "imo_proof":
         sample_info["generated_ids"] = [str(row[question_id_col]) for _, row in dataset.iterrows()
-                                        if row.get("origin") == "generated"]
+                                        if row.get("origin") in {"generated", "static_fallback"}]
+        fallback_ids = [str(row[question_id_col]) for _, row in dataset.iterrows()
+                        if row.get("origin") == "static_fallback"]
+        if fallback_ids:
+            sample_info["fallback_ids"] = fallback_ids
         sample_info["static_ids"] = [str(q) for q in sample_info["sampled_ids"]
                                     if str(q) not in set(sample_info["generated_ids"])]
     return _write_questions(dataset, question_id_col, ground_truth_key, run_dir, sample_info)
